@@ -139,6 +139,7 @@ describe("embeddings refusal reasons (WP-560 Ф23)", () => {
     expect(logs.mock.calls.map(([line]) => JSON.parse(line))).toEqual([{
       event: "embeddings_refused", status: 403, reason: "input_flagged", body_shape: "json_error", body_length: moderation.length,
       content_type: "other", provider_code: "403", metadata_keys: ["reasons", "flagged_input"], edge_block: false,
+      request_id: null, cf_ray: null, has_request_id: false, has_cf_ray: false, server: null, retry_after_seconds: null, has_ratelimit_headers: false,
     }]);
     expect(JSON.stringify([failure.toJSON(), logs.mock.calls])).not.toContain("PRIVATE-");
   });
@@ -158,6 +159,7 @@ describe("embeddings refusal reasons (WP-560 Ф23)", () => {
     expect(JSON.parse(logs.mock.calls[0][0])).toEqual({
       event: "embeddings_refused", status: 403, reason: "other", body_shape: "not_json", body_length: 12,
       content_type: "other", provider_code: null, metadata_keys: [], edge_block: false,
+      request_id: null, cf_ray: null, has_request_id: false, has_cf_ray: false, server: null, retry_after_seconds: null, has_ratelimit_headers: false,
     });
     expect(logs.mock.calls[0][0]).not.toContain("PRIVATE-");
   });
@@ -209,7 +211,7 @@ describe("embeddings refusal reasons (WP-560 Ф23)", () => {
       const paid = new Response("PRIVATE-BODY", { status: 402 });
       await readEmbeddingsFailure(paid, "trace-2");
       expect(paid.bodyUsed).toBe(false);
-      expect(JSON.parse(logs.mock.calls[0][0])).toEqual({ event: "embeddings_refused", status: 402, reason: "key_limit", trace_id: "trace-2" });
+      expect(JSON.parse(logs.mock.calls[0][0])).toEqual({ event: "embeddings_refused", status: 402, reason: "key_limit", trace_id: "trace-2", trace_id_sent: true });
     });
   });
 

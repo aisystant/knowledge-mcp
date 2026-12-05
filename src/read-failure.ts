@@ -1,4 +1,6 @@
 /** Safe diagnostics for read dependencies. Never retain upstream bodies, URLs or credentials. */
+import { SAFE_CF_RAY_RE, SAFE_REQUEST_ID_RE, containsSensitiveFragment, safeHeaderValue } from "./provider-ids.js";
+
 export type ReadStage = "context" | "database" | "github_token" | "github_content" | "embeddings" | "reranking";
 export type ReadFailureCode =
   | "source_context_unavailable"
@@ -160,6 +162,52 @@ export interface ProviderRefusalShape {
   provider_code: string | null;
   metadata_keys: string[];
   edge_block: boolean;
+  /** Provider ids (WP-560 F23): null when the header is absent, unsafe in shape or echoes a secret. */
+  request_id: string | null;
+  cf_ray: string | null;
+  /** Presence of the raw header, kept apart from the value so "absent" and "rejected" stay distinguishable. */
+  has_request_id: boolean;
+  has_cf_ray: boolean;
+  server: ProviderServer | null;
+  retry_after_seconds: number | null;
+  has_ratelimit_headers: boolean;
+}
+
+// Closed list: any other Server value is reported as "other", never as free text.
+const KNOWN_SERVERS = ["cloudflare", "nginx", "envoy", "istio-envoy", "cloudfront", "gunicorn"] as const;
+type ProviderServer = typeof KNOWN_SERVERS[number] | "other";
+const RETRY_AFTER_MAX_SECONDS = 9_999_999;
+
+function readServer(value: string | null | undefined): ProviderServer | null {
+  if (!value) return null;
+  const name = value.trim().toLowerCase();
+  return (KNOWN_SERVERS as readonly string[]).includes(name) ? name as ProviderServer : "other";
+}
+
+/** Retry-After comes as whole seconds or as an HTTP date; anything else is dropped. */
+function readRetryAfterSeconds(value: string | null | undefined, now: number = Date.now()): number | null {
+  if (!value) return null;
+  const trimmed = value.trim();
+  if (/^\d{1,7}$/.test(trimmed)) return Number(trimmed);
+  const at = Date.parse(trimmed);
+  if (Number.isNaN(at)) return null;
+  return Math.min(Math.max(0, Math.round((at - now) / 1000)), RETRY_AFTER_MAX_SECONDS);
+}
+
+function hasRatelimitHeaders(headers: Headers | undefined): boolean {
+  let found = false;
+  headers?.forEach?.((_value, name) => { if (/^(x-)?ratelimit/i.test(name)) found = true; });
+  return found;
+}
+
+/**
+ * Outbound correlation header for the embeddings call. The id is the per-request trace uuid
+ * (crypto.randomUUID in createReadTrace), made for the request and not derived from the account,
+ * so it does not identify a person. It is sent only when it passes the same shape check as
+ * provider ids.
+ */
+export function embeddingsTraceHeaders(traceId: string | undefined): Record<string, string> {
+  return traceId && SAFE_REQUEST_ID_RE.test(traceId) ? { "X-Request-ID": traceId } : {};
 }
 
 /**
@@ -167,8 +215,16 @@ export interface ProviderRefusalShape {
  * and an unfamiliar JSON error apart. Only closed-set values, numbers and snake_case codes
  * are returned: never the provider's message, the query text or any metadata value.
  */
-export function describeProviderRefusal(response: Response, body: ProviderBody): ProviderRefusalShape {
+export function describeProviderRefusal(response: Response, body: ProviderBody, secrets: readonly string[] = []): ProviderRefusalShape {
   const contentType = response.headers?.get?.("content-type") ?? "";
+  // A shape regex does not stop a reflected secret (see provider-ids.ts), so ids are also checked against it.
+  const echoes = (value: string) => secrets.some(secret => containsSensitiveFragment(value, secret, ""));
+  const providerId = (raw: string | null | undefined, pattern: RegExp) => {
+    const value = safeHeaderValue(raw, pattern);
+    return value && !echoes(value) ? value : null;
+  };
+  const rawRequestId = response.headers?.get?.("x-openrouter-request-id") ?? response.headers?.get?.("x-request-id");
+  const rawCfRay = response.headers?.get?.("cf-ray");
   const shape: ProviderRefusalShape = {
     body_shape: "empty",
     body_length: body.length,
@@ -176,6 +232,13 @@ export function describeProviderRefusal(response: Response, body: ProviderBody):
     provider_code: null,
     metadata_keys: [],
     edge_block: response.headers?.has?.("cf-mitigated") ?? false,
+    request_id: providerId(rawRequestId, SAFE_REQUEST_ID_RE),
+    cf_ray: providerId(rawCfRay, SAFE_CF_RAY_RE),
+    has_request_id: !!rawRequestId,
+    has_cf_ray: !!rawCfRay,
+    server: readServer(response.headers?.get?.("server")),
+    retry_after_seconds: readRetryAfterSeconds(response.headers?.get?.("retry-after")),
+    has_ratelimit_headers: hasRatelimitHeaders(response.headers),
   };
   if (body.unreadable) return { ...shape, body_shape: "unreadable" };
   if (body.length === 0) return shape;
@@ -197,7 +260,7 @@ export function describeProviderRefusal(response: Response, body: ProviderBody):
 }
 
 /** Embeddings-specific HTTP failure: tells a refused query text and a spent key apart from real access loss. */
-export async function readEmbeddingsFailure(response: Response, traceId?: string): Promise<ReadFailure> {
+export async function readEmbeddingsFailure(response: Response, traceId?: string, secrets: readonly string[] = []): Promise<ReadFailure> {
   const generic = readHttpFailure(response, "embeddings");
   if (response.status !== 402 && generic.code !== "dependency_access_denied") return generic;
   // 402 already means "key limit": its body is not read, so a stalled body cannot turn it into a timeout.
@@ -205,7 +268,8 @@ export async function readEmbeddingsFailure(response: Response, traceId?: string
   const reason = body === undefined ? "key_limit" : classifyProviderRefusal(body.text);
   console.warn(JSON.stringify({
     event: "embeddings_refused", status: response.status, reason, ...(traceId ? { trace_id: traceId } : {}),
-    ...(body ? describeProviderRefusal(response, body) : {}),
+    ...(traceId ? { trace_id_sent: Object.keys(embeddingsTraceHeaders(traceId)).length > 0 } : {}),
+    ...(body ? describeProviderRefusal(response, body, secrets) : {}),
   }));
   if (reason === "input_flagged") return new ReadFailure("dependency_input_rejected", "embeddings", response.status);
   if (reason === "key_limit") return new ReadFailure("dependency_quota_exhausted", "embeddings", response.status);
