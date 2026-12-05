@@ -483,6 +483,54 @@ export function prepareDayPlan(markdown: string): { text: string; headings: stri
   return { text, headings };
 }
 
+// --- week plan and week report ---
+
+/**
+ * Where the strategist keeps week documents: the current week in current/, earlier weeks moved
+ * to the archive by session prep (FMT roles/strategist/prompts/session-prep.md).
+ */
+export const WEEK_DOCUMENTS = {
+  plan: { prefix: "WeekPlan", current: "current", archive: "archive/week-plans" },
+  report: { prefix: "WeekReport", current: "current", archive: "archive/week-reports" },
+} as const;
+export type WeekDocumentKind = keyof typeof WEEK_DOCUMENTS;
+export const WEEK_DOCUMENT_KINDS = Object.keys(WEEK_DOCUMENTS) as WeekDocumentKind[];
+
+const WEEK_DOCUMENT_NAME = /^(WeekPlan|WeekReport) W(\d{1,2})(?: (\d{4}-\d{2}-\d{2}))?\.md$/;
+
+export interface WeekDocumentChoice {
+  path: string;
+  week: number;
+  /** Monday of the week from the file name ("WeekPlan W49 2026-11-30.md"); null for old names. */
+  week_start: string | null;
+  /** The document was moved to the archive: that week is over. */
+  archived: boolean;
+}
+
+/**
+ * The latest week document of `kind`. current/ holds the running week, so any match there wins
+ * over the archive. Within the chosen folder, names with a start date are ordered by that date,
+ * which stays right across the new year (W1 after W52); old names without a date are used only
+ * when no dated one exists there, ordered by week number.
+ */
+export function chooseWeekDocument(kind: WeekDocumentKind, current: string[], archive: string[]): WeekDocumentChoice | null {
+  const { prefix } = WEEK_DOCUMENTS[kind];
+  const candidates = [
+    ...current.map(name => ({ name, directory: WEEK_DOCUMENTS[kind].current, archived: false })),
+    ...archive.map(name => ({ name, directory: WEEK_DOCUMENTS[kind].archive, archived: true })),
+  ].flatMap(entry => {
+    const match = entry.name.match(WEEK_DOCUMENT_NAME);
+    if (!match || match[1] !== prefix) return [];
+    return [{ path: `${entry.directory}/${entry.name}`, week: Number(match[2]), week_start: match[3] ?? null, archived: entry.archived }];
+  });
+  const inCurrent = candidates.filter(document => !document.archived);
+  const folder = inCurrent.length > 0 ? inCurrent : candidates;
+  const dated = folder.filter(document => document.week_start !== null);
+  const pool = dated.length > 0 ? dated : folder;
+  pool.sort((left, right) => (right.week_start ?? "").localeCompare(left.week_start ?? "") || right.week - left.week);
+  return pool[0] ?? null;
+}
+
 /** `text` cut to what fits the response next to `envelope` (the rest of the payload). */
 export function fitText(text: string, envelope: Record<string, unknown>): { content: string; truncated: boolean } {
   const content = prefixWithinBytes(text, RESPONSE_BUDGET_BYTES - responseBytes({ ...envelope, content: "", truncated: true }));

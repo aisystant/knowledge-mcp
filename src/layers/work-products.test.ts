@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { PRIVATE_READ_RESPONSE_BUDGET_BYTES } from "../personal-response-bounds.js";
-import { cardPhase, chooseDayPlan, fitText, prepareDayPlan, normalizePhase, normalizeWpNumber, parseRegistry, selectRegistryRows, summarizeCard, wpCardPaths } from "./work-products.js";
+import { cardPhase, chooseDayPlan, chooseWeekDocument, fitText, prepareDayPlan, normalizePhase, normalizeWpNumber, parseRegistry, selectRegistryRows, summarizeCard, wpCardPaths } from "./work-products.js";
 
 const REGISTRY = `# WP-REGISTRY
 
@@ -307,6 +307,38 @@ describe("chooseDayPlan", () => {
     expect(chooseDayPlan(["DayPlan 2026-11-21.md"], ["DayPlan 2026-11-19.md"], "2026-11-19")?.path).toBe("archive/day-plans/DayPlan 2026-11-19.md");
     expect(chooseDayPlan(["DayPlan 2026-11-21.md"], [], "2026-01-01")).toBeNull();
     expect(chooseDayPlan(["notes.md", "DayPlan draft.md"], [])).toBeNull();
+  });
+});
+
+describe("chooseWeekDocument", () => {
+  it("takes the latest week by start date, across the new year and across current/ and the archive", () => {
+    expect(chooseWeekDocument("plan", ["WeekPlan W1 2027-01-04.md", "WeekState W1.md"], ["WeekPlan W52 2026-12-28.md", "WeekPlan W51 2026-12-21.md"])).toEqual({
+      path: "current/WeekPlan W1 2027-01-04.md", week: 1, week_start: "2027-01-04", archived: false,
+    });
+  });
+
+  it("finds the latest report in the archive when current/ has none, ignoring other documents", () => {
+    expect(chooseWeekDocument("report", ["WeekPlan W49 2026-11-30.md", "DayPlan 2026-12-04.md"], ["WeekReport W47 2026-11-16.md", "WeekReport W48 2026-11-23.md"])).toEqual({
+      path: "archive/week-reports/WeekReport W48 2026-11-23.md", week: 48, week_start: "2026-11-23", archived: true,
+    });
+  });
+
+  it("prefers the copy in current/ over an archived one of the same week", () => {
+    expect(chooseWeekDocument("plan", ["WeekPlan W49 2026-11-30.md"], ["WeekPlan W49 2026-11-30.md"])?.archived).toBe(false);
+  });
+
+  it("takes the running week from current/ even under an old undated name", () => {
+    expect(chooseWeekDocument("plan", ["WeekPlan W50.md"], ["WeekPlan W49 2026-11-30.md"])?.path).toBe("current/WeekPlan W50.md");
+  });
+
+  it("uses old undated names only when no dated one exists in the folder, ordered by week number", () => {
+    expect(chooseWeekDocument("plan", ["WeekPlan W9.md", "WeekPlan W10.md"], [])?.path).toBe("current/WeekPlan W10.md");
+    expect(chooseWeekDocument("plan", [], ["WeekPlan W50.md", "WeekPlan W49 2026-11-30.md"])?.path).toBe("archive/week-plans/WeekPlan W49 2026-11-30.md");
+  });
+
+  it("returns null when there is no week document of that kind", () => {
+    expect(chooseWeekDocument("report", ["WeekPlan W49 2026-11-30.md"], [])).toBeNull();
+    expect(chooseWeekDocument("plan", ["WeekPlan draft.md"], [])).toBeNull();
   });
 });
 

@@ -72,6 +72,8 @@ export const PRIVATE_TOOL_NAMES: ReadonlySet<string> = new Set([
   "wp_card",
   // WP-560 Ф22: the latest day plan, read live (personal_day_plan). Read-only.
   "day_plan",
+  // WP-262 Ф4: the latest week plan or week report, read live (personal_week_plan). Read-only.
+  "week_plan",
 ]);
 
 /**
