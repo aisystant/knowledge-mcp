@@ -85,6 +85,10 @@ import {
   prepareDayPlan,
   cardPhase,
   chooseDayPlan,
+  chooseWeekDocument,
+  WEEK_DOCUMENTS,
+  WEEK_DOCUMENT_KINDS,
+  type WeekDocumentKind,
   fitText,
   normalizePhase,
   normalizeWpNumber,
@@ -211,7 +215,7 @@ function toolError(id: string | number, content: string | object, errorCode: Too
   };
 }
 
-// --- WP-560 Ф22: work product reads (wp_list, wp_card, day_plan) ---
+// --- WP-560 Ф22: work product reads (wp_list, wp_card, day_plan); WP-262 Ф4: week_plan ---
 
 const GITHUB_CONTENTS_LIST_LIMIT = 1000;
 
@@ -270,7 +274,7 @@ async function findGovernanceSource(env: Env, ctx: UserContext): Promise<string 
 }
 
 async function handleWorkProductRead(
-  env: Env, ctx: UserContext, id: string | number, toolName: "wp_list" | "wp_card" | "day_plan", args: Record<string, unknown>,
+  env: Env, ctx: UserContext, id: string | number, toolName: "wp_list" | "wp_card" | "day_plan" | "week_plan", args: Record<string, unknown>,
 ): Promise<McpResponse> {
   const startedAt = Date.now();
   const source = typeof args.source === "string" && args.source.trim() ? args.source.trim() : undefined;
@@ -323,6 +327,39 @@ async function handleWorkProductRead(
     const envelope = { source: governance, file: choice.path, ...choice, today_utc: today, is_today_utc: choice.date === today, headings: plan.headings };
     const fitted = fitText(plan.text, envelope);
     log("ok", { date: choice.date, day_closed: choice.day_closed, truncated: fitted.truncated });
+    return reply({ ...envelope, ...fitted,
+      ...(fitted.truncated ? { next_action: `personal_get_document(source="${governance}", filename="${choice.path}", include_sha:true, section="<one of headings>") for the rest` } : {}) });
+  }
+
+  if (toolName === "week_plan") {
+    const kind = (args.kind ?? "plan") as WeekDocumentKind;
+    if (!WEEK_DOCUMENT_KINDS.includes(kind)) return toolError(id, `Error: kind must be one of: ${WEEK_DOCUMENT_KINDS.join(", ")}`, "validation");
+    const governance = source ?? await findGovernanceSource(env, ctx);
+    if (typeof governance !== "string") return unresolved(governance, "Репозиторий управления (docs/WP-REGISTRY.md)");
+    const directories = WEEK_DOCUMENTS[kind];
+    const [current, archive] = await Promise.all([
+      personalListDirectoryLive(env, ctx, directories.current, governance),
+      personalListDirectoryLive(env, ctx, directories.archive, governance),
+    ]);
+    if ((archive?.length ?? 0) >= GITHUB_CONTENTS_LIST_LIMIT || (current?.length ?? 0) >= GITHUB_CONTENTS_LIST_LIMIT) {
+      log("listing_limit", { kind });
+      return toolError(id, { error: "listing_too_large", message: `Папка ${directories.archive} содержит 1000 файлов или больше; список неполный. Читай документ недели через personal_get_document.` }, "upstream");
+    }
+    const names = (entries: Array<{ name: string; type: string }> | null) => (entries ?? []).filter(entry => entry.type === "file").map(entry => entry.name);
+    const choice = chooseWeekDocument(kind, names(current), names(archive));
+    if (!choice) {
+      log("not_found", { kind });
+      return toolError(id, { error: "not_found", message: kind === "plan" ? "Планов недели в репозитории нет." : "Итогов недели в репозитории нет." }, "not_found");
+    }
+    const file = await personalGetDocumentLive(env, ctx, choice.path, governance);
+    if (!file) {
+      log("not_found", { kind, week: choice.week });
+      return toolError(id, { error: "not_found", message: `Документ ${choice.path} исчез между чтением списка и файла; повтори запрос.` }, "not_found");
+    }
+    const document = prepareDayPlan(file.content);
+    const envelope = { source: governance, kind, file: choice.path, week: choice.week, week_start: choice.week_start, archived: choice.archived, headings: document.headings };
+    const fitted = fitText(document.text, envelope);
+    log("ok", { kind, week: choice.week, archived: choice.archived, truncated: fitted.truncated });
     return reply({ ...envelope, ...fitted,
       ...(fitted.truncated ? { next_action: `personal_get_document(source="${governance}", filename="${choice.path}", include_sha:true, section="<one of headings>") for the rest` } : {}) });
   }
@@ -3401,6 +3438,20 @@ export const PRIVATE_TOOLS = [
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   {
+    // Week plans and week reports move from current/ to archive/week-plans|week-reports/ at the
+    // next strategy session; only a live listing of both tells which one is the latest.
+    name: "week_plan",
+    description: "«План недели» / «итоги недели»: the latest week plan (kind=plan, default) or week report (kind=report), read live from current/ and the archive, with week number, week_start and archived. No search.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        kind: { type: "string", enum: ["plan", "report"], description: "plan (default) — latest WeekPlan; report — latest WeekReport." },
+        source: { type: "string", description: "Governance repository (source name). Omit to find the connected source that has docs/WP-REGISTRY.md." },
+      },
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
     name: "propose_capture",
     description: "Propose capturing knowledge to a personal repo. Returns a preview of what would be written. Call 'write' to confirm.",
     inputSchema: {
@@ -3642,7 +3693,7 @@ export function gateLearnerCall(env: Env, tool: string, caller: LearnerCaller, a
 
 export async function handleMcpRequest(request: McpRequest, env: Env, userId?: string, mode: McpMode = "public", rawRequest?: Request, jwtSubject?: string, observationRuntime?: ObservationRuntime): Promise<McpResponse> {
   const boundedRead = mode === "private" && request.method === "tools/call"
-    && ["search", "get_document", "wp_list", "wp_card", "day_plan"].includes(request.params?.name as string);
+    && ["search", "get_document", "wp_list", "wp_card", "day_plan", "week_plan"].includes(request.params?.name as string);
   if (boundedRead) {
     const idError = privateReadIdError(request.id);
     if (idError) return idError;
@@ -3866,7 +3917,7 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
               ...(historyResult.success ? {} : { isError: true, error_code: gitOperationErrorCode(historyResult) }) } };
           }
 
-          if (toolName === "wp_list" || toolName === "wp_card" || toolName === "day_plan") {
+          if (toolName === "wp_list" || toolName === "wp_card" || toolName === "day_plan" || toolName === "week_plan") {
             return await handleWorkProductRead(env, ctx, id, toolName, args);
           }
 

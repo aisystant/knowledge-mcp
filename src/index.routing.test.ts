@@ -745,8 +745,43 @@ describe("WP-560 Ф22: wp_list / wp_card read the live governance repository", (
     expect(personalGetDocumentLive).not.toHaveBeenCalled();
   });
 
+  it("week_plan reads the latest plan and report live, only through the personal layer", async () => {
+    vi.mocked(personalListDirectoryLive).mockImplementation(async (_env, _ctx, directory) => ({
+      docs: [{ name: "WP-REGISTRY.md", type: "file" }],
+      current: [{ name: "WeekPlan W49 2026-11-30.md", type: "file" }, { name: "DayPlan 2026-12-04.md", type: "file" }],
+      "archive/week-plans": [{ name: "WeekPlan W48 2026-11-23.md", type: "file" }],
+      "archive/week-reports": [{ name: "WeekReport W48 2026-11-23.md", type: "file" }, { name: "WeekReport W47 2026-11-16.md", type: "file" }],
+    } as Record<string, Array<{ name: string; type: string }>>)[directory] ?? null);
+    live({ "current/WeekPlan W49 2026-11-30.md": "# WeekPlan W49\n<!-- метка -->\nплан", "archive/week-reports/WeekReport W48 2026-11-23.md": "# Итоги W48" });
+    const network = vi.fn(async () => { throw new Error("week_plan must not reach the network itself"); });
+    vi.stubGlobal("fetch", network);
+    try {
+      const plan = parse(await callTool("week_plan", {}, "private"));
+      expect(plan.isError).toBe(false);
+      expect(plan.body).toMatchObject({ source: "DS-my-strategy", kind: "plan", file: "current/WeekPlan W49 2026-11-30.md", week: 49, week_start: "2026-11-30", archived: false, truncated: false });
+      expect(plan.body.content).not.toContain("метка");
+      const report = parse(await callTool("week_plan", { kind: "report" }, "private"));
+      expect(report.body).toMatchObject({ kind: "report", file: "archive/week-reports/WeekReport W48 2026-11-23.md", week: 48, archived: true, content: "# Итоги W48" });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(network).not.toHaveBeenCalled();
+    expect(personalListDirectoryLive).toHaveBeenCalledWith(ENV, expect.objectContaining({ userId: "user-private-1" }), "archive/week-reports", "DS-my-strategy");
+    expect(personalGetDocumentLive).toHaveBeenCalledWith(ENV, expect.objectContaining({ userId: "user-private-1" }), "current/WeekPlan W49 2026-11-30.md", "DS-my-strategy");
+    expect(personalGetDocumentLive).toHaveBeenCalledWith(ENV, expect.objectContaining({ userId: "user-private-1" }), "archive/week-reports/WeekReport W48 2026-11-23.md", "DS-my-strategy");
+  });
+
+  it("week_plan answers not_found without reading a file when there is no week document", async () => {
+    vi.mocked(personalListDirectoryLive).mockImplementation(async (_env, _ctx, directory) =>
+      directory === "docs" ? [{ name: "WP-REGISTRY.md", type: "file" }] : []);
+    const response = await callTool("week_plan", { kind: "report" }, "private");
+    expect(parse(response)).toMatchObject({ isError: true, body: { error: "not_found" } });
+    expect((response.result as { error_code?: string }).error_code).toBe("not_found");
+    expect(personalGetDocumentLive).not.toHaveBeenCalled();
+  });
+
   it("validates arguments before reading GitHub", async () => {
-    for (const [name, args] of [["day_plan", { date: "20.11.2026" }], ["day_plan", { date: 20261120 }], ["wp_card", { wp: "abc" }], ["wp_card", { wp: 5, phase: "фаза" }], ["wp_list", { status: "nope" }], ["wp_list", { source: "чужой" }]] as const) {
+    for (const [name, args] of [["week_plan", { kind: "month" }], ["week_plan", { source: "чужой" }], ["day_plan", { date: "20.11.2026" }], ["day_plan", { date: 20261120 }], ["wp_card", { wp: "abc" }], ["wp_card", { wp: 5, phase: "фаза" }], ["wp_list", { status: "nope" }], ["wp_list", { source: "чужой" }]] as const) {
       const response = await callTool(name, args, "private");
       expect((response.result as { error_code?: string }).error_code).toBe("validation");
     }
@@ -758,7 +793,7 @@ describe("WP-560 Ф22: wp_list / wp_card read the live governance repository", (
     expect(refused.error?.message).toContain("not available in public mode");
     const listed = await handleMcpRequest({ jsonrpc: "2.0", id: 2, method: "tools/list" } as never, ENV, undefined, "private");
     const tools = (listed.result as { tools: Array<{ name: string; annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } }> }).tools;
-    for (const name of ["wp_list", "wp_card", "day_plan"]) {
+    for (const name of ["wp_list", "wp_card", "day_plan", "week_plan"]) {
       expect(tools.find(tool => tool.name === name)?.annotations).toMatchObject({ readOnlyHint: true, destructiveHint: false });
     }
   });
