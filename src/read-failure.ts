@@ -237,8 +237,12 @@ export function describeProviderRefusal(response: Response, body: ProviderBody, 
   const error = parsed?.error;
   if (typeof error !== "object" || error === null) return { ...shape, body_shape: "json_no_error" };
   const code = error.code;
-  const providerCode = typeof code === "number" && Number.isInteger(code) ? String(code)
+  const shapedCode = typeof code === "number" && Number.isInteger(code) ? String(code)
     : typeof code === "string" && SAFE_PROVIDER_CODE_RE.test(code) ? code : null;
+  // A one-word query or a number (a phone) can pass the shape check when the provider reflects it.
+  // Any code that is a substring of a secret is dropped, so an ordinary code such as "403" is
+  // lost when the query happens to contain it: a rare loss of diagnostics, never a logged fragment.
+  const providerCode = shapedCode !== null && !echoes(shapedCode) ? shapedCode : null;
   const metadata = typeof error.metadata === "object" && error.metadata !== null ? error.metadata : {};
   return {
     ...shape,

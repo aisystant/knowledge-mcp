@@ -30,6 +30,17 @@ describe("provider ids and rate-limit signals", () => {
     expect(JSON.stringify(result)).not.toContain("ZZ0123");
   });
 
+  it("drops a provider code that reflects the query, keeps an ordinary one", () => {
+    const body = (code: unknown) => JSON.stringify({ error: { code } });
+    const describe403 = (code: unknown, secrets: string[]) => {
+      const text = body(code);
+      return describeProviderRefusal(new Response(text, { status: 403 }), { text, length: text.length, truncated: false, unreadable: false }, secrets);
+    };
+    expect(describe403("notes", ["my private notes"]).provider_code).toBeNull();
+    expect(describe403(79991234567, ["call 79991234567 now"]).provider_code).toBeNull();
+    expect(describe403("region_blocked", ["my private notes"]).provider_code).toBe("region_blocked");
+  });
+
   it("reports an unknown Server value as other, never as the raw text", () => {
     expect(refuse({ server: "SecretProxy/9.9" }).server).toBe("other");
     expect(refuse({ server: "Cloudflare" }).server).toBe("cloudflare");
