@@ -134,7 +134,7 @@ describe("embeddings refusal reasons (WP-560 Ф23)", () => {
 
   it("reports flagged query text as a validation problem, logging only the fixed reason", async () => {
     const logs = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const failure = await readEmbeddingsFailure(new Response(moderation, { status: 403 }));
+    const failure = await readEmbeddingsFailure(new Response(moderation, { status: 403 }), undefined, []);
     expect(failure.toJSON()).toMatchObject({ error: "dependency_input_rejected", stage: "embeddings", status: 403, retryable: false, error_code: "validation" });
     expect(logs.mock.calls.map(([line]) => JSON.parse(line))).toEqual([{
       event: "embeddings_refused", status: 403, reason: "input_flagged", body_shape: "json_error", body_length: moderation.length,
@@ -147,14 +147,14 @@ describe("embeddings refusal reasons (WP-560 Ф23)", () => {
   it("reports a spent platform key as a retryable upstream problem, not the user's access", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     for (const response of [new Response(keyLimit, { status: 403 }), new Response("", { status: 402 })]) {
-      expect((await readEmbeddingsFailure(response)).toJSON())
+      expect((await readEmbeddingsFailure(response, undefined, [])).toJSON())
         .toMatchObject({ error: "dependency_quota_exhausted", retryable: true, error_code: "upstream" });
     }
   });
 
   it("keeps an unexplained 403 as access denied and logs it as other", async () => {
     const logs = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const failure = await readEmbeddingsFailure(new Response("PRIVATE-BODY", { status: 403 }));
+    const failure = await readEmbeddingsFailure(new Response("PRIVATE-BODY", { status: 403 }), undefined, []);
     expect(failure.toJSON()).toMatchObject({ error: "dependency_access_denied", error_code: "auth" });
     expect(JSON.parse(logs.mock.calls[0][0])).toEqual({
       event: "embeddings_refused", status: 403, reason: "other", body_shape: "not_json", body_length: 12,
@@ -166,13 +166,13 @@ describe("embeddings refusal reasons (WP-560 Ф23)", () => {
 
   describe("refusal body shape", () => {
     const shape = (text: string, headers: Record<string, string> = {}, truncated = false) =>
-      describeProviderRefusal(new Response(text, { status: 403, headers }), { text, length: text.length, truncated, unreadable: false });
+      describeProviderRefusal(new Response(text, { status: 403, headers }), { text, length: text.length, truncated, unreadable: false }, []);
 
     it("tells an HTML block page from an empty body, a cut-off body and a JSON error", () => {
       expect(shape("<html>PRIVATE-PAGE</html>", { "content-type": "text/html" }))
         .toMatchObject({ body_shape: "not_json", content_type: "html", provider_code: null });
       expect(shape("")).toMatchObject({ body_shape: "empty", body_length: 0 });
-      expect(describeProviderRefusal(new Response("", { status: 403 }), { text: "", length: 0, truncated: false, unreadable: true }))
+      expect(describeProviderRefusal(new Response("", { status: 403 }), { text: "", length: 0, truncated: false, unreadable: true }, []))
         .toMatchObject({ body_shape: "unreadable" });
       expect(shape('{"error":{"code":403,', {}, true)).toMatchObject({ body_shape: "truncated" });
       expect(shape('{"ok":false}')).toMatchObject({ body_shape: "json_no_error" });
@@ -199,17 +199,17 @@ describe("embeddings refusal reasons (WP-560 Ф23)", () => {
 
     it("marks a body longer than the read limit as truncated through readEmbeddingsFailure", async () => {
       const logs = vi.spyOn(console, "warn").mockImplementation(() => {});
-      await readEmbeddingsFailure(new Response("x".repeat(5_000), { status: 403 }));
+      await readEmbeddingsFailure(new Response("x".repeat(5_000), { status: 403 }), undefined, []);
       expect(JSON.parse(logs.mock.calls[0][0])).toMatchObject({ body_shape: "truncated", body_length: 5_000 });
     });
 
     it("links the refusal to its trace and leaves a 402 body unread", async () => {
       const logs = vi.spyOn(console, "warn").mockImplementation(() => {});
-      await readEmbeddingsFailure(new Response("PRIVATE-BODY", { status: 403 }), "trace-1");
+      await readEmbeddingsFailure(new Response("PRIVATE-BODY", { status: 403 }), "trace-1", []);
       expect(JSON.parse(logs.mock.calls[0][0])).toMatchObject({ trace_id: "trace-1" });
       logs.mockClear();
       const paid = new Response("PRIVATE-BODY", { status: 402 });
-      await readEmbeddingsFailure(paid, "trace-2");
+      await readEmbeddingsFailure(paid, "trace-2", []);
       expect(paid.bodyUsed).toBe(false);
       expect(JSON.parse(logs.mock.calls[0][0])).toEqual({ event: "embeddings_refused", status: 402, reason: "key_limit", trace_id: "trace-2", trace_id_sent: true });
     });
@@ -218,9 +218,9 @@ describe("embeddings refusal reasons (WP-560 Ф23)", () => {
   it("does not read the body or log a refusal for rate limits and outages", async () => {
     const logs = vi.spyOn(console, "warn").mockImplementation(() => {});
     const limited = new Response(moderation, { status: 429 });
-    expect((await readEmbeddingsFailure(limited)).code).toBe("dependency_rate_limited");
+    expect((await readEmbeddingsFailure(limited, undefined, [])).code).toBe("dependency_rate_limited");
     expect(limited.bodyUsed).toBe(false);
-    expect((await readEmbeddingsFailure(new Response("", { status: 503 }))).code).toBe("dependency_unavailable");
+    expect((await readEmbeddingsFailure(new Response("", { status: 503 }), undefined, [])).code).toBe("dependency_unavailable");
     expect(logs).not.toHaveBeenCalled();
   });
 });

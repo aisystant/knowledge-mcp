@@ -176,22 +176,11 @@ export interface ProviderRefusalShape {
 // Closed list: any other Server value is reported as "other", never as free text.
 const KNOWN_SERVERS = ["cloudflare", "nginx", "envoy", "istio-envoy", "cloudfront", "gunicorn"] as const;
 type ProviderServer = typeof KNOWN_SERVERS[number] | "other";
-const RETRY_AFTER_MAX_SECONDS = 9_999_999;
 
 function readServer(value: string | null | undefined): ProviderServer | null {
   if (!value) return null;
   const name = value.trim().toLowerCase();
   return (KNOWN_SERVERS as readonly string[]).includes(name) ? name as ProviderServer : "other";
-}
-
-/** Retry-After comes as whole seconds or as an HTTP date; anything else is dropped. */
-function readRetryAfterSeconds(value: string | null | undefined, now: number = Date.now()): number | null {
-  if (!value) return null;
-  const trimmed = value.trim();
-  if (/^\d{1,7}$/.test(trimmed)) return Number(trimmed);
-  const at = Date.parse(trimmed);
-  if (Number.isNaN(at)) return null;
-  return Math.min(Math.max(0, Math.round((at - now) / 1000)), RETRY_AFTER_MAX_SECONDS);
 }
 
 function hasRatelimitHeaders(headers: Headers | undefined): boolean {
@@ -215,7 +204,7 @@ export function embeddingsTraceHeaders(traceId: string | undefined): Record<stri
  * and an unfamiliar JSON error apart. Only closed-set values, numbers and snake_case codes
  * are returned: never the provider's message, the query text or any metadata value.
  */
-export function describeProviderRefusal(response: Response, body: ProviderBody, secrets: readonly string[] = []): ProviderRefusalShape {
+export function describeProviderRefusal(response: Response, body: ProviderBody, secrets: readonly string[]): ProviderRefusalShape {
   const contentType = response.headers?.get?.("content-type") ?? "";
   // A shape regex does not stop a reflected secret (see provider-ids.ts), so ids are also checked against it.
   const echoes = (value: string) => secrets.some(secret => containsSensitiveFragment(value, secret, ""));
@@ -237,7 +226,7 @@ export function describeProviderRefusal(response: Response, body: ProviderBody, 
     has_request_id: !!rawRequestId,
     has_cf_ray: !!rawCfRay,
     server: readServer(response.headers?.get?.("server")),
-    retry_after_seconds: readRetryAfterSeconds(response.headers?.get?.("retry-after")),
+    retry_after_seconds: retryAfterSeconds(response) ?? null,
     has_ratelimit_headers: hasRatelimitHeaders(response.headers),
   };
   if (body.unreadable) return { ...shape, body_shape: "unreadable" };
@@ -260,7 +249,7 @@ export function describeProviderRefusal(response: Response, body: ProviderBody, 
 }
 
 /** Embeddings-specific HTTP failure: tells a refused query text and a spent key apart from real access loss. */
-export async function readEmbeddingsFailure(response: Response, traceId?: string, secrets: readonly string[] = []): Promise<ReadFailure> {
+export async function readEmbeddingsFailure(response: Response, traceId: string | undefined, secrets: readonly string[]): Promise<ReadFailure> {
   const generic = readHttpFailure(response, "embeddings");
   if (response.status !== 402 && generic.code !== "dependency_access_denied") return generic;
   // 402 already means "key limit": its body is not read, so a stalled body cannot turn it into a timeout.

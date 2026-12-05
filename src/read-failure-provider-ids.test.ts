@@ -35,14 +35,14 @@ describe("provider ids and rate-limit signals", () => {
     expect(refuse({ server: "Cloudflare" }).server).toBe("cloudflare");
   });
 
-  it("reads Retry-After as whole seconds or as an HTTP date and drops the rest", () => {
+  it("reads Retry-After through the same parser the retry logic uses: seconds, an HTTP date, no cap", () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-12-05T10:00:00Z"));
     expect(refuse({ "retry-after": "86400" }).retry_after_seconds).toBe(86_400);
+    expect(refuse({ "retry-after": "123456789012" }).retry_after_seconds).toBe(123_456_789_012);
     expect(refuse({ "retry-after": "Sat, 05 Dec 2026 10:02:00 GMT" }).retry_after_seconds).toBe(120);
-    expect(refuse({ "retry-after": "Sat, 05 Dec 2026 09:00:00 GMT" }).retry_after_seconds).toBe(0);
+    expect(refuse({ "retry-after": "Sat, 05 Dec 2026 09:00:00 GMT" }).retry_after_seconds).toBeNull();
     expect(refuse({ "retry-after": "soon" }).retry_after_seconds).toBeNull();
-    expect(refuse({ "retry-after": "123456789012" }).retry_after_seconds).toBeNull();
     expect(refuse({}).retry_after_seconds).toBeNull();
   });
 
@@ -57,6 +57,27 @@ describe("provider ids and rate-limit signals", () => {
     expect(embeddingsTraceHeaders(uuid)).toEqual({ "X-Request-ID": uuid });
     expect(embeddingsTraceHeaders("bad id with spaces")).toEqual({});
     expect(embeddingsTraceHeaders(undefined)).toEqual({});
+  });
+
+  it("drops a cf-ray that echoes the query text and a request id that echoes the query text", () => {
+    const query = "PRIVATE-QUERY-ABOUT-MY-HEALTH-AND-MONEY";
+    const result = refuse({ "cf-ray": query.slice(0, 30), "x-request-id": query }, [query]);
+    expect(result).toMatchObject({ cf_ray: null, request_id: null, has_cf_ray: true, has_request_id: true });
+    expect(JSON.stringify(result)).not.toContain("PRIVATE-QUERY");
+  });
+
+  it("checks every secret in the list, not only the first", () => {
+    const first = "FIRST-SECRET-0123456789ABCDEF";
+    const second = "SECOND-SECRET-0123456789ABCDEF";
+    expect(refuse({ "x-request-id": second }, [first, second]).request_id).toBeNull();
+    expect(refuse({ "x-request-id": first }, [first, second]).request_id).toBeNull();
+    expect(refuse({ "x-request-id": "req-789" }, [first, second]).request_id).toBe("req-789");
+  });
+
+  it("reports trace_id_sent false when the trace id has an unsafe shape", async () => {
+    const logs = vi.spyOn(console, "warn").mockImplementation(() => {});
+    await readEmbeddingsFailure(new Response('{"ok":false}', { status: 403 }), "bad trace id", []);
+    expect(JSON.parse(logs.mock.calls[0][0])).toMatchObject({ trace_id: "bad trace id", trace_id_sent: false });
   });
 
   it("logs whether the trace id was sent and passes the secrets through readEmbeddingsFailure", async () => {
