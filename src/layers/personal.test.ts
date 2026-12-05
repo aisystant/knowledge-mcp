@@ -157,9 +157,9 @@ function installationTokenResponses(): Response[] {
 }
 
 function queuedFetch(items: Response[]) {
-  const calls: { url: string; method: string; body?: string }[] = [];
+  const calls: { url: string; method: string; body?: string; headers: Headers }[] = [];
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    calls.push({ url: String(input), method: init?.method ?? "GET", ...(typeof init?.body === "string" ? { body: init.body } : {}) });
+    calls.push({ url: String(input), method: init?.method ?? "GET", ...(typeof init?.body === "string" ? { body: init.body } : {}), headers: new Headers(init?.headers) });
     const item = items.shift();
     if (!item) throw new Error("unexpected fetch call: " + String(input));
     return item;
@@ -2861,6 +2861,27 @@ describe("read failures remain distinguishable from missing documents", () => {
     expect(fallback?.trace_id).toBe(refused?.trace_id);
     expect(stage?.trace_id).toBe(refused?.trace_id);
     expect(JSON.stringify(records)).not.toContain("private upstream body");
+  });
+
+  it("sends the trace id to the provider and keeps a reflected query word out of the refusal record (WP-560 Ф23)", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const calls = queuedFetch([new Response(JSON.stringify({ error: { code: "notes" } }), { status: 403, headers: { "x-request-id": "notes", "cf-ray": "8a1b2c3d4e5f-FRA" } })]);
+    queryQueue.push([]);
+    await personalSearchDocuments(ENV, ctx(), "finding my notes", "DS-my-strategy", 5);
+    const refused = warn.mock.calls.map(([line]) => JSON.parse(String(line))).find(r => r.event === "embeddings_refused");
+    expect(refused?.trace_id).toEqual(expect.stringMatching(/\S/));
+    expect(calls[0].headers.get("X-Request-ID")).toBe(refused?.trace_id);
+    expect(refused).toMatchObject({ trace_id_sent: true, cf_ray: "8a1b2c3d4e5f-FRA", request_id: null, has_request_id: true, provider_code: null });
+  });
+
+  it("keeps a provider code that reflects the API key out of the refusal record (WP-560 Ф23)", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    queuedFetch([new Response(JSON.stringify({ error: { code: "keyecho_region" } }), { status: 403 })]);
+    queryQueue.push([]);
+    await personalSearchDocuments({ ...ENV, OPENROUTER_API_KEY: "sk-or-v1-keyecho_region-000" }, ctx(), "finding my notes", "DS-my-strategy", 5);
+    const refused = warn.mock.calls.map(([line]) => JSON.parse(String(line))).find(r => r.event === "embeddings_refused");
+    expect(refused).toMatchObject({ body_shape: "json_error", provider_code: null });
+    expect(JSON.stringify(warn.mock.calls)).not.toContain("keyecho_region");
   });
 
   it("marks a provider-refused query text as rejected input, not lost access (WP-560 Ф23)", async () => {
