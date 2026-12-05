@@ -341,9 +341,11 @@ async function handleWorkProductRead(
       personalListDirectoryLive(env, ctx, directories.current, governance),
       personalListDirectoryLive(env, ctx, directories.archive, governance),
     ]);
-    if ((archive?.length ?? 0) >= GITHUB_CONTENTS_LIST_LIMIT || (current?.length ?? 0) >= GITHUB_CONTENTS_LIST_LIMIT) {
+    const overflowing = [[directories.current, current], [directories.archive, archive]]
+      .find(([, entries]) => ((entries as unknown[] | null)?.length ?? 0) >= GITHUB_CONTENTS_LIST_LIMIT);
+    if (overflowing) {
       log("listing_limit", { kind });
-      return toolError(id, { error: "listing_too_large", message: `Папка ${directories.archive} содержит 1000 файлов или больше; список неполный. Читай документ недели через personal_get_document.` }, "upstream");
+      return toolError(id, { error: "listing_too_large", message: `Папка ${overflowing[0]} содержит 1000 файлов или больше; список неполный. Читай документ недели через personal_get_document.` }, "upstream");
     }
     const names = (entries: Array<{ name: string; type: string }> | null) => (entries ?? []).filter(entry => entry.type === "file").map(entry => entry.name);
     const choice = chooseWeekDocument(kind, names(current), names(archive));

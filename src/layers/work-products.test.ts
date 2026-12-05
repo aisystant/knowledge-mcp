@@ -327,9 +327,13 @@ describe("chooseWeekDocument", () => {
     expect(chooseWeekDocument("plan", ["WeekPlan W49 2026-11-30.md"], ["WeekPlan W49 2026-11-30.md"])?.archived).toBe(false);
   });
 
-  it("uses old undated names only when no dated one exists, ordered by week number", () => {
+  it("takes the running week from current/ even under an old undated name", () => {
+    expect(chooseWeekDocument("plan", ["WeekPlan W50.md"], ["WeekPlan W49 2026-11-30.md"])?.path).toBe("current/WeekPlan W50.md");
+  });
+
+  it("uses old undated names only when no dated one exists in the folder, ordered by week number", () => {
     expect(chooseWeekDocument("plan", ["WeekPlan W9.md", "WeekPlan W10.md"], [])?.path).toBe("current/WeekPlan W10.md");
-    expect(chooseWeekDocument("plan", ["WeekPlan W50.md"], ["WeekPlan W49 2026-11-30.md"])?.path).toBe("archive/week-plans/WeekPlan W49 2026-11-30.md");
+    expect(chooseWeekDocument("plan", [], ["WeekPlan W50.md", "WeekPlan W49 2026-11-30.md"])?.path).toBe("archive/week-plans/WeekPlan W49 2026-11-30.md");
   });
 
   it("returns null when there is no week document of that kind", () => {

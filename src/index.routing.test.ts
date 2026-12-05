@@ -771,6 +771,16 @@ describe("WP-560 Ф22: wp_list / wp_card read the live governance repository", (
     expect(personalGetDocumentLive).toHaveBeenCalledWith(ENV, expect.objectContaining({ userId: "user-private-1" }), "archive/week-reports/WeekReport W48 2026-11-23.md", "DS-my-strategy");
   });
 
+  it("week_plan names the folder that hit the GitHub listing limit", async () => {
+    const full = Array.from({ length: 1000 }, (_, index) => ({ name: `WeekPlan W${index % 52 + 1}.md`, type: "file" }));
+    vi.mocked(personalListDirectoryLive).mockImplementation(async (_env, _ctx, directory) =>
+      directory === "docs" ? [{ name: "WP-REGISTRY.md", type: "file" }] : directory === "current" ? full : []);
+    const body = parse(await callTool("week_plan", {}, "private")).body;
+    expect(body.error).toBe("listing_too_large");
+    expect(body.message).toContain("Папка current ");
+    expect(personalGetDocumentLive).not.toHaveBeenCalled();
+  });
+
   it("week_plan answers not_found without reading a file when there is no week document", async () => {
     vi.mocked(personalListDirectoryLive).mockImplementation(async (_env, _ctx, directory) =>
       directory === "docs" ? [{ name: "WP-REGISTRY.md", type: "file" }] : []);

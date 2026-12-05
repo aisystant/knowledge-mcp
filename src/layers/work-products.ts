@@ -508,9 +508,10 @@ export interface WeekDocumentChoice {
 }
 
 /**
- * The latest week document of `kind`. Names with a start date are ordered by that date, which
- * stays right across the new year (W1 after W52); old names without a date are used only when
- * no dated one exists, ordered by week number. A copy in current/ wins over an archived one.
+ * The latest week document of `kind`. current/ holds the running week, so any match there wins
+ * over the archive. Within the chosen folder, names with a start date are ordered by that date,
+ * which stays right across the new year (W1 after W52); old names without a date are used only
+ * when no dated one exists there, ordered by week number.
  */
 export function chooseWeekDocument(kind: WeekDocumentKind, current: string[], archive: string[]): WeekDocumentChoice | null {
   const { prefix } = WEEK_DOCUMENTS[kind];
@@ -522,10 +523,11 @@ export function chooseWeekDocument(kind: WeekDocumentKind, current: string[], ar
     if (!match || match[1] !== prefix) return [];
     return [{ path: `${entry.directory}/${entry.name}`, week: Number(match[2]), week_start: match[3] ?? null, archived: entry.archived }];
   });
-  const dated = candidates.filter(document => document.week_start !== null);
-  const pool = dated.length > 0 ? dated : candidates;
-  pool.sort((left, right) =>
-    (right.week_start ?? "").localeCompare(left.week_start ?? "") || right.week - left.week || Number(left.archived) - Number(right.archived));
+  const inCurrent = candidates.filter(document => !document.archived);
+  const folder = inCurrent.length > 0 ? inCurrent : candidates;
+  const dated = folder.filter(document => document.week_start !== null);
+  const pool = dated.length > 0 ? dated : folder;
+  pool.sort((left, right) => (right.week_start ?? "").localeCompare(left.week_start ?? "") || right.week - left.week);
   return pool[0] ?? null;
 }
 
