@@ -2,6 +2,7 @@
 // note_inbox tool (get / set / status). Kept out of index.ts so it can be tested with fakes.
 
 import { resolveSourcePath } from "./repository-path.js";
+import { hasDotfileSegment } from "./scope.js";
 import {
   undoNote, validateOperationId, writeNote,
   type NoteDependencies, type NoteResult, type NoteSourceLabel, type NoteStore, type NoteTargetRef,
@@ -67,6 +68,10 @@ async function handleWriteMode(args: Record<string, unknown>, tool: NoteToolCont
     return { kind: "invalid", message: "operation_id обязателен: 1–128 знаков из букв, цифр и : . _ -" };
   }
   const operationId = args.operation_id;
+  // Checked for both modes: a stray source would also let a window be counted as a team-repo call.
+  if (args.source !== undefined || args.path !== undefined || args.content !== undefined) {
+    return { kind: "invalid", message: "mode: 'note'/'note_undo' не принимают source, path и content: ящик знает служба (note_inbox)." };
+  }
 
   if (args.mode === "note_undo") {
     return fromResult(await undoNote(dependencies(tool), { userId: tool.userId, operationId }));
@@ -78,9 +83,6 @@ async function handleWriteMode(args: Record<string, unknown>, tool: NoteToolCont
   }
   if (args.time_zone !== undefined && typeof args.time_zone !== "string") {
     return { kind: "invalid", message: "time_zone должен быть строкой IANA (например Europe/Moscow)." };
-  }
-  if (args.source !== undefined || args.path !== undefined || args.content !== undefined) {
-    return { kind: "invalid", message: "mode: 'note' не принимает source, path и content: ящик знает служба (note_inbox)." };
   }
 
   // The engine authorizes the target each write actually goes to (pinned for a repeat).
@@ -122,10 +124,16 @@ async function setInbox(args: Record<string, unknown>, tool: NoteToolContext): P
     return { kind: "invalid", message: "enabled обязателен: true — человек включил запись заметок через платформу, false — выключил." };
   }
   const userSource = tool.ctx.sources.find(s => s.source === source);
+  let fullPath: string;
   try {
-    resolveSourcePath(userSource?.pathPrefix ?? "", path);
+    fullPath = resolveSourcePath(userSource?.pathPrefix ?? "", path).fullPath;
   } catch (err) {
     return { kind: "invalid", message: err instanceof Error ? err.message : "Недопустимый путь." };
+  }
+  // Same rule the bridge scope check applies to every write, enforced here regardless of
+  // SCOPE_GUARD_MODE: notes never go into dot directories (.github/, .claude/, …).
+  if (hasDotfileSegment(fullPath)) {
+    return { kind: "invalid", message: "Ящик заметок не может лежать в служебной папке (имя начинается с точки)." };
   }
   // Only switching the current inbox off needs no write right (revoking is always allowed);
   // enabling or pointing the inbox anywhere else is checked like a write to that file.

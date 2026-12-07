@@ -104,3 +104,18 @@ describe("inbox changes and the write scope", () => {
     expect(calls).toEqual([{ source: "DS-my-strategy", path: "inbox/n.md" }, { source: "DS-my-strategy", path: "other.md" }]);
   });
 });
+
+describe("gateway review fixes (07.12)", () => {
+  it("an inbox in a dot directory is refused regardless of the scope guard mode", async () => {
+    const { tool, authorized } = context();
+    for (const path of [".github/copilot-instructions.md", "docs/.claude/rules.md"]) {
+      expect((await handleNoteToolCall("note_inbox", { action: "set", source: "DS-my-strategy", path, enabled: true }, tool)).kind).toBe("invalid");
+    }
+    expect(authorized).toEqual([]);
+  });
+
+  it("note_undo refuses stray source/path/content like note does", async () => {
+    const { tool } = context();
+    expect((await handleNoteToolCall("write", { mode: "note_undo", operation_id: "tg:1:2:3", source: "owner/repo" }, tool)).kind).toBe("invalid");
+  });
+});
