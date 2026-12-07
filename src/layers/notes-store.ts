@@ -3,7 +3,8 @@
 // Unlike the other personal-DB tables (no RLS by DRR-f97-2), these two tables are
 // ENABLE + FORCE ROW LEVEL SECURITY — the pilot's security condition 1b in the
 // ArchGate record. Every statement therefore runs through withUserContext(), which
-// sets app.user_id for the transaction, and also filters user_id explicitly.
+// sets app.user_id for the transaction, switches to the notes role, and also filters
+// user_id explicitly.
 
 import type { Pool } from "@neondatabase/serverless";
 import { withUserContext } from "../rls.js";
@@ -50,6 +51,9 @@ function toInbox(row: Row): NoteInbox {
   };
 }
 
+/** NOLOGIN, NOBYPASSRLS role created by migration 034; owns no tables, has rights only on the notes tables. */
+export const NOTES_DB_ROLE = "knowledge_notes";
+
 export function noteTables(env: NoteStoreEnv): { inbox: string; operations: string } {
   const schema = getKnowledgeSchema(env);
   return { inbox: `${schema}.note_inbox`, operations: `${schema}.note_operations` };
@@ -59,7 +63,13 @@ export function createPgNoteStore(env: NoteStoreEnv, userId: string, pool: Pool)
   if (!env.DATABASE_URL) throw new Error("DATABASE_URL is required for the note store");
   const connectionString = env.DATABASE_URL;
   const tables = noteTables(env);
-  const run = <T>(fn: Parameters<typeof withUserContext<T>>[2]) => withUserContext(connectionString, userId, fn, pool);
+  // Every statement runs as the narrow notes role, so row level security applies even when
+  // the service connects as the database owner (which bypasses it). If the service's login
+  // role is not a member of that role, the switch fails loudly instead of running unprotected.
+  const run = <T>(fn: Parameters<typeof withUserContext<T>>[2]) => withUserContext(connectionString, userId, async sql => {
+    await sql`SET LOCAL ROLE ${sql.unsafe(NOTES_DB_ROLE)}`;
+    return fn(sql);
+  }, pool);
 
   return {
     async getInbox() {

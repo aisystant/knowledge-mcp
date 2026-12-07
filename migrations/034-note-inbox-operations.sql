@@ -13,27 +13,26 @@
 -- withUserContext() (src/rls.ts), which sets app.user_id for the transaction; a query
 -- without that setting sees no rows.
 --
--- The worker role (the role in the service's DATABASE_URL) must be named at apply time: it
--- gets exactly the rights it needs and must NOT bypass row level security, otherwise the
--- FORCE policies below would not protect anything. The migration stops if it does.
+-- The service may connect as the database owner, which bypasses row level security. So the
+-- notes store switches to a narrow role for every statement (SET LOCAL ROLE knowledge_notes,
+-- src/layers/notes-store.ts): NOLOGIN, NOBYPASSRLS, rights only on these two tables. This
+-- migration grants that role to the user that applies it, so apply it AS THE SAME DATABASE
+-- USER THE SERVICE USES (the user in personal-knowledge-mcp's DATABASE_URL). If the service
+-- runs as another user, the role switch fails loudly ("permission denied to set role") —
+-- notes then refuse to work, they never run unprotected; fix with GRANT knowledge_notes TO <user>.
 --
--- Apply: psql (unpooled Neon endpoint of the personal DB, as the table owner)
---          -v ON_ERROR_STOP=1 -v worker_role=<role in DATABASE_URL> -f migrations/034-note-inbox-operations.sql
+-- Apply: psql "<personal DB, unpooled, service user>" -v ON_ERROR_STOP=1 -f migrations/034-note-inbox-operations.sql
 -- Roll back: migrations/034-note-inbox-operations-down.sql
 
 BEGIN;
 
-SELECT set_config('notes_migration.worker_role', :'worker_role', true);
-
 DO $$
-DECLARE
-  worker TEXT := current_setting('notes_migration.worker_role');
 BEGIN
-  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = worker) THEN
-    RAISE EXCEPTION 'worker role % does not exist', worker;
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'knowledge_notes') THEN
+    CREATE ROLE knowledge_notes NOLOGIN NOBYPASSRLS NOSUPERUSER NOINHERIT;
   END IF;
-  IF EXISTS (SELECT FROM pg_roles WHERE rolname = worker AND (rolbypassrls OR rolsuper)) THEN
-    RAISE EXCEPTION 'worker role % bypasses row level security; notes tables would be unprotected', worker;
+  IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'knowledge_notes' AND (rolbypassrls OR rolsuper OR rolcanlogin)) THEN
+    RAISE EXCEPTION 'role knowledge_notes must be NOLOGIN, NOBYPASSRLS and not superuser';
   END IF;
 END $$;
 
@@ -88,9 +87,10 @@ COMMENT ON TABLE knowledge.note_operations IS
 COMMENT ON COLUMN knowledge.note_inbox.enabled IS
   'Standing consent to append notes (pilot decision 28.11.2026); false = revoked, writes and retries refused.';
 
--- Least privilege for the worker: no DELETE (rows are kept for the retry window and undo;
+-- Least privilege for the notes role: no DELETE (rows are kept for the retry window and undo;
 -- deletion belongs to the data-erasure procedure, WP-554).
-GRANT USAGE ON SCHEMA knowledge TO :"worker_role";
-GRANT SELECT, INSERT, UPDATE ON knowledge.note_inbox, knowledge.note_operations TO :"worker_role";
+GRANT USAGE ON SCHEMA knowledge TO knowledge_notes;
+GRANT SELECT, INSERT, UPDATE ON knowledge.note_inbox, knowledge.note_operations TO knowledge_notes;
+GRANT knowledge_notes TO CURRENT_USER;
 
 COMMIT;
