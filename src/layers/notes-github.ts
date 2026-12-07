@@ -5,7 +5,8 @@
 import { githubCommitsApiUrl, githubContentsApiUrl, resolveSourcePath } from "../repository-path.js";
 import type { NoteCommitScan, NoteFileAccess, NoteFileRead, NotePutResult, NoteTargetRef } from "./notes.js";
 
-/** File access plus the repository's default branch, used by the readiness check. */
+/** File access plus the repository's default branch, used by the readiness check.
+ *  defaultBranch() is null when the repository cannot be read or takes no writes (archived). */
 export interface NoteRepositoryAccess extends NoteFileAccess {
   defaultBranch(): Promise<string | null>;
 }
@@ -147,7 +148,8 @@ export function createNoteFileAccessFactory(
         try {
           const response = await githubFetch(repositoryUrl, { headers, redirect: "manual", signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS) });
           if (!response.ok) return null;
-          const body = await response.json() as { default_branch?: unknown };
+          const body = await response.json() as { default_branch?: unknown; archived?: unknown };
+          if (body.archived === true) return null;
           return typeof body.default_branch === "string" ? body.default_branch : null;
         } catch {
           return null;

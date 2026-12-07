@@ -17,7 +17,8 @@
 
 import {
   buildNoteBlock, DEFAULT_NOTE_TIME_ZONE, findNoteOperation, formatNoteLines, hasAnyNoteMarker,
-  insertNoteBlock, newNotesFileContent, noteBlockHash, noteCommitTag, noteMarkerId, noteUndoCommitTag, removeNoteBlock, sha256Hex,
+  insertNoteBlock, isSameNoteApartFromTime, newNotesFileContent, noteBlockHash, noteCommitTag, noteMarkerId, noteUndoCommitTag,
+  removeNoteBlock, sha256Hex,
 } from "./notes-format.js";
 
 export const NOTE_RETRY_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -256,7 +257,8 @@ async function repeatOfExisting(
   if (row.sentAt) {
     // A write was sent and its outcome was never recorded: resolve by reading only, at any age.
     if (row.leaseUntil && row.leaseUntil > now) return result("in_progress", operationId);
-    return resolveUnknown(deps, row, operationId);
+    const block = buildNoteBlock(row.markerId, formatNoteLines(request.text, row.startedAt, request.sourceLabel, timeZone));
+    return resolveUnknown(deps, row, operationId, block.slice(0, -1));
   }
   if (!withinRetryWindow(row, now)) return result("retry_window_expired", operationId);
   if (row.leaseUntil && row.leaseUntil > now) return result("in_progress", operationId);
@@ -307,9 +309,14 @@ async function writeAttempts(
     if (current.state === "exists") {
       const lines = current.content.split("\n");
       const bounds = findNoteOperation(lines, row.markerId);
-      if (bounds && await noteBlockHash(lines.slice(bounds.start, bounds.end)) === blockHash) {
-        await deps.store.finishHeld(row.markerId, leaseToken, { status: "done", blockHash, fileSha: current.sha });
-        return result("done", operationId, { block_hash: blockHash, sha: current.sha, idempotent_replay: true });
+      const stored = bounds ? lines.slice(bounds.start, bounds.end) : null;
+      // A window's own writer may have put this note under the same marker a moment earlier
+      // (WP-262 F4: a redelivered message after switching writers). Keep the hash of the block
+      // that is really in the file, so undo finds it.
+      if (stored && isSameNoteApartFromTime(stored, block.slice(0, -1))) {
+        const storedHash = await noteBlockHash(stored);
+        await deps.store.finishHeld(row.markerId, leaseToken, { status: "done", blockHash: storedHash, fileSha: current.sha });
+        return result("done", operationId, { block_hash: storedHash, sha: current.sha, idempotent_replay: true });
       }
       if (bounds || hasAnyNoteMarker(lines, row.markerId)) {
         await deps.store.finishHeld(row.markerId, leaseToken, { status: "failed", failure: "в файле есть изменённый или неполный блок этой заметки" });
@@ -351,22 +358,26 @@ async function writeAttempts(
   return { ...(await giveBack("github_unavailable")), message: "Ящик меняется одновременно с записью — запись не отправлена, можно повторить." };
 }
 
-function resolveUnknown(deps: NoteDependencies, row: NoteOperationRow, operationId: string): Promise<NoteResult> {
+function resolveUnknown(
+  deps: NoteDependencies, row: NoteOperationRow, operationId: string, expected: string[],
+): Promise<NoteResult> {
   const unknown = async () => result("unknown", operationId, { block_hash: row.blockHash ?? undefined });
-  return withFile(deps, row.target, file => resolveUnknownByReading(deps, row, operationId, file), unknown);
+  return withFile(deps, row.target, file => resolveUnknownByReading(deps, row, operationId, expected, file), unknown);
 }
 
 async function resolveUnknownByReading(
-  deps: NoteDependencies, row: NoteOperationRow, operationId: string, file: NoteFileAccess,
+  deps: NoteDependencies, row: NoteOperationRow, operationId: string, expected: string[], file: NoteFileAccess,
 ): Promise<NoteResult> {
   const unknown = result("unknown", operationId, { block_hash: row.blockHash ?? undefined });
   const current = await file.read();
   if (current.state === "exists" && row.blockHash) {
     const lines = current.content.split("\n");
     const bounds = findNoteOperation(lines, row.markerId);
-    if (bounds && await noteBlockHash(lines.slice(bounds.start, bounds.end)) === row.blockHash) {
-      await deps.store.finishResolved(row.markerId, deps.now(), { status: "done", blockHash: row.blockHash, fileSha: current.sha });
-      return result("done", operationId, { block_hash: row.blockHash, sha: current.sha, idempotent_replay: true });
+    const stored = bounds ? lines.slice(bounds.start, bounds.end) : null;
+    if (stored && isSameNoteApartFromTime(stored, expected)) {
+      const storedHash = await noteBlockHash(stored);
+      await deps.store.finishResolved(row.markerId, deps.now(), { status: "done", blockHash: storedHash, fileSha: current.sha });
+      return result("done", operationId, { block_hash: storedHash, sha: current.sha, idempotent_replay: true });
     }
     if (bounds || hasAnyNoteMarker(lines, row.markerId)) return unknown;
   }

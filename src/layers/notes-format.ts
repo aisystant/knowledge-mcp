@@ -81,6 +81,16 @@ export function buildNoteBlock(markerId: string, noteLines: string[]): string[] 
   return [noteMarker(markerId, "start"), ...noteLines, noteMarker(markerId, "end"), ""];
 }
 
+const NOTE_TIME_PREFIX = /^<sub>\d{1,2} \S+, \d{2}:\d{2}/;
+
+/** The same note written at another moment: every line matches apart from the time on its date line. */
+export function isSameNoteApartFromTime(stored: string[], expected: string[]): boolean {
+  if (stored.length !== expected.length) return false;
+  const dateLine = expected.findIndex(line => NOTE_TIME_PREFIX.test(line));
+  const withoutTime = (line: string, i: number) => (i === dateLine ? line.replace(NOTE_TIME_PREFIX, "<sub>") : line);
+  return stored.every((line, i) => withoutTime(line, i) === withoutTime(expected[i], i));
+}
+
 /** Short fingerprint of the block from start marker to end marker inclusive (bot: note_block_hash). */
 export async function noteBlockHash(blockWithoutTrailingBlank: string[]): Promise<string> {
   return (await sha256Hex(blockWithoutTrailingBlank.join("\n"))).slice(0, 12);

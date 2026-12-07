@@ -143,39 +143,91 @@ async function setInbox(args: Record<string, unknown>, tool: NoteToolContext): P
     const denied = await tool.authorizeWrite({ source, path });
     if (denied) return { kind: "denied", denyResponse: denied };
   }
+  // Consent is saved only for a target the service can really write to: a window that finds
+  // the inbox not ready must be left exactly where it was, not with a switched-off setting.
+  if (enabled) {
+    const expected = parseExpected(args);
+    if ("invalid" in expected) return { kind: "invalid", message: expected.invalid };
+    const { matches, ...readiness } = await checkTarget(tool, { source, path }, expected);
+    if (!matches) return { kind: "ok", payload: { outcome: "not_ready", ready: false, ...readiness } };
+  }
   const inbox = await tool.store.setInbox({ source, path, enabled });
   return { kind: "ok", payload: { outcome: "ok", configured: true, source: inbox.source, path: inbox.path, enabled: inbox.enabled } };
 }
 
-/** Readiness for switching a person to platform-written notes; the window only reads the answer. */
-async function inboxStatus(args: Record<string, unknown>, tool: NoteToolContext): Promise<NoteToolResponse> {
-  if (args.expected_branch !== undefined && typeof args.expected_branch !== "string") {
-    return { kind: "invalid", message: "expected_branch должен быть строкой." };
-  }
-  const inbox = await tool.store.getInbox();
-  const checks: Record<string, boolean | null> = {
-    configured: inbox !== null,
-    enabled: inbox?.enabled ?? false,
-    source_connected: inbox ? tool.ctx.sourceNames.includes(inbox.source) : false,
-    write_access: false,
-    branch_matches: null,
+/** What the calling window believes the inbox leads to; every given value must match. */
+interface ExpectedTarget {
+  repository?: string;
+  branch?: string;
+  path?: string;
+}
+
+const EXPECTED_ARGUMENTS = ["expected_repository", "expected_branch", "expected_path"] as const;
+
+function parseExpected(args: Record<string, unknown>): ExpectedTarget | { invalid: string } {
+  const wrong = EXPECTED_ARGUMENTS.find(name => args[name] !== undefined && typeof args[name] !== "string");
+  if (wrong) return { invalid: `${wrong} должен быть строкой.` };
+  return {
+    repository: args.expected_repository as string | undefined,
+    branch: args.expected_branch as string | undefined,
+    path: args.expected_path as string | undefined,
   };
+}
+
+/** Where a target really leads: write access plus the repository, branch and path behind it. */
+async function checkTarget(tool: NoteToolContext, target: NoteTargetRef, expected: ExpectedTarget) {
+  const userSource = tool.ctx.sources.find(s => s.source === target.source);
+  const connected = userSource !== undefined && tool.ctx.sourceNames.includes(target.source);
+  const repository = userSource ? `${userSource.githubOwner}/${userSource.githubRepo}` : null;
+  let path: string | null = null;
   let defaultBranch: string | null = null;
-  if (inbox && checks.source_connected) {
-    const file = await tool.openFile({ source: inbox.source, path: inbox.path });
+  try {
+    path = userSource ? resolveSourcePath(userSource.pathPrefix, target.path).fullPath : null;
+    const file = connected ? await tool.openFile(target) : null;
     if (file) {
       try {
-        checks.write_access = true;
         defaultBranch = await file.defaultBranch();
-        if (typeof args.expected_branch === "string") {
-          checks.branch_matches = defaultBranch !== null && defaultBranch === args.expected_branch;
-        }
       } finally {
         await file.release();
       }
     }
+  } catch (err) {
+    console.error(JSON.stringify({ event: "note_target_check_failed", error: err instanceof Error ? err.name : "unknown" }));
   }
-  const ready = checks.configured === true && checks.enabled === true && checks.source_connected === true
-    && checks.write_access === true && checks.branch_matches !== false;
-  return { kind: "ok", payload: { outcome: ready ? "ready" : "not_ready", ready, checks, default_branch: defaultBranch } };
+  // A minted token proves little: the repository must also answer and take writes.
+  const writeAccess = defaultBranch !== null;
+  const checks = {
+    source_connected: connected,
+    write_access: writeAccess,
+    // GitHub repository names are case-insensitive; branches and paths are not.
+    repository_matches: expected.repository === undefined ? null
+      : repository?.toLowerCase() === expected.repository.toLowerCase(),
+    branch_matches: expected.branch === undefined ? null : defaultBranch === expected.branch,
+    path_matches: expected.path === undefined ? null : path === expected.path,
+  };
+  const matches = connected && writeAccess
+    && checks.repository_matches !== false && checks.branch_matches !== false && checks.path_matches !== false;
+  return { matches, checks, default_branch: defaultBranch, repository, repository_path: path };
+}
+
+/** Readiness for switching a person to platform-written notes; the window only reads the answer. */
+async function inboxStatus(args: Record<string, unknown>, tool: NoteToolContext): Promise<NoteToolResponse> {
+  const expected = parseExpected(args);
+  if ("invalid" in expected) return { kind: "invalid", message: expected.invalid };
+  const inbox = await tool.store.getInbox();
+  const target = inbox
+    ? await checkTarget(tool, { source: inbox.source, path: inbox.path }, expected)
+    : null;
+  const checks = {
+    configured: inbox !== null,
+    enabled: inbox?.enabled ?? false,
+    ...(target?.checks ?? {
+      source_connected: false, write_access: false,
+      repository_matches: null, branch_matches: null, path_matches: null,
+    }),
+  };
+  const ready = checks.enabled && target?.matches === true;
+  return { kind: "ok", payload: {
+    outcome: ready ? "ready" : "not_ready", ready, checks, default_branch: target?.default_branch ?? null,
+  } };
 }

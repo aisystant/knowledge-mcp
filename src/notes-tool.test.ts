@@ -79,14 +79,84 @@ describe("handleNoteToolCall", () => {
       .toMatchObject({ kind: "ok", payload: { ready: true, default_branch: "main" } });
     expect(await handleNoteToolCall("note_inbox", { action: "status", expected_branch: "master" }, tool))
       .toMatchObject({ kind: "ok", payload: { ready: false, checks: { branch_matches: false } } });
-    expect(released()).toBe(2);
+    expect(released()).toBe(3); // one file lease for the enabling check, two for the status calls
   });
 
   it("status without write access is not ready", async () => {
     const { tool } = context({ openFile: async () => null });
-    await handleNoteToolCall("note_inbox", { action: "set", source: "DS-my-strategy", path: "inbox/n.md", enabled: true }, tool);
+    await handleNoteToolCall("note_inbox", { action: "set", source: "DS-my-strategy", path: "inbox/n.md", enabled: false }, tool);
     expect(await handleNoteToolCall("note_inbox", { action: "status" }, tool))
       .toMatchObject({ kind: "ok", payload: { ready: false, checks: { write_access: false } } });
+  });
+
+  it("enabling saves nothing when the service cannot write to the target", async () => {
+    const { tool } = context({ openFile: async () => null });
+    const response = await handleNoteToolCall("note_inbox", { action: "set", source: "DS-my-strategy", path: "inbox/n.md", enabled: true }, tool);
+    expect(response).toMatchObject({ kind: "ok", payload: { outcome: "not_ready", ready: false, checks: { write_access: false } } });
+    expect(await handleNoteToolCall("note_inbox", { action: "get" }, tool)).toEqual({ kind: "ok", payload: { outcome: "ok", configured: false } });
+  });
+
+  it.each([
+    ["expected_repository", "o/other", "repository_matches"],
+    ["expected_branch", "master", "branch_matches"],
+    ["expected_path", "inbox/other.md", "path_matches"],
+  ])("enabling with a different %s saves nothing", async (argument, value, check) => {
+    const { tool } = context();
+    const response = await handleNoteToolCall("note_inbox",
+      { action: "set", source: "DS-my-strategy", path: "inbox/n.md", enabled: true, [argument]: value }, tool);
+    expect(response).toMatchObject({ kind: "ok", payload: { outcome: "not_ready", checks: { [check]: false } } });
+    expect(await handleNoteToolCall("note_inbox", { action: "get" }, tool)).toEqual({ kind: "ok", payload: { outcome: "ok", configured: false } });
+  });
+
+  it("enabling succeeds when repository (any letter case), branch and path all match", async () => {
+    const { tool } = context();
+    const response = await handleNoteToolCall("note_inbox", {
+      action: "set", source: "DS-my-strategy", path: "inbox/n.md", enabled: true,
+      expected_repository: "O/ds-my-strategy", expected_branch: "main", expected_path: "inbox/n.md",
+    }, tool);
+    expect(response).toMatchObject({ kind: "ok", payload: { outcome: "ok", enabled: true } });
+  });
+
+  it("a repository that does not answer is not ready even without an expected branch", async () => {
+    const access = { defaultBranch: async () => null, release: async () => {} } as unknown as NoteRepositoryAccess;
+    const { tool } = context({ openFile: async () => access });
+    expect(await handleNoteToolCall("note_inbox", { action: "set", source: "DS-my-strategy", path: "inbox/n.md", enabled: true }, tool))
+      .toMatchObject({ payload: { outcome: "not_ready", checks: { write_access: false } } });
+  });
+
+  it("a failing token request answers not_ready instead of an error", async () => {
+    const { tool } = context({ openFile: async () => { throw new Error("mint failed"); } });
+    expect(await handleNoteToolCall("note_inbox", { action: "set", source: "DS-my-strategy", path: "inbox/n.md", enabled: true }, tool))
+      .toMatchObject({ payload: { outcome: "not_ready", checks: { write_access: false } } });
+  });
+
+  it("a refused change keeps the stored setting, and revoking needs no readiness", async () => {
+    const { tool } = context();
+    const set = (extra: Record<string, unknown>) =>
+      handleNoteToolCall("note_inbox", { action: "set", source: "DS-my-strategy", path: "inbox/a.md", enabled: true, ...extra }, tool);
+    const stored = (enabled: boolean) => ({ kind: "ok", payload: { outcome: "ok", configured: true, source: "DS-my-strategy", path: "inbox/a.md", enabled } });
+    await set({});
+    await set({ path: "inbox/b.md", expected_branch: "master" });
+    expect(await handleNoteToolCall("note_inbox", { action: "get" }, tool)).toEqual(stored(true));
+    tool.openFile = async () => { throw new Error("must not be opened to revoke"); };
+    await set({ enabled: false, expected_branch: "master" });
+    expect(await handleNoteToolCall("note_inbox", { action: "get" }, tool)).toEqual(stored(false));
+  });
+
+  it("a non-string expectation is invalid on set and status", async () => {
+    const { tool } = context();
+    expect((await handleNoteToolCall("note_inbox", { action: "set", source: "DS-my-strategy", path: "inbox/n.md", enabled: true, expected_path: 1 }, tool)).kind).toBe("invalid");
+    expect((await handleNoteToolCall("note_inbox", { action: "status", expected_repository: [] }, tool)).kind).toBe("invalid");
+  });
+
+  it("a path prefix of the source is part of the compared path", async () => {
+    const { tool } = context({ ctx: { userId: "u1", sourceNames: ["pack"],
+      sources: [{ source: "pack", githubOwner: "o", githubRepo: "r", pathPrefix: "docs", sourceType: "pack" }] } });
+    const enable = { action: "set", source: "pack", path: "n.md", enabled: true };
+    expect(await handleNoteToolCall("note_inbox", { ...enable, expected_path: "n.md" }, tool))
+      .toMatchObject({ payload: { outcome: "not_ready", repository_path: "docs/n.md" } });
+    expect(await handleNoteToolCall("note_inbox", { ...enable, expected_path: "docs/n.md" }, tool))
+      .toMatchObject({ payload: { outcome: "ok" } });
   });
 });
 
