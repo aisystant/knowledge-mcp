@@ -37,6 +37,9 @@ export { normalizeSearchResultLimit } from "./search-limits.js";
 
 import { neon, type NeonQueryFunction, type Pool } from "@neondatabase/serverless";
 import { withUserContext, createRequestPool } from "./rls.js";
+import { handleNoteToolCall, isNoteToolCall } from "./notes-tool.js";
+import { createPgNoteStore } from "./layers/notes-store.js";
+import { createNoteFileAccessFactory } from "./layers/notes-github.js";
 import { resolveVectorScanConfig, applyVectorScanSettings, isStatementTimeout, VectorScanTimeoutError, type VectorScanEnv } from "./vector-scan.js";
 import { beginObservation, enqueueObservation, recordObservationFeedback, expireObservations,
   type ObservationEnv, type ObservationRuntime } from "./retrieval-observations.js";
@@ -3326,15 +3329,35 @@ export const PRIVATE_TOOLS = [
         source: { type: "string", description: "Target repo (source name)" },
         path: { type: "string", description: "File path relative to repo root (e.g. 'notes/my-note.md')" },
         content: { type: "string", description: "Required for mode:'replace' (default): the file's full content. Required for mode:'append': just the fragment to add at the end — never resend the rest of the file. Must be omitted for mode:'str_replace', which uses old_string/new_string instead." },
-        mode: { type: "string", enum: ["replace", "append", "str_replace"], description: "'replace' (default): content is the whole file, as today. 'append' (WP-7 Ф204): content is a fragment added after the current end of an EXISTING file. The join is normalised, not byte-wise: trailing line breaks of the file and leading line breaks of the fragment are removed and exactly one line break (CRLF if the file mostly uses CRLF, otherwise LF) is put between them, so append never inserts a blank line; a file that is empty or only line breaks is replaced by the fragment. To insert a blank line or exact bytes use str_replace with a unique anchor, or replace. 'str_replace' (WP-7 Ф204): old_string/new_string replace one exact piece of an EXISTING file. append/str_replace both require expected_sha and an already-existing file; the server reads the current file and writes the result in one commit — you never read or resend the rest of it. Not for creating new files." },
+        mode: { type: "string", enum: ["replace", "append", "str_replace", "note", "note_undo"], description: "'note' / 'note_undo' (WP-262 F4): a quick note to the person's own notes inbox — the service picks the file (note_inbox), builds the block and inserts it under the header; pass operation_id and text only, never source/path/content. A repeat with the same operation_id never writes twice; outcome is done | in_progress | unknown (the write may or may not have landed — tell the person to check the inbox, do not resend) | failed | consent_revoked | not_configured. 'note_undo' removes that note by operation_id. 'replace' (default): content is the whole file, as today. 'append' (WP-7 Ф204): content is a fragment added after the current end of an EXISTING file. The join is normalised, not byte-wise: trailing line breaks of the file and leading line breaks of the fragment are removed and exactly one line break (CRLF if the file mostly uses CRLF, otherwise LF) is put between them, so append never inserts a blank line; a file that is empty or only line breaks is replaced by the fragment. To insert a blank line or exact bytes use str_replace with a unique anchor, or replace. 'str_replace' (WP-7 Ф204): old_string/new_string replace one exact piece of an EXISTING file. append/str_replace both require expected_sha and an already-existing file; the server reads the current file and writes the result in one commit — you never read or resend the rest of it. Not for creating new files." },
         old_string: { type: "string", minLength: 1, description: "mode:'str_replace' only. The exact text to replace — must occur in the current file's content EXACTLY ONCE (byte-for-byte, including whitespace and line endings). Zero matches: error fragment_not_found. Two or more: error fragment_ambiguous with every match's line number — add surrounding lines to old_string until it is unique, do not guess which one was meant." },
         new_string: { type: "string", description: "mode:'str_replace' only. Replaces the single old_string match verbatim — no line-break or whitespace normalization is applied to either string." },
         dry_run: { type: "boolean", description: "mode:'str_replace' only. true: run every check (expected_sha, uniqueness) and report the result (matching_lines) WITHOUT writing anything — use to confirm old_string is unique before committing to the real call. Never retries even with on_conflict:'retry' (default false)." },
         on_conflict: { type: "string", enum: ["fail", "retry"], description: "mode:'append'/'str_replace' only. 'fail' (default): a concurrent edit since expected_sha was read is reported as version_mismatch, nothing is written — re-read and retry yourself. 'retry': the server re-reads the current file and tries again, up to 3 times. For append this is always safe (appending never overwrites someone else's edit, both survive). For str_replace it is safe only when old_string is STILL the sole match in the freshly re-read content — if someone else's edit broke that, retry stops and reports fragment_not_found/fragment_ambiguous instead of guessing. Ignored for mode:'replace'." },
         operation_id: { type: "string", minLength: 1, maxLength: 128, description: "mode:'append'/'str_replace' only (ignored by dry_run). An id you generate once per logical edit and send on every retry of that SAME call (e.g. after a dropped response). If a prior call with this id already committed, you get that same result back (idempotent_replay: true) instead of the edit being applied a second time. Best-effort (checked against the last 10 commits on the path): a retry sent before the earlier call's commit becomes visible, or after 10+ other commits landed on the same path meanwhile, can still duplicate the edit — do not rely on this alone for a file multiple agents write to concurrently. Reuse across different edits defeats this — generate a new one each time you decide to make a new edit." },
+        text: { type: "string", description: "mode:'note' only. The note text as the person wrote or dictated it (up to 8000 characters)." },
+        source_label: { type: "string", enum: ["голос", "Siri"], description: "mode:'note' only. How the note was entered when not typed; shown next to the note time." },
+        time_zone: { type: "string", description: "mode:'note' only. IANA zone for the note time shown in the file; default Europe/Moscow." },
         expected_sha: { type: "string", pattern: "^([0-9a-fA-F]{40}|[0-9a-fA-F]{64})$", description: "sha from get_document(include_sha: true). Required whenever the path already exists — omitting it there is refused with reason: sha_required (not a silent overwrite); required unconditionally for mode:'append'/'str_replace'. If the file changed since you read it, the write is refused with reason: version_mismatch instead (on_conflict:'retry' resolves this itself instead of refusing, where safe — see on_conflict). Omit only when creating a brand-new file with mode:'replace' (never pass an empty string)." },
       },
-      required: ["source", "path"],
+      // source/path are required by every mode except note/note_undo; the handler checks per mode.
+      required: [],
+    },
+  },
+  {
+    // WP-262 F4 stage 2: the person's notes inbox and their standing consent to append to it.
+    name: "note_inbox",
+    description: "The person's quick-notes inbox (WP-262 F4). action:'get' — current setting. action:'set' — source, path (a Markdown file inside a connected source) and enabled; enabled:true means the person explicitly turned on platform-written notes, enabled:false revokes it (new notes and retries are refused, undo keeps working). Call 'set' only on the person's own explicit action, never on your own initiative. action:'status' — readiness to write (configured, enabled, source connected, write access, optional expected_branch equals the repository default branch).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["get", "set", "status"] },
+        source: { type: "string", description: "action:'set' only. A connected source name." },
+        path: { type: "string", description: "action:'set' only. Markdown file of the inbox, e.g. inbox/fleeting-notes.md." },
+        enabled: { type: "boolean", description: "action:'set' only. The person's own choice: true = append notes, false = revoked." },
+        expected_branch: { type: "string", description: "action:'status' only. Branch the window used so far; readiness fails if it is not the default branch." },
+      },
+      required: ["action"],
     },
   },
   {
@@ -3745,6 +3768,48 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
           });
           const meta = (params as { _meta?: Record<string, unknown> })._meta;
           const requestId = typeof meta?.request_id === "string" ? meta.request_id : undefined;
+
+          // WP-262 F4 stage 2: quick notes resolve their target inside the service, so the
+          // write-scope check runs on that resolved target (handleNoteToolCall), not on args.
+          if (isNoteToolCall(toolName, args)) {
+            const noteDsn = env.DATABASE_URL;
+            if (!noteDsn) return toolError(id, "Запись заметок недоступна: база не настроена.", "validation");
+            const notePool = createRequestPool(noteDsn);
+            try {
+              const noteResponse = await handleNoteToolCall(toolName, args, {
+                userId: principal.userId,
+                ctx,
+                store: createPgNoteStore(env, principal.userId, notePool),
+                openFile: createNoteFileAccessFactory(env, ctx),
+                authorizeWrite: async target => {
+                  try {
+                    await guard.authorize(principal, {
+                      toolName: "personal_write",
+                      // Only the resolved target: the note text never leaves the notes module.
+                      args: { source: target.source, path: target.path },
+                      requestId,
+                      activeSources: ctx.sourceNames,
+                      indicatorsDatabaseUrl: env.INDICATORS_DATABASE_URL,
+                      scopeGuardMode: env.SCOPE_GUARD_MODE,
+                      policy: "configured",
+                      requiresPath: true,
+                    });
+                    return null;
+                  } catch (err) {
+                    if (err instanceof ScopeDeniedError) return err.denyResponse;
+                    throw err;
+                  }
+                },
+                now: () => new Date(),
+                newLeaseToken: () => crypto.randomUUID(),
+              });
+              if (noteResponse.kind === "invalid") return toolError(id, noteResponse.message, "validation");
+              if (noteResponse.kind === "denied") return toolError(id, { error: noteResponse.denyResponse }, "auth");
+              return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(noteResponse.payload, null, 2) }] } };
+            } finally {
+              await notePool.end().catch(err => console.error("[notes] pool.end() failed (contained):", err));
+            }
+          }
 
           // write / propose_capture / delete / disconnect_source / purge_source go through
           // the bridge write-scope check. `delete`/`disconnect_source`/`purge_source` reuse

@@ -32,6 +32,8 @@ export interface Principal {
  */
 export const PRIVATE_TOOL_NAMES: ReadonlySet<string> = new Set([
   "write",
+  // WP-262 F4 stage 2: the person's quick-notes inbox setting and readiness.
+  "note_inbox",
   "propose_capture",
   "delete",
   "new_post",
