@@ -1,7 +1,7 @@
 // Acceptance scenarios from the DRR (WP-262 F4 stage 2, peer session 2026-12-07-03 rounds 2-4):
 // every repeat path must end in exactly one note or in an honest "unknown" without a second write.
 import { describe, expect, it } from "vitest";
-import { findNoteOperation, noteCommitTag, noteMarkerId, sha256Hex } from "./notes-format.js";
+import { buildNoteBlock, findNoteOperation, formatNoteLines, insertNoteBlock, noteCommitTag, noteMarkerId, sha256Hex } from "./notes-format.js";
 import {
   NOTE_LEASE_MS, NOTE_RETRY_WINDOW_MS, undoNote, writeNote,
   type NoteDependencies, type NoteFileAccess, type NoteFinish, type NoteInbox, type NoteOperationRow, type NotePutResult, type NoteStore,
@@ -298,6 +298,55 @@ describe("writeNote", () => {
     const { store, deps } = setup();
     await write(deps);
     expect(JSON.stringify([...store.rows.values()])).not.toContain("Ильшат");
+  });
+});
+
+describe("a block already written under the same marker by the window itself", () => {
+  const writtenEarlier = async (repo: { content: string | null }, text: string) => {
+    const marker = await noteMarkerId(USER, OP);
+    const earlier = new Date("2026-12-07T05:58:00Z");
+    repo.content = insertNoteBlock(repo.content!, buildNoteBlock(marker, formatNoteLines(text, earlier, null)));
+    return marker;
+  };
+
+  it("counts as written when only the time differs, and undo removes it", async () => {
+    const { repo, deps } = setup();
+    const before = repo.content;
+    const marker = await writtenEarlier(repo, TEXT);
+    expect(await write(deps)).toMatchObject({ outcome: "done", idempotent_replay: true });
+    expect(repo.puts).toBe(0);
+    expect(repo.blockCount(marker)).toBe(1);
+    expect((await undoNote(deps, { userId: USER, operationId: OP })).outcome).toBe("undone");
+    expect(repo.content).toBe(before);
+  });
+
+  it("settles a lost answer the same way, so undo works", async () => {
+    const { repo, deps, advance } = setup();
+    const before = repo.content;
+    const lost = repo.access();
+    deps.openFile = async () => ({ ...lost, put: async () => ({ kind: "unknown" as const }) });
+    expect((await write(deps)).outcome).toBe("unknown");
+    deps.openFile = async () => repo.access();
+    const marker = await writtenEarlier(repo, TEXT);
+    advance(10 * 60 * 1000);
+    expect(await write(deps)).toMatchObject({ outcome: "done", idempotent_replay: true });
+    expect(repo.blockCount(marker)).toBe(1);
+    expect((await undoNote(deps, { userId: USER, operationId: OP })).outcome).toBe("undone");
+    expect(repo.content).toBe(before);
+  });
+
+  it("is still a refusal when the source label differs", async () => {
+    const { repo, deps } = setup();
+    await writtenEarlier(repo, TEXT);
+    expect((await write(deps, TEXT, "Siri")).outcome).toBe("failed");
+    expect(repo.puts).toBe(0);
+  });
+
+  it("is still a refusal when the text differs", async () => {
+    const { repo, deps } = setup();
+    await writtenEarlier(repo, "Другая заметка");
+    expect((await write(deps)).outcome).toBe("failed");
+    expect(repo.puts).toBe(0);
   });
 });
 
