@@ -39,12 +39,17 @@ export type MemoryAdmission =
   | { kind: "accepted" | "replayed"; operation: MemoryOperation }
   | { kind: "conflict" | "invalid" | "no_repository" | "quarantine" };
 
+export interface StoredMemoryAdmission {
+  fingerprint: string;
+  operation: MemoryOperation;
+}
+
 export interface MemoryQueueStore {
   /** The checks and queue entry commit together. The store is bound to the authenticated account. */
   admit(submission: MemorySubmission): Promise<
     { kind: "accepted" | "replayed"; operation: MemoryOperation } | { kind: "conflict" }
   >;
-  getOperation(operationId: string): Promise<MemoryOperation | null>;
+  getAdmission(operationId: string): Promise<StoredMemoryAdmission | null>;
 }
 
 export interface MemoryQueueDependencies {
@@ -81,11 +86,29 @@ export function createMemoryQueue(deps: MemoryQueueDependencies) {
       const fingerprint = await sha256Hex(JSON.stringify([
         target.source, target.branch, write.noteId, write.expectedVersion, write.markdown,
       ]));
-      const review = await deps.review(write, target);
-      if (review.kind !== "allowed") return review;
-      if (!validMarkdown(review.markdown) || !review.provenanceCodes.every(code => PROVENANCE_CODE.test(code))) {
-        throw new Error("Invalid output from memory write review");
+      const findReplay = async () => {
+        const accepted = await deps.store.getAdmission(write.operationId);
+        if (!accepted) return null;
+        if (accepted.fingerprint !== fingerprint) return { kind: "conflict" } as const;
+        return { kind: "replayed", operation: accepted.operation } as const;
+      };
+      const replay = await findReplay();
+      if (replay) return replay;
+
+      let review: ReviewedMemoryWrite;
+      try {
+        review = await deps.review(write, target);
+        if (review.kind === "allowed" &&
+            (!validMarkdown(review.markdown) || !review.provenanceCodes.every(code => PROVENANCE_CODE.test(code)))) {
+          throw new Error("Invalid output from memory write review");
+        }
+      } catch (error) {
+        const concurrentReplay = await findReplay();
+        if (concurrentReplay) return concurrentReplay;
+        throw error;
       }
+      // A concurrent request may have been accepted while this attempt was reviewing.
+      if (review.kind !== "allowed") return await findReplay() ?? review;
 
       return deps.store.admit({
         ...write,
@@ -98,7 +121,7 @@ export function createMemoryQueue(deps: MemoryQueueDependencies) {
 
     async readOperation(operationId: string): Promise<MemoryOperation | null> {
       if (!validateOperationId(operationId)) return null;
-      return deps.store.getOperation(operationId);
+      return (await deps.store.getAdmission(operationId))?.operation ?? null;
     },
   };
 }
