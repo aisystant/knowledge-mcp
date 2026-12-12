@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
-  createMemoryQueue, type MemoryOperation, type MemoryQueueStore, type MemorySubmission,
+  createMemoryQueue, type MemoryOperation, type MemoryQueueStore,
   type MemoryWrite, type ReviewedMemoryWrite,
 } from "./memory-queue.js";
 
@@ -20,7 +20,7 @@ const receipt: MemoryOperation = {
 function testQueue() {
   const store = {
     admit: vi.fn<MemoryQueueStore["admit"]>(async () => ({ kind: "accepted", operation: receipt })),
-    getOperation: vi.fn<MemoryQueueStore["getOperation"]>(async () => receipt),
+    getAdmission: vi.fn<MemoryQueueStore["getAdmission"]>(async () => null),
   };
   const resolveTarget = vi.fn<() => Promise<typeof target | null>>(async () => target);
   const review = vi.fn<(input: Readonly<MemoryWrite>) => Promise<ReviewedMemoryWrite>>(
@@ -45,25 +45,46 @@ describe("shared memory queue entry points", () => {
       fingerprint: expect.stringMatching(/^[0-9a-f]{64}$/),
       provenanceCodes: ["PROV_SESSION_MISSING", "PROV_WP_MISSING"],
     });
+    store.getAdmission.mockResolvedValue({ fingerprint: store.admit.mock.calls[0][0].fingerprint, operation: receipt });
     expect(await queue.readOperation(write.operationId)).toEqual(receipt);
-    expect(store.getOperation).toHaveBeenCalledWith(write.operationId);
+    expect(store.getAdmission).toHaveBeenLastCalledWith(write.operationId);
   });
 
   it("uses the original request and target for replay identity", async () => {
     const { queue, review, store, resolveTarget } = testQueue();
     await queue.admit(write);
-    review.mockResolvedValue({ kind: "allowed", markdown: "Иной результат проверяющего", provenanceCodes: [] });
-    store.admit.mockResolvedValueOnce({ kind: "replayed", operation: receipt });
+    store.getAdmission.mockResolvedValue({ fingerprint: store.admit.mock.calls[0][0].fingerprint, operation: receipt });
+    review.mockRejectedValue(new Error("review must not run again"));
+
     expect(await queue.admit(write)).toEqual({ kind: "replayed", operation: receipt });
-    store.admit.mockResolvedValueOnce({ kind: "conflict" });
     expect(await queue.admit({ ...write, markdown: "Другой текст" })).toEqual({ kind: "conflict" });
     resolveTarget.mockResolvedValueOnce({ ...target, branch: "another" });
-    await queue.admit(write);
+    expect(await queue.admit(write)).toEqual({ kind: "conflict" });
+    expect(review).toHaveBeenCalledTimes(1);
+    expect(store.admit).toHaveBeenCalledTimes(1);
+  });
 
-    const fingerprint = (submission: MemorySubmission) => submission.fingerprint;
-    const fingerprints = store.admit.mock.calls.map(([submission]) => fingerprint(submission));
-    expect(fingerprints[0]).toBe(fingerprints[1]);
-    expect(new Set(fingerprints).size).toBe(3);
+  it("returns a concurrent matching admission when a stale review reports conflict", async () => {
+    const { queue, review, store } = testQueue();
+    await queue.admit(write);
+    const earlier = { fingerprint: store.admit.mock.calls[0][0].fingerprint, operation: receipt };
+    store.admit.mockClear();
+    store.getAdmission.mockResolvedValueOnce(null).mockResolvedValueOnce(earlier);
+    review.mockResolvedValueOnce({ kind: "conflict" });
+
+    expect(await queue.admit(write)).toEqual({ kind: "replayed", operation: receipt });
+    expect(store.admit).not.toHaveBeenCalled();
+  });
+
+  it("returns a concurrent matching admission when the review throws", async () => {
+    const { queue, review, store } = testQueue();
+    await queue.admit(write);
+    const earlier = { fingerprint: store.admit.mock.calls[0][0].fingerprint, operation: receipt };
+    store.getAdmission.mockResolvedValueOnce(null).mockResolvedValueOnce(earlier);
+    review.mockRejectedValueOnce(new Error("review unavailable"));
+
+    expect(await queue.admit(write)).toEqual({ kind: "replayed", operation: receipt });
+    expect(store.admit).toHaveBeenCalledTimes(1);
   });
 
   it("keeps a quarantined note and a failed review out of persistence", async () => {
@@ -79,6 +100,7 @@ describe("shared memory queue entry points", () => {
     const { queue, resolveTarget, review, store } = testQueue();
     resolveTarget.mockResolvedValue(null);
     expect(await queue.admit(write)).toEqual({ kind: "no_repository" });
+    expect(store.getAdmission).not.toHaveBeenCalled();
     expect(review).not.toHaveBeenCalled();
     expect(store.admit).not.toHaveBeenCalled();
   });
@@ -93,7 +115,7 @@ describe("shared memory queue entry points", () => {
     }
     expect(await queue.readOperation(" ")).toBeNull();
     expect(resolveTarget).not.toHaveBeenCalled();
-    expect(store.getOperation).not.toHaveBeenCalled();
+    expect(store.getAdmission).not.toHaveBeenCalled();
   });
 
   it("fails closed if the reviewer returns unsafe or malformed output", async () => {

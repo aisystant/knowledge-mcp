@@ -25,7 +25,13 @@ function fixture() {
   });
   const access: MemoryToolAccess = {
     queue: createMemoryQueue({
-      store: { admit, async getOperation(id) { return writes.get(id)?.receipt ?? null; } },
+      store: {
+        admit,
+        async getAdmission(id) {
+          const earlier = writes.get(id);
+          return earlier ? { fingerprint: earlier.fingerprint, operation: earlier.receipt } : null;
+        },
+      },
       resolveTarget: async () => ({ source: "example/test-memory", branch: "main" }),
       review: createMemoryWriteReviewer({
         screen: async () => "allowed",

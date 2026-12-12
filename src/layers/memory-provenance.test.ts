@@ -43,12 +43,13 @@ function trial() {
     flow.push("admitted");
     return { kind: "accepted", operation };
   });
+  const getAdmission = vi.fn<MemoryQueueStore["getAdmission"]>(async () => null);
   const queue = createMemoryQueue({
-    store: { admit, async getOperation() { return operation; } },
+    store: { admit, getAdmission },
     resolveTarget: async () => target,
     review: analyze,
   });
-  return { write, flow, screen, verifySource, readPrevious, admit, queue };
+  return { write, flow, screen, verifySource, readPrevious, admit, getAdmission, queue };
 }
 
 describe("memory provenance contract", () => {
@@ -86,6 +87,19 @@ describe("memory provenance contract", () => {
     expect(admit.mock.calls[0][0]).toMatchObject({ markdown: final, provenanceCodes: [] });
     expect(screen).toHaveBeenCalledWith(final);
     expect(verifySource).not.toHaveBeenCalled();
+  });
+
+  it("returns the old receipt after the accepted edit has advanced the Git version", async () => {
+    const { write, admit, screen, readPrevious, getAdmission, queue } = trial();
+    const edit = { ...write, expectedVersion: sha };
+    expect(await queue.admit(edit)).toEqual({ kind: "accepted", operation });
+    getAdmission.mockResolvedValue({ fingerprint: admit.mock.calls[0][0].fingerprint, operation });
+    readPrevious.mockResolvedValue({ version: "b".repeat(40), markdown: markdown(legacy) });
+
+    expect(await queue.admit(edit)).toEqual({ kind: "replayed", operation });
+    expect(readPrevious).toHaveBeenCalledTimes(1);
+    expect(screen).toHaveBeenCalledTimes(1);
+    expect(admit).toHaveBeenCalledTimes(1);
   });
 
   it("rejects unverified and duplicate provenance, stale edits and quarantined text before the store", async () => {

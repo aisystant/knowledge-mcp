@@ -37,12 +37,14 @@ export function createPgMemoryQueueStore(connectionString: string, accountId: st
       });
     },
 
-    async getOperation(operationId) {
+    async getAdmission(operationId) {
       return run(async sql => {
-        const [row] = await sql<Receipt>`
-          SELECT accepted_at FROM knowledge.memory_queue
-          WHERE user_id = ${accountId} AND operation_id = ${operationId}`;
-        return row ? toOperation(operationId, row) : null;
+        const [row] = await sql<Receipt & { fingerprint: string }>`
+          SELECT a.fingerprint, q.accepted_at
+          FROM knowledge.memory_admission a
+          JOIN knowledge.memory_queue q USING (user_id, operation_id)
+          WHERE a.user_id = ${accountId} AND a.operation_id = ${operationId}`;
+        return row ? { fingerprint: row.fingerprint, operation: toOperation(operationId, row) } : null;
       });
     },
   };
