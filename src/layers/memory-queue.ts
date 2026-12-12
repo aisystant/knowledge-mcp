@@ -20,7 +20,7 @@ export interface MemoryTarget {
 }
 
 export type ReviewedMemoryWrite =
-  | { kind: "quarantine" }
+  | { kind: "quarantine" | "invalid" | "conflict" }
   | { kind: "allowed"; markdown: string; provenanceCodes: readonly string[] };
 
 export interface MemorySubmission extends MemoryWrite {
@@ -82,7 +82,7 @@ export function createMemoryQueue(deps: MemoryQueueDependencies) {
         target.source, target.branch, write.noteId, write.expectedVersion, write.markdown,
       ]));
       const review = await deps.review(write, target);
-      if (review.kind === "quarantine") return { kind: "quarantine" };
+      if (review.kind !== "allowed") return review;
       if (!validMarkdown(review.markdown) || !review.provenanceCodes.every(code => PROVENANCE_CODE.test(code))) {
         throw new Error("Invalid output from memory write review");
       }
