@@ -10,7 +10,16 @@
 --                                records the revision it was admitted under.
 --
 -- The quick-notes consent (034 note_inbox) is copied in as an "inbox" destination. note_inbox stays
--- untouched for rollback until the old notes path is retired.
+-- untouched for rollback until the old notes path is retired. note_inbox has FORCE row level security,
+-- which hides its rows even from the table owner, so the copy lifts FORCE for this transaction only
+-- (the migration must run as the owner of note_inbox, the user that applied 034; otherwise it fails
+-- loudly, never copies zero rows silently). A note_inbox path that does not fit the new path rule
+-- (written before the rule, e.g. "./inbox/notes.md") is not copied; the NOTICE gives only the count.
+-- Until the wiring step syncs both tables, a later change in note_inbox is NOT reflected here.
+--
+-- Before applying on a shared database, preview what will be skipped (count only):
+--   SELECT count(*) FROM knowledge.note_inbox WHERE NOT (path <> '' AND path !~ '(^|/)\.' AND path !~ '^/'
+--     AND path !~ '//' AND path !~ '/$' AND position(chr(92) in path) = 0);
 --
 -- Same protection as 034: ENABLE + FORCE row level security on app.user_id, reached only through
 -- withUserContext() and the narrow knowledge_notes role (created by 034), no DELETE right: a person
@@ -30,7 +39,7 @@ BEGIN
 END $$;
 
 CREATE TABLE IF NOT EXISTS knowledge.intake_destinations (
-  user_id TEXT NOT NULL,
+  user_id TEXT NOT NULL CHECK (user_id <> ''),
   kind TEXT NOT NULL CHECK (kind IN ('inbox', 'wp_inbox', 'memory_note')),
   source TEXT NOT NULL CHECK (source <> ''),
   path TEXT NOT NULL,
@@ -40,20 +49,39 @@ CREATE TABLE IF NOT EXISTS knowledge.intake_destinations (
   CONSTRAINT intake_destinations_path_shape CHECK (
     (kind = 'memory_note' AND path = '') OR
     (kind = 'wp_inbox' AND path ~ '^inbox/WP-[1-9][0-9]{0,5}/INBOX\.md$') OR
-    (kind = 'inbox' AND path <> '' AND path !~ '(^|/)\.' AND path !~ '^/' AND path !~ '(^|/)\.\.(/|$)')
+    (kind = 'inbox' AND path <> '' AND path !~ '(^|/)\.' AND path !~ '^/' AND path !~ '//' AND path !~ '/$'
+      AND position(chr(92) in path) = 0)
   )
 );
 
 CREATE TABLE IF NOT EXISTS knowledge.intake_destination_revisions (
-  user_id TEXT PRIMARY KEY,
+  user_id TEXT PRIMARY KEY CHECK (user_id <> ''),
   revision BIGINT NOT NULL CHECK (revision > 0),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 -- Copy the quick-notes consent; a person without note_inbox starts with an empty list.
+-- On a re-run the new tables are already FORCE: lift it too; it is set again below.
+ALTER TABLE knowledge.note_inbox NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE knowledge.intake_destinations NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE knowledge.intake_destination_revisions NO FORCE ROW LEVEL SECURITY;
 INSERT INTO knowledge.intake_destinations (user_id, kind, source, path, enabled, updated_at)
 SELECT user_id, 'inbox', source, path, enabled, updated_at FROM knowledge.note_inbox
+WHERE user_id <> '' AND source <> '' AND path <> '' AND path !~ '(^|/)\.' AND path !~ '^/'
+  AND path !~ '//' AND path !~ '/$' AND position(chr(92) in path) = 0
 ON CONFLICT (user_id, kind, source, path) DO NOTHING;
+DO $$
+DECLARE
+  skipped BIGINT;
+BEGIN
+  SELECT count(*) INTO skipped FROM knowledge.note_inbox n
+  WHERE NOT EXISTS (SELECT 1 FROM knowledge.intake_destinations d
+                    WHERE d.user_id = n.user_id AND d.kind = 'inbox' AND d.source = n.source AND d.path = n.path);
+  IF skipped > 0 THEN
+    RAISE NOTICE '036: % note_inbox row(s) not copied (path does not fit the destination rule)', skipped;
+  END IF;
+END $$;
+ALTER TABLE knowledge.note_inbox FORCE ROW LEVEL SECURITY;
 INSERT INTO knowledge.intake_destination_revisions (user_id, revision)
 SELECT DISTINCT user_id, 1 FROM knowledge.intake_destinations
 ON CONFLICT (user_id) DO NOTHING;

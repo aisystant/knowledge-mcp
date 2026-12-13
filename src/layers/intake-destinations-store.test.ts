@@ -17,17 +17,19 @@ async function owner(token: string): Promise<VerifiedOwner> {
 
 function recordingPool(rows: Array<Record<string, unknown>> = []) {
   const transactions: string[][] = [];
+  const params: unknown[][] = [];
   let current: string[] = [];
   const client = {
-    query: async (text: string) => {
+    query: async (text: string, values: unknown[] = []) => {
       if (text === "BEGIN") current = [];
       current.push(text);
+      params.push(values);
       if (text === "COMMIT" || text === "ROLLBACK") transactions.push(current);
       return { rows };
     },
     release: () => {},
   };
-  return { pool: { connect: async () => client } as unknown as Pool, transactions };
+  return { pool: { connect: async () => client } as unknown as Pool, transactions, params };
 }
 
 const ENV = { DATABASE_URL: "postgres://synthetic-not-connected" };
@@ -62,6 +64,41 @@ describe("destination store database context", () => {
     expect(statements.at(-1)).toBe("COMMIT");
   });
 
+  it("reads the list and its revision with one statement and maps the rows", async () => {
+    const entries = [
+      { kind: "inbox", source: "example/strategy", path: "inbox/fleeting-notes.md", enabled: true },
+      { kind: "memory_note", source: "example/memory", path: "", enabled: false },
+    ];
+    const { pool, transactions } = recordingPool([{ revision: 7, entries }]);
+    const store = createPgDestinationStore(ENV, await owner("token-1"), pool);
+    expect(await store.list()).toEqual({
+      accountId: "account-1",
+      revision: "7",
+      entries: [
+        { kind: "inbox", source: "example/strategy", path: "inbox/fleeting-notes.md", enabled: true },
+        { kind: "memory_note", source: "example/memory", enabled: false },
+      ],
+    });
+    const dataStatements = transactions[0].filter(s => /"knowledge"\./.test(s));
+    expect(dataStatements).toHaveLength(1);
+  });
+
+  it("reports revision 0 for a person who never changed the list", async () => {
+    const { pool } = recordingPool([{ revision: null, entries: [] }]);
+    const store = createPgDestinationStore(ENV, await owner("token-1"), pool);
+    expect(await store.list()).toEqual({ accountId: "account-1", revision: "0", entries: [] });
+  });
+
+  it("stores a memory note destination with an empty path and refuses an entry the code refuses", async () => {
+    const { pool, params } = recordingPool([{ revision: 2 }]);
+    const store = createPgDestinationStore(ENV, await owner("token-1"), pool);
+    await store.set({ kind: "memory_note", source: "example/memory", enabled: true });
+    expect(params).toContainEqual(["account-1", "memory_note", "example/memory", "", true]);
+    for (const path of ["inbox//notes.md", "inbox/notes/", "./inbox/notes.md"]) {
+      await expect(store.set({ kind: "inbox", source: "example/strategy", path, enabled: true })).rejects.toThrow(/canonical/);
+    }
+  });
+
   it("refuses a hand-built identity", () => {
     const { pool } = recordingPool();
     expect(() => createPgDestinationStore(ENV, { accountId: "account-1" }, pool)).toThrow(/verifyOwner/);
@@ -92,6 +129,24 @@ describe("loadDestinationSnapshot", () => {
         { kind: "memory_note", source: "example/memory", enabled: false },
       ],
     });
+  });
+
+  it("leaves out a stored row the code refuses and keeps the other destinations", async () => {
+    const store: DestinationStore = {
+      list: async () => ({
+        accountId: "account-1",
+        revision: "3",
+        entries: [
+          { kind: "inbox", source: "example/strategy", path: "inbox//notes.md", enabled: true },
+          { kind: "wp_inbox", source: "example/strategy", path: "inbox/WP-589/INBOX.md", enabled: true },
+        ],
+      }),
+      set: async () => "4",
+    };
+    const snapshot = await loadDestinationSnapshot(store, await owner("token-1"));
+    expect(snapshot.entries).toEqual([
+      { kind: "wp_inbox", source: "example/strategy", path: "inbox/WP-589/INBOX.md", enabled: true },
+    ]);
   });
 
   it("refuses a list read for another account", async () => {
