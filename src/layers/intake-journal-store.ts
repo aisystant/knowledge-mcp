@@ -4,13 +4,15 @@
 // through withUserContext() (app.user_id for the transaction) as the narrow knowledge_notes role,
 // and also filters user_id explicitly. The lease, "sent" undo and outcome steps are the quick-notes
 // store's own; this store adds the confirmation row, a claim that can promote it, and a "sent" mark
-// that re-checks THIS destination in intake_destinations (decision 2) instead of the notes consent.
+// that re-checks THIS destination in intake_destinations (decision 2). For the inbox kind the same
+// statement also requires the quick-notes consent (note_inbox) to be enabled for this very file
+// ("note_inbox wins"): switching quick notes off stops the new tool's inbox writes too.
 
 import type { Pool } from "@neondatabase/serverless";
 import { NOTE_LEASE_MS, NOTE_RETRY_WINDOW_MS } from "./notes.js";
 import { createPgNoteStore, noteTables, notesRoleRunner, toNoteOperation, type NoteStoreEnv } from "./notes-store.js";
 import { destinationTables } from "./intake-destinations-store.js";
-import { isVerifiedOwner, type DestinationKind, type VerifiedOwner } from "./intake-destinations.js";
+import { inboxDestinationFromNoteInbox, isVerifiedOwner, type DestinationKind, type VerifiedOwner } from "./intake-destinations.js";
 import type { IntakeJournal, IntakeOperationInput, IntakeOperationRow, IntakeRoute } from "./intake-write.js";
 
 type Row = Record<string, unknown>;
@@ -29,7 +31,7 @@ export function createPgIntakeJournal(env: NoteStoreEnv, owner: VerifiedOwner, p
   // A hand-built identity would let a caller read or write another person's journal.
   if (!isVerifiedOwner(owner)) throw new Error("Intake journal needs an identity issued by verifyOwner");
   const userId = owner.accountId;
-  const { operations } = noteTables(env);
+  const { operations, inbox } = noteTables(env);
   const { destinations } = destinationTables(env);
   const run = notesRoleRunner(env.DATABASE_URL, userId, pool);
   const shared = createPgNoteStore(env, userId, pool);
@@ -98,11 +100,25 @@ export function createPgIntakeJournal(env: NoteStoreEnv, owner: VerifiedOwner, p
       return run(async sql => {
         // Lock the row first, so a lost lease is never reported as a switched-off destination.
         const held = await sql<Row>`
-          SELECT marker_id FROM ${sql.unsafe(operations)}
+          SELECT marker_id, destination_kind, target_source, target_path FROM ${sql.unsafe(operations)}
           WHERE user_id = ${userId} AND marker_id = ${markerId} AND lease_token = ${leaseToken}
             AND status = 'processing' AND lease_until > ${now}
           FOR UPDATE`;
         if (!held[0]) return "lease_lost" as const;
+        // "note_inbox wins": an inbox write needs the quick-notes consent enabled for this file. Its
+        // stored path may be in a non-canonical form, so it is matched here and the exact stored
+        // value is re-checked in the UPDATE below (one statement with the "sent" mark).
+        let consent: { source: string; path: string } | null = null;
+        if (held[0].destination_kind === "inbox") {
+          const quick = await sql<Row>`SELECT source, path, enabled FROM ${sql.unsafe(inbox)} WHERE user_id = ${userId}`;
+          const mirror = quick[0]
+            ? inboxDestinationFromNoteInbox({ source: String(quick[0].source), path: String(quick[0].path), enabled: quick[0].enabled === true })
+            : null;
+          if (!mirror?.enabled || mirror.source !== held[0].target_source || mirror.path !== held[0].target_path) {
+            return "consent_revoked" as const;
+          }
+          consent = { source: String(quick[0].source), path: String(quick[0].path) };
+        }
         // Decision 2: stop only if the row's own destination was switched off (or removed);
         // other changes of the list do not matter here.
         const sent = await sql<Row>`
@@ -114,6 +130,9 @@ export function createPgIntakeJournal(env: NoteStoreEnv, owner: VerifiedOwner, p
               WHERE d.user_id = o.user_id AND d.kind = o.destination_kind AND d.source = o.target_source
                 AND d.path = CASE WHEN o.destination_kind = 'memory_note' THEN '' ELSE o.target_path END
                 AND d.enabled)
+            AND (o.destination_kind <> 'inbox' OR EXISTS (
+              SELECT 1 FROM ${sql.unsafe(inbox)} i
+              WHERE i.user_id = o.user_id AND i.enabled AND i.source = ${consent?.source ?? null} AND i.path = ${consent?.path ?? null}))
           RETURNING o.marker_id`;
         return sent[0] ? "sent" as const : "consent_revoked" as const;
       });

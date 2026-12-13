@@ -10,6 +10,7 @@ import type { Pool } from "@neondatabase/serverless";
 import { getKnowledgeSchema } from "../utils/db.js";
 import {
   createDestinationSnapshot,
+  inboxDestinationFromNoteInbox,
   type DestinationKind,
   type DestinationSnapshot,
   type EnabledDestination,
@@ -18,7 +19,8 @@ import {
   validateDestinationEntry,
   type VerifiedOwner,
 } from "./intake-destinations.js";
-import { notesRoleRunner, type NoteStoreEnv } from "./notes-store.js";
+import { noteTables, notesRoleRunner, upsertNoteInbox, type NotesSql, type NoteStoreEnv } from "./notes-store.js";
+import type { NoteInbox, NoteStore } from "./notes.js";
 
 type Row = Record<string, unknown>;
 
@@ -97,6 +99,68 @@ export function createPgDestinationStore(env: NoteStoreEnv, owner: VerifiedOwner
         return String(revision[0].revision);
       });
     },
+  };
+}
+
+async function raiseRevision(sql: NotesSql, table: string, userId: string): Promise<void> {
+  await sql`
+    INSERT INTO ${sql.unsafe(table)} AS r (user_id, revision, updated_at)
+    VALUES (${userId}, 1, NOW())
+    ON CONFLICT (user_id) DO UPDATE SET revision = r.revision + 1, updated_at = NOW()`;
+}
+
+/**
+ * Saves the quick-notes consent and, in the SAME transaction, makes the person's inbox
+ * destinations equal to it ("note_inbox wins", WP-589 D18): every other inbox row is switched off
+ * and the note_inbox target, in canonical form, gets note_inbox's enabled. A note_inbox path that
+ * does not fit the destination rule switches every inbox row off. note_inbox itself is stored
+ * exactly as before (the same statement as the notes store), so quick notes do not change; if the
+ * intake tables are missing the whole setting fails and nothing is saved.
+ */
+export function createSyncedNoteInboxSetter(env: NoteStoreEnv, userId: string, pool: Pool): NoteStore["setInbox"] {
+  if (!env.DATABASE_URL) throw new Error("DATABASE_URL is required for the note inbox sync");
+  if (!userId) throw new Error("The note inbox sync needs the signed-in account");
+  const notes = noteTables(env);
+  const tables = destinationTables(env);
+  const run = notesRoleRunner(env.DATABASE_URL, userId, pool);
+  return (inbox: Omit<NoteInbox, "updatedAt">) => run(async sql => {
+    const saved = await upsertNoteInbox(sql, notes.inbox, userId, inbox);
+    const mirror = inboxDestinationFromNoteInbox(saved);
+    if (mirror) {
+      await sql`
+        UPDATE ${sql.unsafe(tables.destinations)} SET enabled = FALSE, updated_at = NOW()
+        WHERE user_id = ${userId} AND kind = 'inbox' AND enabled AND NOT (source = ${mirror.source} AND path = ${mirror.path})`;
+      await sql`
+        INSERT INTO ${sql.unsafe(tables.destinations)} (user_id, kind, source, path, enabled, updated_at)
+        VALUES (${userId}, 'inbox', ${mirror.source}, ${mirror.path}, ${mirror.enabled}, NOW())
+        ON CONFLICT (user_id, kind, source, path) DO UPDATE SET enabled = EXCLUDED.enabled, updated_at = NOW()`;
+    } else {
+      await sql`
+        UPDATE ${sql.unsafe(tables.destinations)} SET enabled = FALSE, updated_at = NOW()
+        WHERE user_id = ${userId} AND kind = 'inbox' AND enabled`;
+    }
+    await raiseRevision(sql, tables.revisions, userId);
+    return saved;
+  });
+}
+
+/**
+ * Switching quick notes off must always work: if the aligned save fails (the intake tables are
+ * missing, any other error) and the request revokes the consent, note_inbox is saved through the
+ * ordinary path. The inbox destination may then stay enabled, but the "sent" mark also requires
+ * note_inbox enabled for the file, so the new tool's inbox writes stop anyway. Enabling with a
+ * failed alignment still fails loudly.
+ */
+export function withRevokeFallback(synced: NoteStore["setInbox"], plain: NoteStore["setInbox"]): NoteStore["setInbox"] {
+  return async inbox => {
+    try {
+      return await synced(inbox);
+    } catch (error) {
+      if (inbox.enabled) throw error;
+      // Only the error class: the message may carry the path.
+      console.error(JSON.stringify({ event: "note_inbox_sync_failed_revoke_saved", error: error instanceof Error ? error.name : "unknown" }));
+      return plain(inbox);
+    }
   };
 }
 

@@ -17,15 +17,18 @@
 // - The fingerprint covers the destination (formula 2); a quick-note row of formula 1 is
 //   still matched by formula 1, so its retry is not a conflict.
 // - memory_note is refused until WP-73 answers (write rights in the memory repository).
+// - An inbox write is a quick-note block; a work product inbox write is a mailbox entry
+//   (wp-inbox-format.ts) that scripts/wp-inbox.sh parses, found again by its «Доставка:» line.
 // - The text is never stored in the journal and never logged.
 
-import { buildNoteBlock, DEFAULT_NOTE_TIME_ZONE, formatNoteLines, noteMarkerId, sha256Hex } from "./notes-format.js";
+import { DEFAULT_NOTE_TIME_ZONE, noteMarkerId, sha256Hex } from "./notes-format.js";
 import {
-  attemptNoteWrite, isKnownTimeZone, NOTE_MAX_TEXT_CHARS, noteFingerprintV1, resolveNoteByReading, storedNoteOutcome,
-  undoNoteBlock, validateOperationId, withinNoteRetryWindow,
-  type NoteContent, type NoteFileAccess, type NoteOperationLog, type NoteOperationRow, type NoteOutcome, type NoteResult,
-  type NoteSourceLabel, type NoteTargetRef, type NoteWriteSteps,
+  attemptNoteWrite, isKnownTimeZone, NOTE_BLOCK_REMOVER, NOTE_MAX_TEXT_CHARS, noteBlockFormat, noteFingerprintV1, resolveNoteByReading,
+  storedNoteOutcome, undoNoteBlock, validateOperationId, withinNoteRetryWindow,
+  type NoteContent, type NoteEntryFormat, type NoteEntryRemover, type NoteFileAccess, type NoteOperationLog, type NoteOperationRow,
+  type NoteOutcome, type NoteResult, type NoteSourceLabel, type NoteTargetRef, type NoteWriteSteps,
 } from "./notes.js";
+import { WP_INBOX_REMOVER, wpCardPath, wpInboxFormat } from "./wp-inbox-format.js";
 import { isVerifiedOwner, spendConsumedIntake, type AdmittedIntake, type DestinationKind, type VerifiedOwner } from "./intake-destinations.js";
 import { INTAKE_SCREEN_RULES_VERSION } from "./intake-screen.js";
 
@@ -166,6 +169,54 @@ function destinationOf(row: IntakeOperationRow): IntakeDestinationRef {
   return { kind: row.destinationKind, source: row.target.source, path: row.target.path };
 }
 
+export type WpCardState = "exists" | "missing" | "unavailable";
+
+/**
+ * Whether the work product card (inbox/WP-<N>/WP-<N>.md) is in the same source as its mailbox:
+ * the platform, like wp-inbox.sh add, never starts a mailbox for a work product without a card.
+ */
+export async function wpCardState(
+  openFile: (target: NoteTargetRef) => Promise<NoteFileAccess | null>, source: string, mailboxPath: string,
+): Promise<WpCardState> {
+  let file: NoteFileAccess | null;
+  try {
+    file = await openFile({ source, path: wpCardPath(mailboxPath) });
+  } catch (err) {
+    console.error(JSON.stringify({ event: "intake_card_open_failed", error: err instanceof Error ? err.name : "unknown" }));
+    return "unavailable";
+  }
+  if (!file) return "unavailable";
+  try {
+    const read = await file.read();
+    if (read.state === "missing") return "missing";
+    return read.state === "unavailable" ? "unavailable" : "exists";
+  } finally {
+    await file.release();
+  }
+}
+
+export const WP_CARD_MISSING_MESSAGE = "Не записано: у этого РП нет карточки (inbox/WP-N/WP-N.md) — ящик входящих не создаётся для закрытого или незаведённого РП.";
+
+/** How this operation's entry is written: by the row's pinned kind, route and start time. */
+function entryFormat(call: IntakeCall, row: IntakeOperationRow): NoteEntryFormat {
+  if (row.destinationKind === "wp_inbox") {
+    return wpInboxFormat(row.target.path, {
+      markerId: row.markerId, text: call.content.text, route: row.route ?? call.input.route,
+      startedAt: row.startedAt, timeZone: call.timeZone,
+    }, async () => {
+      const card = await wpCardState(call.deps.openFile, row.target.source, row.target.path);
+      if (card === "exists") return { kind: "ok" };
+      if (card === "unavailable") return { kind: "unavailable" };
+      return { kind: "refused", failure: "у РП нет карточки", message: WP_CARD_MISSING_MESSAGE };
+    });
+  }
+  return noteBlockFormat(row.markerId, call.content, row.startedAt, call.timeZone);
+}
+
+function entryRemover(row: IntakeOperationRow): NoteEntryRemover {
+  return row.destinationKind === "wp_inbox" ? WP_INBOX_REMOVER : NOTE_BLOCK_REMOVER;
+}
+
 /** Formula 2: what is written AND where it goes, under a version tag inside the hashed value. */
 export async function intakeFingerprint(
   kind: DestinationKind, target: NoteTargetRef, text: string, sourceLabel: NoteSourceLabel,
@@ -271,7 +322,7 @@ export async function storeAdmittedIntake(deps: IntakeDependencies, request: Sto
   const leaseToken = deps.newLeaseToken();
   const claim = await deps.journal.claim({ ...call.input, leaseToken, confirming: false });
   if (!claim.claimed) return continueExisting(call, claim.row);
-  return fromNote(await attemptNoteWrite(call.steps, call.content, claim.row, leaseToken, call.timeZone), destination);
+  return fromNote(await attemptNoteWrite(call.steps, call.content, claim.row, leaseToken, call.timeZone, entryFormat(call, claim.row)), destination);
 }
 
 /** A repeat (or the confirming call) of an operation the journal already has; kind and target stay pinned. */
@@ -294,8 +345,7 @@ async function continueExisting(call: IntakeCall, row: IntakeOperationRow): Prom
   if (row.sentAt) {
     // A write was sent and its outcome was never recorded: resolve by reading only, at any age.
     if (row.leaseUntil && row.leaseUntil > now) return intakeResult("in_progress", operationId, { destination });
-    const block = buildNoteBlock(row.markerId, formatNoteLines(call.content.text, row.startedAt, call.content.sourceLabel, call.timeZone));
-    return fromNote(await resolveNoteByReading(call.steps, row, operationId, block.slice(0, -1)), destination);
+    return fromNote(await resolveNoteByReading(call.steps, row, operationId, entryFormat(call, row)), destination);
   }
   if (!withinNoteRetryWindow(row, now)) return intakeResult("retry_window_expired", operationId, { destination });
   if (row.leaseUntil && row.leaseUntil > now) return intakeResult("in_progress", operationId, { destination });
@@ -315,7 +365,7 @@ async function claimAndWrite(
     now: deps.now(), leaseToken, confirming,
   });
   if (!claim.claimed) return intakeResult("in_progress", operationId, { destination });
-  return fromNote(await attemptNoteWrite(call.steps, call.content, claim.row, leaseToken, call.timeZone), destination);
+  return fromNote(await attemptNoteWrite(call.steps, call.content, claim.row, leaseToken, call.timeZone, entryFormat(call, claim.row)), destination);
 }
 
 export interface IntakeOperationRequest {
@@ -348,7 +398,7 @@ export async function undoIntake(deps: IntakeDependencies, request: IntakeOperat
   const denied = await deps.authorize(row.target);
   if (denied) return intakeResult("scope_denied", operationId, { deny: denied, destination });
   const steps: NoteWriteSteps = { store: deps.journal, openFile: deps.openFile, now: deps.now };
-  return fromNote(await undoNoteBlock(steps, row, row.blockHash, operationId), destination);
+  return fromNote(await undoNoteBlock(steps, row, row.blockHash, operationId, entryRemover(row)), destination);
 }
 
 export type IntakeOperationState = "awaiting_confirmation" | "in_progress" | "unknown" | "done" | "failed" | "undone";

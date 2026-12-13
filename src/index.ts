@@ -37,12 +37,14 @@ export { normalizeSearchResultLimit } from "./search-limits.js";
 
 import { neon, type NeonQueryFunction, type Pool } from "@neondatabase/serverless";
 import { withUserContext, createRequestPool } from "./rls.js";
-import { handleNoteToolCall, isNoteToolCall } from "./notes-tool.js";
+import { checkTarget as checkNoteTarget, handleNoteToolCall, isNoteToolCall } from "./notes-tool.js";
 import { createPgNoteStore } from "./layers/notes-store.js";
 import { createNoteFileAccessFactory } from "./layers/notes-github.js";
 import { handleIntakeToolCall, INTAKE_TOOL, INTAKE_TOOL_NAME, intakeWriteEnabled } from "./intake-tool.js";
 import { verifyOwner } from "./layers/intake-destinations.js";
-import { createPgDestinationStore, loadDestinationSnapshot } from "./layers/intake-destinations-store.js";
+import {
+  createPgDestinationStore, createSyncedNoteInboxSetter, loadDestinationSnapshot, withRevokeFallback,
+} from "./layers/intake-destinations-store.js";
 import { createPgIntakeJournal } from "./layers/intake-journal-store.js";
 import { isRequestId } from "./layers/intake-write.js";
 import { resolveVectorScanConfig, applyVectorScanSettings, isStatementTimeout, VectorScanTimeoutError, type VectorScanEnv } from "./vector-scan.js";
@@ -3805,13 +3807,20 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
             const token = extractBearerToken(rawRequest);
             const gatewayRequestId = rawRequest.headers.get("X-Request-Id");
             const intakePool = createRequestPool(intakeDsn);
+            const intakeOpenFile = createNoteFileAccessFactory(env, ctx);
             try {
               const intakeResponse = await handleIntakeToolCall(args, {
                 principalAccountId: principal.userId,
                 verifyOwner: async () => (token ? verifyOwner(oryUrl, token) : null),
                 loadSnapshot: owner => loadDestinationSnapshot(createPgDestinationStore(env, owner, intakePool), owner),
+                setDestination: (owner, entry) => createPgDestinationStore(env, owner, intakePool).set(entry),
+                checkWritable: async target => {
+                  const { matches, checks } = await checkNoteTarget({ ctx, openFile: intakeOpenFile }, target);
+                  return { ready: matches, checks };
+                },
+                readNoteInbox: () => createPgNoteStore(env, principal.userId, intakePool).getInbox(),
                 openJournal: owner => createPgIntakeJournal(env, owner, intakePool),
-                openFile: createNoteFileAccessFactory(env, ctx),
+                openFile: intakeOpenFile,
                 authorizeWrite: async target => {
                   try {
                     await guard.authorize(principal, {
@@ -3850,10 +3859,19 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
             if (!noteDsn) return toolError(id, "Запись заметок недоступна: база не настроена.", "validation");
             const notePool = createRequestPool(noteDsn);
             try {
+              const noteStore = createPgNoteStore(env, principal.userId, notePool);
+              // WP-589 D18: while the intake tool is on for this account, saving the quick-notes
+              // inbox also makes its inbox destination equal, in the same transaction ("note_inbox
+              // wins"). Off, quick notes touch only their own table (the intake tables may be absent).
+              // Switching quick notes off is saved even if the alignment fails (withRevokeFallback).
+              if (intakeWriteEnabled(env, principal.userId)) {
+                noteStore.setInbox = withRevokeFallback(
+                  createSyncedNoteInboxSetter(env, principal.userId, notePool), noteStore.setInbox);
+              }
               const noteResponse = await handleNoteToolCall(toolName, args, {
                 userId: principal.userId,
                 ctx,
-                store: createPgNoteStore(env, principal.userId, notePool),
+                store: noteStore,
                 openFile: createNoteFileAccessFactory(env, ctx),
                 authorizeWrite: async target => {
                   try {

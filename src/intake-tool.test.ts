@@ -21,10 +21,28 @@ function context(token = "token-1", principalAccountId = "account-1") {
   const journals = new Map<string, MemoryJournal>();
   const repo = new MemoryRepo();
   const opened: string[] = [];
+  const list = { revision: 4, entries: [...ENTRIES] };
+  const settings = {
+    saved: [] as Array<{ account: string; entry: EnabledDestination }>,
+    writable: true,
+    checked: [] as Array<{ source: string; path: string }>,
+    noteInbox: { source: SOURCE, path: INBOX, enabled: true } as { source: string; path: string; enabled: boolean } | null,
+  };
   const tool: IntakeToolContext = {
     principalAccountId,
     verifyOwner: () => verifyOwner("https://ory.example.test", token),
-    loadSnapshot: async (owner: VerifiedOwner) => createDestinationSnapshot(owner, "4", ENTRIES),
+    loadSnapshot: async (owner: VerifiedOwner) => createDestinationSnapshot(owner, String(list.revision), list.entries),
+    setDestination: async (owner, entry) => {
+      settings.saved.push({ account: owner.accountId, entry });
+      const same = (other: EnabledDestination) => other.kind === entry.kind && other.source === entry.source && other.path === entry.path;
+      list.entries = [...list.entries.filter(other => !same(other)), entry];
+      return String(++list.revision);
+    },
+    checkWritable: async target => {
+      settings.checked.push(target);
+      return { ready: settings.writable, checks: { source_connected: true, write_access: settings.writable } };
+    },
+    readNoteInbox: async () => settings.noteInbox,
     openJournal: owner => {
       opened.push(owner.accountId);
       if (!journals.has(owner.accountId)) journals.set(owner.accountId, new MemoryJournal(owner.accountId));
@@ -36,7 +54,7 @@ function context(token = "token-1", principalAccountId = "account-1") {
     now: () => new Date("2026-12-13T10:00:00Z"),
     newLeaseToken: () => crypto.randomUUID(),
   };
-  return { tool, repo, journal: () => journals.get(principalAccountId), opened };
+  return { tool, repo, journal: () => journals.get(principalAccountId), opened, settings };
 }
 
 const write = (over: Record<string, unknown> = {}) =>
@@ -130,5 +148,108 @@ describe("handleIntakeToolCall", () => {
     const { tool } = context();
     tool.authorizeWrite = async () => ({ code: -32001, message: "scope denied" });
     expect(await handleIntakeToolCall(write(), tool)).toEqual({ kind: "denied", denyResponse: { code: -32001, message: "scope denied" } });
+  });
+});
+
+describe("handleIntakeToolCall: enable and disable destinations", () => {
+  const OTHER_WP = "inbox/WP-1/INBOX.md";
+  const change = (action: string, over: Record<string, unknown> = {}) =>
+    ({ action, kind: "wp_inbox", source: SOURCE, path: OTHER_WP, ...over });
+
+  it("enables a work product inbox after the scope and write checks, and the destination becomes writable", async () => {
+    const { tool, settings, repo } = context();
+    repo.files.set("inbox/WP-1/WP-1.md", "# Карточка\n");
+    expect(await handleIntakeToolCall(change("enable"), tool)).toMatchObject({ kind: "ok", payload: {
+      success: true, outcome: "ok", enabled: true, revision: "5", destination: { kind: "wp_inbox", source: SOURCE, path: OTHER_WP },
+    } });
+    expect(settings.checked).toEqual([{ source: SOURCE, path: OTHER_WP }]);
+    expect(settings.saved).toEqual([{ account: "account-1", entry: { kind: "wp_inbox", source: SOURCE, path: OTHER_WP, enabled: true } }]);
+    const listed = await handleIntakeToolCall({ action: "destinations" }, tool);
+    expect((listed as { payload: { destinations: unknown[] } }).payload.destinations).toContainEqual({ kind: "wp_inbox", source: SOURCE, path: OTHER_WP });
+    expect(await handleIntakeToolCall(write({ kind: "wp_inbox", path: OTHER_WP }), tool)).toMatchObject({ payload: { outcome: "confirmation_required" } });
+    expect(repo.puts).toBe(0);
+  });
+
+  it("does not enable a destination the platform cannot write to, nor one the scope check refuses", async () => {
+    const { tool, settings } = context();
+    settings.writable = false;
+    expect(await handleIntakeToolCall(change("enable"), tool)).toMatchObject({ kind: "ok", payload: {
+      success: false, outcome: "not_ready", checks: { write_access: false },
+    } });
+    tool.authorizeWrite = async () => ({ code: -32001, message: "scope denied" });
+    expect(await handleIntakeToolCall(change("enable"), tool)).toMatchObject({ kind: "denied" });
+    expect(settings.saved).toEqual([]);
+  });
+
+  it("does not enable the inbox of a work product without a card", async () => {
+    const { tool, settings } = context();
+    expect(await handleIntakeToolCall(change("enable"), tool)).toMatchObject({ kind: "ok", payload: {
+      success: false, outcome: "wp_card_missing", message: expect.stringContaining("нет карточки"),
+    } });
+    expect(settings.saved).toEqual([]);
+  });
+
+  it("says, when the inbox is switched off, that saving the quick-notes inbox again switches it back on", async () => {
+    const { tool } = context();
+    const off = await handleIntakeToolCall(change("disable", { kind: "inbox", path: INBOX }), tool);
+    expect(off).toMatchObject({ kind: "ok", payload: { outcome: "ok", enabled: false, message: expect.stringContaining("note_inbox") } });
+    const wpOff = await handleIntakeToolCall(change("disable", { path: WP_INBOX }), tool);
+    expect((wpOff as { payload: { message: string } }).payload.message).not.toContain("note_inbox");
+  });
+
+  it("refuses to enable memory notes until WP-73 answers, without any check", async () => {
+    const { tool, settings } = context();
+    expect(await handleIntakeToolCall(change("enable", { kind: "memory_note", source: "example/memory", path: undefined }), tool))
+      .toMatchObject({ kind: "ok", payload: { success: false, outcome: "kind_not_available" } });
+    expect(settings.checked).toEqual([]);
+    expect(settings.saved).toEqual([]);
+  });
+
+  it("enables the inbox only where the quick-notes inbox points, canonical form included", async () => {
+    const { tool, settings } = context();
+    settings.noteInbox = { source: SOURCE, path: "inbox/other.md", enabled: true };
+    expect(await handleIntakeToolCall(change("enable", { kind: "inbox", path: INBOX }), tool))
+      .toMatchObject({ payload: { outcome: "note_inbox_mismatch" } });
+    settings.noteInbox = { source: SOURCE, path: INBOX, enabled: false };
+    expect(await handleIntakeToolCall(change("enable", { kind: "inbox", path: INBOX }), tool))
+      .toMatchObject({ payload: { outcome: "note_inbox_mismatch" } });
+    expect(settings.saved).toEqual([]);
+    settings.noteInbox = { source: SOURCE, path: `./${INBOX}`, enabled: true };
+    expect(await handleIntakeToolCall(change("enable", { kind: "inbox", path: INBOX }), tool))
+      .toMatchObject({ payload: { outcome: "ok", enabled: true } });
+  });
+
+  it("switches off without any write or scope check, and the destination stops admitting writes", async () => {
+    const { tool, settings, repo } = context();
+    settings.writable = false;
+    tool.authorizeWrite = async () => ({ code: -32001, message: "scope denied" });
+    expect(await handleIntakeToolCall(change("disable", { path: WP_INBOX }), tool))
+      .toMatchObject({ kind: "ok", payload: { success: true, outcome: "ok", enabled: false } });
+    expect(await handleIntakeToolCall(change("disable", { kind: "memory_note", source: "example/memory", path: undefined }), tool))
+      .toMatchObject({ kind: "ok", payload: { outcome: "ok", enabled: false } });
+    expect(settings.checked).toEqual([]);
+    tool.authorizeWrite = async () => null;
+    expect(await handleIntakeToolCall(write({ kind: "wp_inbox", path: WP_INBOX }), tool))
+      .toMatchObject({ payload: { outcome: "not_admitted", reason: "not_enabled" } });
+    expect(repo.puts).toBe(0);
+  });
+
+  it("refuses malformed settings and leaves the list unchanged", async () => {
+    const { tool, settings, opened } = context();
+    for (const args of [
+      change("enable", { kind: undefined }), change("enable", { path: undefined }), change("disable", { source: 7 }),
+      change("enable", { path: "inbox/WP-01/INBOX.md" }), change("enable", { kind: "inbox", path: ".github/notes.md" }),
+      change("enable", { kind: "inbox", path: "./inbox/n.md" }), change("disable", { kind: "other" }),
+    ]) {
+      expect((await handleIntakeToolCall(args, tool)).kind).toBe("invalid");
+    }
+    expect(settings.saved).toEqual([]);
+    expect(opened).toEqual([]);
+  });
+
+  it("refuses another person's identity for settings too", async () => {
+    const { tool, settings } = context("token-2", "account-1");
+    expect((await handleIntakeToolCall(change("disable"), tool)).kind).toBe("denied");
+    expect(settings.saved).toEqual([]);
   });
 });

@@ -18,7 +18,7 @@
 import {
   buildNoteBlock, DEFAULT_NOTE_TIME_ZONE, findNoteOperation, formatNoteLines, hasAnyNoteMarker,
   insertNoteBlock, isSameNoteApartFromTime, newNotesFileContent, noteBlockHash, noteCommitTag, noteMarkerId, noteUndoCommitTag,
-  removeNoteBlock, sha256Hex,
+  removeNoteBlock, sha256Hex, type RemoveNoteResult,
 } from "./notes-format.js";
 
 export const NOTE_RETRY_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -158,6 +158,77 @@ export interface NoteResult {
   message: string;
 }
 
+/** Where one operation's entry is in its file, as far as the file shows. */
+export type NoteEntryLocation =
+  | { kind: "none" }
+  /** Exactly one entry of this operation; its lines without the trailing blank line. */
+  | { kind: "found"; entry: string[] }
+  /** Traces of this operation that cannot be trusted (partial, edited or repeated identity). */
+  | { kind: "damaged" };
+
+/** Finds an operation's entry and tells whether it is this write; reading resolution needs only this. */
+export interface NoteEntryMatcher {
+  locate(lines: string[]): NoteEntryLocation;
+  isSameEntry(entry: string[]): boolean;
+}
+
+/** Removes a recorded entry by its operation; undo needs no text. */
+export interface NoteEntryRemover {
+  remove(content: string, markerId: string, expectedHash: string): Promise<RemoveNoteResult>;
+  undoMessage(markerId: string): string;
+}
+
+/**
+ * How one operation's entry is written into its file. Quick notes use the marker block
+ * (noteBlockFormat); intake writes to a work product inbox use the mailbox format
+ * (wp-inbox-format.ts). The entry may depend on the file (a mailbox entry number), so it is
+ * built again on every attempt from the content just read.
+ */
+export interface NoteEntryFormat extends NoteEntryMatcher {
+  /** New file content with the entry added (null = the file is missing) and the entry as written. */
+  insert(current: string | null): { content: string; entry: string[] };
+  commitMessage: string;
+  /** Optional: whether a missing file may be created (a mailbox only for an existing work product). */
+  mayCreate?(): Promise<NoteCreateCheck>;
+}
+
+export type NoteCreateCheck =
+  | { kind: "ok" }
+  | { kind: "unavailable" }
+  /** Final: nothing was sent; failure goes to the journal, message to the person. */
+  | { kind: "refused"; failure: string; message: string };
+
+/** The quick-note block remover: blocks between v2 markers. */
+export const NOTE_BLOCK_REMOVER: NoteEntryRemover = {
+  remove: removeNoteBlock,
+  undoMessage: markerId => `undo: note removed ${noteUndoCommitTag(markerId)}`,
+};
+
+/** Matcher of the quick-note block whose lines are known (between the markers, without the trailing blank). */
+export function noteBlockMatcher(markerId: string, expected: string[]): NoteEntryMatcher {
+  return {
+    locate(lines) {
+      const bounds = findNoteOperation(lines, markerId);
+      if (bounds) return { kind: "found", entry: lines.slice(bounds.start, bounds.end) };
+      return hasAnyNoteMarker(lines, markerId) ? { kind: "damaged" } : { kind: "none" };
+    },
+    isSameEntry: entry => isSameNoteApartFromTime(entry, expected),
+  };
+}
+
+/** The quick-note block format; the block time is the operation's start, so every attempt builds the same block. */
+export function noteBlockFormat(markerId: string, request: NoteContent, startedAt: Date, timeZone: string): NoteEntryFormat {
+  const block = buildNoteBlock(markerId, formatNoteLines(request.text, startedAt, request.sourceLabel, timeZone));
+  return {
+    ...noteBlockMatcher(markerId, block.slice(0, -1)),
+    insert: current => ({
+      content: current === null ? newNotesFileContent(block, startedAt, timeZone) : insertNoteBlock(current, block),
+      entry: block.slice(0, -1),
+    }),
+    commitMessage: `note: fleeting note saved ${noteCommitTag(markerId)}`,
+  };
+}
+
 /** What a write puts into the block; the same for every attempt of one operation. */
 export interface NoteContent {
   operationId: string;
@@ -284,7 +355,7 @@ async function repeatOfExisting(
     // A write was sent and its outcome was never recorded: resolve by reading only, at any age.
     if (row.leaseUntil && row.leaseUntil > now) return result("in_progress", operationId);
     const block = buildNoteBlock(row.markerId, formatNoteLines(request.text, row.startedAt, request.sourceLabel, timeZone));
-    return resolveNoteByReading(deps, row, operationId, block.slice(0, -1));
+    return resolveNoteByReading(deps, row, operationId, noteBlockMatcher(row.markerId, block.slice(0, -1)));
   }
   if (!withinNoteRetryWindow(row, now)) return result("retry_window_expired", operationId);
   if (row.leaseUntil && row.leaseUntil > now) return result("in_progress", operationId);
@@ -300,12 +371,16 @@ async function repeatOfExisting(
   return attemptNoteWrite(deps, request, claim.row, leaseToken, timeZone);
 }
 
-/** One write under a held lease: build the block, mark "sent" (re-checking the destination), put, record. */
+/**
+ * One write under a held lease: build the entry, mark "sent" (re-checking the destination), put, record.
+ * The entry format defaults to the quick-note block.
+ */
 export function attemptNoteWrite(
   deps: NoteWriteSteps, request: NoteContent, row: NoteOperationRow, leaseToken: string, timeZone: string,
+  format: NoteEntryFormat = noteBlockFormat(row.markerId, request, row.startedAt, timeZone),
 ): Promise<NoteResult> {
   return withFile(deps, row.target,
-    file => writeAttempts(deps, request, row, leaseToken, timeZone, file),
+    file => writeAttempts(deps, request.operationId, row, leaseToken, format, file),
     async () => {
       await deps.store.releaseLease(row.markerId, leaseToken);
       return result("no_access", request.operationId);
@@ -313,46 +388,46 @@ export function attemptNoteWrite(
 }
 
 async function writeAttempts(
-  deps: NoteWriteSteps, request: NoteContent, row: NoteOperationRow, leaseToken: string, timeZone: string,
+  deps: NoteWriteSteps, operationId: string, row: NoteOperationRow, leaseToken: string, format: NoteEntryFormat,
   file: NoteFileAccess,
 ): Promise<NoteResult> {
-  const { operationId } = request;
   const giveBack = async (outcome: NoteOutcome) => {
     await deps.store.releaseLease(row.markerId, leaseToken);
     return result(outcome, operationId);
   };
-
-  // The note time is the operation's start, so every attempt builds the identical block.
-  const block = buildNoteBlock(row.markerId, formatNoteLines(request.text, row.startedAt, request.sourceLabel, timeZone));
-  const blockHash = await noteBlockHash(block.slice(0, -1));
-  const message = `note: fleeting note saved ${noteCommitTag(row.markerId)}`;
 
   for (let attempt = 1; attempt <= NOTE_MAX_ATTEMPTS; attempt++) {
     const current = await file.read();
     if (current.state === "unavailable") return giveBack("github_unavailable");
     if (current.state === "too_large") return giveBack("inbox_too_large");
 
-    let content: string;
     if (current.state === "exists") {
-      const lines = current.content.split("\n");
-      const bounds = findNoteOperation(lines, row.markerId);
-      const stored = bounds ? lines.slice(bounds.start, bounds.end) : null;
+      const found = format.locate(current.content.split("\n"));
       // A window's own writer may have put this note under the same marker a moment earlier
       // (WP-262 F4: a redelivered message after switching writers). Keep the hash of the block
       // that is really in the file, so undo finds it.
-      if (stored && isSameNoteApartFromTime(stored, block.slice(0, -1))) {
-        const storedHash = await noteBlockHash(stored);
+      if (found.kind === "found" && format.isSameEntry(found.entry)) {
+        const storedHash = await noteBlockHash(found.entry);
         await deps.store.finishHeld(row.markerId, leaseToken, { status: "done", blockHash: storedHash, fileSha: current.sha });
         return result("done", operationId, { block_hash: storedHash, sha: current.sha, idempotent_replay: true });
       }
-      if (bounds || hasAnyNoteMarker(lines, row.markerId)) {
+      if (found.kind !== "none") {
         await deps.store.finishHeld(row.markerId, leaseToken, { status: "failed", failure: "в файле есть изменённый или неполный блок этой заметки" });
         return { ...result("failed", operationId), message: "Не записано: в ящике есть изменённый блок этой заметки." };
       }
-      content = insertNoteBlock(current.content, block);
-    } else {
-      content = newNotesFileContent(block, row.startedAt, timeZone);
     }
+    if (current.state === "missing" && format.mayCreate) {
+      const check = await format.mayCreate();
+      if (check.kind === "unavailable") return giveBack("github_unavailable");
+      if (check.kind === "refused") {
+        await deps.store.finishHeld(row.markerId, leaseToken, { status: "failed", failure: check.failure });
+        return { ...result("failed", operationId), message: check.message };
+      }
+    }
+    // Built from the content just read: a format may number its entry after the ones already there.
+    const { content, entry } = format.insert(current.state === "exists" ? current.content : null);
+    const blockHash = await noteBlockHash(entry);
+    const message = format.commitMessage;
 
     const admission = await deps.store.markSent(row.markerId, leaseToken, blockHash, deps.now());
     if (admission === "lease_lost") return result("in_progress", operationId);
@@ -387,27 +462,25 @@ async function writeAttempts(
 
 /** A sent write whose answer was lost: resolve by reading only, never by writing again. */
 export function resolveNoteByReading(
-  deps: NoteWriteSteps, row: NoteOperationRow, operationId: string, expected: string[],
+  deps: NoteWriteSteps, row: NoteOperationRow, operationId: string, expected: NoteEntryMatcher,
 ): Promise<NoteResult> {
   const unknown = async () => result("unknown", operationId, { block_hash: row.blockHash ?? undefined });
   return withFile(deps, row.target, file => resolveUnknownByReading(deps, row, operationId, expected, file), unknown);
 }
 
 async function resolveUnknownByReading(
-  deps: NoteWriteSteps, row: NoteOperationRow, operationId: string, expected: string[], file: NoteFileAccess,
+  deps: NoteWriteSteps, row: NoteOperationRow, operationId: string, expected: NoteEntryMatcher, file: NoteFileAccess,
 ): Promise<NoteResult> {
   const unknown = result("unknown", operationId, { block_hash: row.blockHash ?? undefined });
   const current = await file.read();
   if (current.state === "exists" && row.blockHash) {
-    const lines = current.content.split("\n");
-    const bounds = findNoteOperation(lines, row.markerId);
-    const stored = bounds ? lines.slice(bounds.start, bounds.end) : null;
-    if (stored && isSameNoteApartFromTime(stored, expected)) {
-      const storedHash = await noteBlockHash(stored);
+    const found = expected.locate(current.content.split("\n"));
+    if (found.kind === "found" && expected.isSameEntry(found.entry)) {
+      const storedHash = await noteBlockHash(found.entry);
       await deps.store.finishResolved(row.markerId, deps.now(), { status: "done", blockHash: storedHash, fileSha: current.sha });
       return result("done", operationId, { block_hash: storedHash, sha: current.sha, idempotent_replay: true });
     }
-    if (bounds || hasAnyNoteMarker(lines, row.markerId)) return unknown;
+    if (found.kind !== "none") return unknown;
   }
   if (current.state === "unavailable" || current.state === "too_large") return unknown;
 
@@ -441,24 +514,28 @@ export async function undoNote(deps: NoteDependencies, request: UndoNoteRequest)
   return undoNoteBlock(deps, row, blockHash, operationId);
 }
 
-/** Remove the unchanged block of a recorded write from its pinned file; the caller authorized the target. */
-export function undoNoteBlock(deps: NoteWriteSteps, row: NoteOperationRow, blockHash: string, operationId: string): Promise<NoteResult> {
-  return withFile(deps, row.target, file => undoAttempts(deps, row, blockHash, operationId, file),
+/** Remove the unchanged entry of a recorded write from its pinned file; the caller authorized the target. */
+export function undoNoteBlock(
+  deps: NoteWriteSteps, row: NoteOperationRow, blockHash: string, operationId: string,
+  remover: NoteEntryRemover = NOTE_BLOCK_REMOVER,
+): Promise<NoteResult> {
+  return withFile(deps, row.target, file => undoAttempts(deps, row, blockHash, operationId, remover, file),
     async () => result("no_access", operationId));
 }
 
 async function undoAttempts(
-  deps: NoteWriteSteps, row: NoteOperationRow, blockHash: string, operationId: string, file: NoteFileAccess,
+  deps: NoteWriteSteps, row: NoteOperationRow, blockHash: string, operationId: string, remover: NoteEntryRemover,
+  file: NoteFileAccess,
 ): Promise<NoteResult> {
   for (let attempt = 1; attempt <= NOTE_MAX_ATTEMPTS; attempt++) {
     const current = await file.read();
     if (current.state === "unavailable") return result("github_unavailable", operationId);
     if (current.state === "too_large") return result("inbox_too_large", operationId);
     if (current.state === "missing") return result("not_found", operationId);
-    const removal = await removeNoteBlock(current.content, row.markerId, blockHash);
+    const removal = await remover.remove(current.content, row.markerId, blockHash);
     if (removal.kind === "not_found") return result("not_found", operationId);
     if (removal.kind === "edited") return result("edited", operationId);
-    const put = await file.put(removal.content, `undo: note removed ${noteUndoCommitTag(row.markerId)}`, current.sha);
+    const put = await file.put(removal.content, remover.undoMessage(row.markerId), current.sha);
     if (put.kind === "ok") {
       await deps.store.markUndone(row.markerId);
       return result("undone", operationId, { sha: put.fileSha });

@@ -1,28 +1,35 @@
 // MCP entry for intake writes from file-less windows (WP-589 D18 stage 2, decision D19): the
-// "intake" tool with actions destinations / write / confirm / status / undo. OFF by default: it is
+// "intake" tool with actions destinations / enable / disable / write / confirm / status / undo.
+// enable / disable change the person's own list of destinations (the person's action, never the
+// agent's own decision); enabling checks the platform can write there, switching off never does.
+// OFF by default: it is
 // listed and served only when INTAKE_WRITE_ENABLED is "1" AND the signed-in account is in
 // INTAKE_WRITE_ACCOUNTS (the DRR allows nobody but the pilot on fictional data until review).
 // Quick notes (write mode note/note_undo) do not go through here yet. Kept out of index.ts so it
 // can be tested with fakes.
 
 import {
-  consumeAdmittedIntake, reviewIntake, type DestinationSnapshot, type VerifiedOwner,
+  consumeAdmittedIntake, inboxDestinationFromNoteInbox, InvalidDestinationSnapshot, reviewIntake, validateDestinationEntry,
+  type DestinationSnapshot, type EnabledDestination, type VerifiedOwner,
 } from "./layers/intake-destinations.js";
 import type { IntakeFinding } from "./layers/intake-screen.js";
 import {
-  INTAKE_MAX_TEXT_CHARS, INTAKE_ROUTES, isIntakeRoute, isRequestId, readIntakeOperation, storeAdmittedIntake, undoIntake,
+  INTAKE_MAX_TEXT_CHARS, INTAKE_ROUTES, isIntakeRoute, isRequestId, readIntakeOperation, storeAdmittedIntake, undoIntake, wpCardState,
   type IntakeDependencies, type IntakeJournal, type IntakeResult, type IntakeRoute,
 } from "./layers/intake-write.js";
 import { validateOperationId, type NoteFileAccess, type NoteTargetRef } from "./layers/notes.js";
 
 export const INTAKE_TOOL_NAME = "intake";
-const ACTIONS = ["destinations", "write", "confirm", "status", "undo"] as const;
+const ACTIONS = ["destinations", "enable", "disable", "write", "confirm", "status", "undo"] as const;
 type IntakeAction = typeof ACTIONS[number];
+const SETTING_ACTIONS: ReadonlySet<IntakeAction> = new Set<IntakeAction>(["destinations", "enable", "disable"]);
 
 export const INTAKE_TOOL = {
   name: INTAKE_TOOL_NAME,
   description: "Write a short text from this window into a destination the person enabled for the platform (WP-589 D19, test stage). " +
-    "action:'destinations' — the enabled destinations (kind inbox | wp_inbox | memory_note, source, path). action:'write' — operation_id, " +
+    "action:'destinations' — the enabled destinations (kind inbox | wp_inbox | memory_note, source, path). " +
+    "action:'enable' / 'disable' — kind, source, path: only when the person asks to switch a destination on or off; enabling checks " +
+    "the platform can write there (the inbox follows the quick-notes inbox, note_inbox: enable that one first). action:'write' — operation_id, " +
     "kind, source, path (exactly as listed), text; the platform checks the destination and screens the text for secrets and personal data " +
     "before anything is stored (outcome quarantine: nothing saved, tell the person why). An inbox write happens at once; any other destination " +
     "answers confirmation_required: show the person the text and the destination, and only if they agree repeat the same call with " +
@@ -34,9 +41,9 @@ export const INTAKE_TOOL = {
     properties: {
       action: { type: "string", enum: [...ACTIONS] },
       operation_id: { type: "string", minLength: 1, maxLength: 128, description: "write/confirm/status/undo. One id per logical write, the same on every retry and on the confirming call." },
-      kind: { type: "string", enum: ["inbox", "wp_inbox", "memory_note"], description: "write/confirm. Destination kind from action:'destinations'." },
-      source: { type: "string", description: "write/confirm. Destination source from action:'destinations'." },
-      path: { type: "string", description: "write/confirm. Destination path from action:'destinations'." },
+      kind: { type: "string", enum: ["inbox", "wp_inbox", "memory_note"], description: "write/confirm/enable/disable. Destination kind." },
+      source: { type: "string", description: "write/confirm/enable/disable. Destination source (a connected source)." },
+      path: { type: "string", description: "write/confirm/enable/disable. Destination path: the inbox file, or inbox/WP-<N>/INBOX.md; not used for memory_note." },
       text: { type: "string", description: `write/confirm. The text as the person said it (up to ${INTAKE_MAX_TEXT_CHARS} characters); the confirming call sends the same text.` },
       route: { type: "string", enum: [...INTAKE_ROUTES], description: "write/confirm. How the text came in; default window." },
       client_request_id: { type: "string", description: "write/confirm. Optional id of the calling client's own request (letters, digits, : . _ -)." },
@@ -69,6 +76,12 @@ export interface IntakeToolContext {
   /** Issues the identity reviewIntake accepts, from the same sign-in token; null if it does not verify. */
   verifyOwner(): Promise<VerifiedOwner | null>;
   loadSnapshot(owner: VerifiedOwner): Promise<DestinationSnapshot>;
+  /** Saves one entry of the person's list (enable or switch off); returns the new revision. */
+  setDestination(owner: VerifiedOwner, entry: EnabledDestination): Promise<string>;
+  /** Whether the platform can really write to the target (the check note_inbox runs before enabling). */
+  checkWritable(target: NoteTargetRef): Promise<{ ready: boolean; checks: Record<string, unknown> }>;
+  /** The signed-in person's quick-notes consent (note_inbox), or null. */
+  readNoteInbox(): Promise<{ source: string; path: string; enabled: boolean } | null>;
   openJournal(owner: VerifiedOwner): IntakeJournal;
   openFile(target: NoteTargetRef): Promise<NoteFileAccess | null>;
   /** The same write-scope check personal_write gets, on the destination; null = allowed. */
@@ -97,10 +110,11 @@ export async function handleIntakeToolCall(args: Record<string, unknown>, tool: 
 
 async function dispatch(action: IntakeAction | "other", args: Record<string, unknown>, tool: IntakeToolContext): Promise<IntakeToolResponse> {
   if (action === "other") return { kind: "invalid", message: `action: ${ACTIONS.join(", ")}.` };
-  if (action !== "destinations" && !validateOperationId(args.operation_id)) {
+  if (!SETTING_ACTIONS.has(action) && !validateOperationId(args.operation_id)) {
     return { kind: "invalid", message: "operation_id обязателен: 1–128 знаков из букв, цифр и : . _ -" };
   }
-  const invalid = action === "write" || action === "confirm" ? writeArgumentsError(args) : null;
+  const invalid = action === "write" || action === "confirm" ? writeArgumentsError(args)
+    : action === "enable" || action === "disable" ? settingArgumentsError(args) : null;
   if (invalid) return { kind: "invalid", message: invalid };
 
   // The identity reviewIntake trusts must be the account the guard signed in, from the same token.
@@ -110,6 +124,9 @@ async function dispatch(action: IntakeAction | "other", args: Record<string, unk
   switch (action) {
     case "destinations":
       return listDestinations(tool, owner);
+    case "enable":
+    case "disable":
+      return changeDestination(args, tool, owner, action === "enable");
     case "write":
     case "confirm":
       return write(args, tool, owner, action === "confirm");
@@ -133,6 +150,13 @@ function writeArgumentsError(args: Record<string, unknown>): string | null {
   return null;
 }
 
+function settingArgumentsError(args: Record<string, unknown>): string | null {
+  if (typeof args.kind !== "string") return "kind обязателен (строка).";
+  if (typeof args.source !== "string") return "source обязателен (строка).";
+  if (args.kind !== "memory_note" && typeof args.path !== "string") return "path обязателен (строка).";
+  return null;
+}
+
 function dependencies(tool: IntakeToolContext, owner: VerifiedOwner): IntakeDependencies {
   return {
     journal: tool.openJournal(owner), openFile: tool.openFile, authorize: tool.authorizeWrite,
@@ -150,6 +174,65 @@ async function listDestinations(tool: IntakeToolContext, owner: VerifiedOwner): 
   const destinations = snapshot.entries.filter(entry => entry.enabled)
     .map(entry => ({ kind: entry.kind, source: entry.source, path: entry.path ?? "" }));
   return { kind: "ok", payload: { outcome: "ok", revision: snapshot.revision, destinations } };
+}
+
+const SETTING_MESSAGES = {
+  kind_not_available: "Заметки памяти пока нельзя включить: ждёт решения о праве записи в репозиторий памяти (РП-73).",
+  note_inbox_mismatch: "Входящие следуют ящику быстрых заметок: сначала включите этот файл через note_inbox (action: 'set').",
+  not_ready: "Платформа не может писать в это место (источник не подключён или нет права записи) — не включено.",
+  wp_card_missing: "У этого РП нет карточки (inbox/WP-N/WP-N.md) в этом источнике — входящие закрытого или незаведённого РП не включаются.",
+} as const;
+
+const INBOX_OFF_NOTE = " Входящие следуют ящику быстрых заметок: если снова сохранить его через note_inbox, место включится опять.";
+
+function refusal(outcome: keyof typeof SETTING_MESSAGES, destination: object, extra: object = {}): IntakeToolResponse {
+  return { kind: "ok", payload: { success: false, outcome, destination, ...extra, message: SETTING_MESSAGES[outcome] } };
+}
+
+/** Why enabling this entry is refused, or null; switching off never comes here. */
+async function enableRefusal(entry: EnabledDestination, tool: IntakeToolContext): Promise<IntakeToolResponse | null> {
+  const destination = { kind: entry.kind, source: entry.source, path: entry.path ?? "" };
+  if (entry.kind === "memory_note") return refusal("kind_not_available", destination);
+  // validateDestinationEntry guarantees a path for the inbox kinds.
+  const target = { source: entry.source, path: entry.path as string };
+  if (entry.kind === "inbox") {
+    // "note_inbox wins": an inbox the quick-notes consent does not point at could never be written.
+    const quick = await tool.readNoteInbox();
+    const mirror = quick ? inboxDestinationFromNoteInbox(quick) : null;
+    if (!mirror?.enabled || mirror.source !== target.source || mirror.path !== target.path) return refusal("note_inbox_mismatch", destination);
+  }
+  const denied = await tool.authorizeWrite(target);
+  if (denied) return { kind: "denied", denyResponse: denied };
+  const readiness = await tool.checkWritable(target);
+  if (!readiness.ready) return refusal("not_ready", destination, { checks: readiness.checks });
+  if (entry.kind === "wp_inbox") {
+    const card = await wpCardState(tool.openFile, target.source, target.path);
+    if (card === "missing") return refusal("wp_card_missing", destination);
+    if (card === "unavailable") return refusal("not_ready", destination, { checks: { ...readiness.checks, card_readable: false } });
+  }
+  return null;
+}
+
+async function changeDestination(
+  args: Record<string, unknown>, tool: IntakeToolContext, owner: VerifiedOwner, enabled: boolean,
+): Promise<IntakeToolResponse> {
+  let entry: EnabledDestination;
+  try {
+    entry = validateDestinationEntry({ kind: args.kind, source: args.source, path: args.kind === "memory_note" ? undefined : args.path, enabled });
+  } catch (error) {
+    if (!(error instanceof InvalidDestinationSnapshot)) throw error;
+    return { kind: "invalid", message: "Место не подходит: kind inbox | wp_inbox | memory_note; путь — канонический файл (inbox/WP-<N>/INBOX.md для входящих РП), без папок с точкой." };
+  }
+  if (enabled) {
+    const refused = await enableRefusal(entry, tool);
+    if (refused) return refused;
+  }
+  const revision = await tool.setDestination(owner, entry);
+  return { kind: "ok", payload: {
+    success: true, outcome: "ok", destination: { kind: entry.kind, source: entry.source, path: entry.path ?? "" }, enabled, revision,
+    message: enabled ? "Место включено для записи платформой."
+      : `Место выключено: платформа больше не пишет туда.${entry.kind === "inbox" ? INBOX_OFF_NOTE : ""}`,
+  } };
 }
 
 function quarantinePayload(findings: readonly IntakeFinding[], truncated: boolean, inPath: boolean) {

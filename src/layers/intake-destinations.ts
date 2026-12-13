@@ -125,6 +125,27 @@ export function validateDestinationEntry(entry: unknown): EnabledDestination {
   return Object.freeze({ kind: destination, source, path, enabled });
 }
 
+/**
+ * The inbox destination equal to the quick-notes consent (note_inbox), with the path in canonical
+ * form (the file quick notes really write to: "./inbox/n.md" → "inbox/n.md"); null when that path
+ * does not fit the destination rule, so the new tool must not admit the inbox at all.
+ */
+export function inboxDestinationFromNoteInbox(inbox: { source: string; path: string; enabled: boolean }): EnabledDestination | null {
+  let path: string;
+  try {
+    path = normalizeRepositoryPath(inbox.path);
+  } catch (error) {
+    if (error instanceof Error) return null;
+    throw error;
+  }
+  try {
+    return validateDestinationEntry({ kind: "inbox", source: inbox.source, path, enabled: inbox.enabled });
+  } catch (error) {
+    if (error instanceof InvalidDestinationSnapshot) return null;
+    throw error;
+  }
+}
+
 /** Built only from the person's stored list of enabled destinations. */
 export function createDestinationSnapshot(
   owner: VerifiedOwner,

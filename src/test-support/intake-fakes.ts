@@ -3,16 +3,20 @@
 import { sha256Hex } from "../layers/notes-format.js";
 import { NOTE_LEASE_MS, NOTE_RETRY_WINDOW_MS, type NoteFileAccess, type NoteFinish, type NotePutResult } from "../layers/notes.js";
 import type { IntakeJournal, IntakeOperationInput, IntakeOperationRow } from "../layers/intake-write.js";
+import { inboxDestinationFromNoteInbox } from "../layers/intake-destinations.js";
 
 export const SOURCE = "example/strategy";
 export const INBOX = "inbox/fleeting-notes.md";
 export const WP_INBOX = "inbox/WP-589/INBOX.md";
+export const WP_CARD = "inbox/WP-589/WP-589.md";
 
 export const key = (kind: string, source: string, path: string) => `${kind}|${source}|${path}`;
 
 export class MemoryJournal implements IntakeJournal {
   rows = new Map<string, IntakeOperationRow>();
   enabled = new Set<string>([key("inbox", SOURCE, INBOX), key("wp_inbox", SOURCE, WP_INBOX)]);
+  /** The quick-notes consent (note_inbox); an inbox write also needs it enabled for its file. */
+  noteInbox: { source: string; path: string; enabled: boolean } | null = { source: SOURCE, path: INBOX, enabled: true };
   constructor(readonly accountId: string) {}
 
   async getOperation(markerId: string) { const row = this.rows.get(markerId); return row ? { ...row } : null; }
@@ -53,6 +57,10 @@ export class MemoryJournal implements IntakeJournal {
     const row = this.rows.get(markerId)!;
     if (row.leaseToken !== leaseToken || row.status !== "processing" || !(row.leaseUntil! > now)) return "lease_lost" as const;
     if (!this.enabled.has(key(row.destinationKind, row.target.source, row.target.path))) return "consent_revoked" as const;
+    if (row.destinationKind === "inbox") {
+      const quick = this.noteInbox ? inboxDestinationFromNoteInbox(this.noteInbox) : null;
+      if (!quick?.enabled || quick.source !== row.target.source || quick.path !== row.target.path) return "consent_revoked" as const;
+    }
     Object.assign(row, { sentAt: now, blockHash });
     return "sent" as const;
   }
@@ -93,7 +101,10 @@ export class MemoryJournal implements IntakeJournal {
 
 /** Files of one repository; put modes script GitHub's answers. */
 export class MemoryRepo {
-  files = new Map<string, string>([[INBOX, "---\ntype: inbox\n---\n\n# Fleeting Notes\n\n---\n\nстарая заметка"]]);
+  files = new Map<string, string>([
+    [INBOX, "---\ntype: inbox\n---\n\n# Fleeting Notes\n\n---\n\nстарая заметка"],
+    [WP_CARD, "---\nwp: WP-589\n---\n# Карточка\n"],
+  ]);
   commits: string[] = [];
   putModes: Array<"apply" | "unknown_after_apply"> = [];
   puts = 0;
