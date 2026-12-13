@@ -41,7 +41,8 @@ export interface NoteTargetRef {
   path: string;
 }
 
-export type NoteOperationStatus = "processing" | "done" | "failed" | "undone";
+/** awaiting_confirmation (migration 037) is written only by intake writes outside the inbox, never by quick notes. */
+export type NoteOperationStatus = "awaiting_confirmation" | "processing" | "done" | "failed" | "undone";
 
 export interface NoteOperationRow {
   markerId: string;
@@ -113,7 +114,21 @@ export interface NoteFileAccess {
   release(): Promise<void>;
 }
 
-export interface NoteDependencies {
+/**
+ * The journal steps the write, reading-resolution and undo loops use. Shared by quick notes and
+ * intake writes (WP-589 D18): both journals are the same table, only admission differs.
+ * markSent's "consent_revoked" means "the destination is no longer enabled" for either.
+ */
+export type NoteOperationLog = Pick<NoteStore, "markSent" | "clearSent" | "releaseLease" | "finishHeld" | "finishResolved" | "markUndone">;
+
+/** What the write, reading-resolution and undo loops need; NoteDependencies satisfies it. */
+export interface NoteWriteSteps {
+  store: NoteOperationLog;
+  openFile(target: NoteTargetRef): Promise<NoteFileAccess | null>;
+  now(): Date;
+}
+
+export interface NoteDependencies extends NoteWriteSteps {
   store: NoteStore;
   /** Resolve the pinned target to file access; null = no confirmed write access. */
   openFile(target: NoteTargetRef): Promise<NoteFileAccess | null>;
@@ -143,11 +158,15 @@ export interface NoteResult {
   message: string;
 }
 
-export interface WriteNoteRequest {
-  userId: string;
+/** What a write puts into the block; the same for every attempt of one operation. */
+export interface NoteContent {
   operationId: string;
   text: string;
   sourceLabel: NoteSourceLabel;
+}
+
+export interface WriteNoteRequest extends NoteContent {
+  userId: string;
   timeZone?: string;
 }
 
@@ -175,8 +194,15 @@ function result(outcome: NoteOutcome, operationId: string, extra: Partial<NoteRe
   return { success, outcome, operation_id: operationId, message: MESSAGES[outcome], ...extra };
 }
 
-/** The operation's fingerprint covers what the person asked to write, not where it goes. */
-async function requestFingerprint(text: string, sourceLabel: NoteSourceLabel): Promise<string> {
+/** The result shape with its standard message; shared with intake writes. */
+export const noteResult = result;
+
+/**
+ * Formula 1 (quick notes): covers what the person asked to write, not where it goes.
+ * Intake writes use formula 2 (intake-write.ts), which adds the destination; a row of formula 1
+ * inside the retry window is still matched by this one.
+ */
+export async function noteFingerprintV1(text: string, sourceLabel: NoteSourceLabel): Promise<string> {
   return sha256Hex(JSON.stringify([text, sourceLabel ?? ""]));
 }
 
@@ -184,11 +210,11 @@ export function validateOperationId(operationId: unknown): operationId is string
   return typeof operationId === "string" && OPERATION_ID_PATTERN.test(operationId);
 }
 
-function withinRetryWindow(row: NoteOperationRow, now: Date): boolean {
+export function withinNoteRetryWindow(row: NoteOperationRow, now: Date): boolean {
   return now.getTime() - row.startedAt.getTime() <= NOTE_RETRY_WINDOW_MS;
 }
 
-function storedOutcome(row: NoteOperationRow, operationId: string): NoteResult | null {
+export function storedNoteOutcome(row: NoteOperationRow, operationId: string): NoteResult | null {
   const common = { block_hash: row.blockHash ?? undefined, sha: row.fileSha ?? undefined, url: row.url ?? undefined };
   if (row.status === "done") {
     return result("done", operationId, { ...common, idempotent_replay: true, removed_after_write: row.removedAfterWrite || undefined });
@@ -200,7 +226,7 @@ function storedOutcome(row: NoteOperationRow, operationId: string): NoteResult |
 
 /** Open the pinned file, run `use`, always return the token lease; an open failure is "no access". */
 async function withFile(
-  deps: NoteDependencies, target: NoteTargetRef, use: (file: NoteFileAccess) => Promise<NoteResult>, onNoAccess: () => Promise<NoteResult>,
+  deps: NoteWriteSteps, target: NoteTargetRef, use: (file: NoteFileAccess) => Promise<NoteResult>, onNoAccess: () => Promise<NoteResult>,
 ): Promise<NoteResult> {
   let file: NoteFileAccess | null;
   try {
@@ -227,7 +253,7 @@ export async function writeNote(deps: NoteDependencies, request: WriteNoteReques
   if (!isKnownTimeZone(timeZone)) return { ...result("invalid_request", operationId), message: `Неизвестный часовой пояс: ${timeZone}.` };
 
   const markerId = await noteMarkerId(request.userId, operationId);
-  const fingerprint = await requestFingerprint(request.text, request.sourceLabel);
+  const fingerprint = await noteFingerprintV1(request.text, request.sourceLabel);
   const existing = await deps.store.getOperation(markerId);
   if (existing) return repeatOfExisting(deps, request, existing, markerId, fingerprint, timeZone);
 
@@ -241,7 +267,7 @@ export async function writeNote(deps: NoteDependencies, request: WriteNoteReques
   const leaseToken = deps.newLeaseToken();
   const claim = await deps.store.claim({ markerId, fingerprint, target, leaseToken, now: deps.now() });
   if (!claim.claimed) return repeatOfExisting(deps, request, claim.row, markerId, fingerprint, timeZone);
-  return attemptWrite(deps, request, claim.row, leaseToken, timeZone);
+  return attemptNoteWrite(deps, request, claim.row, leaseToken, timeZone);
 }
 
 async function repeatOfExisting(
@@ -250,7 +276,7 @@ async function repeatOfExisting(
 ): Promise<NoteResult> {
   const { operationId } = request;
   if (row.fingerprint !== fingerprint) return result("operation_conflict", operationId);
-  const stored = storedOutcome(row, operationId);
+  const stored = storedNoteOutcome(row, operationId);
   if (stored) return stored;
   const now = deps.now();
 
@@ -258,9 +284,9 @@ async function repeatOfExisting(
     // A write was sent and its outcome was never recorded: resolve by reading only, at any age.
     if (row.leaseUntil && row.leaseUntil > now) return result("in_progress", operationId);
     const block = buildNoteBlock(row.markerId, formatNoteLines(request.text, row.startedAt, request.sourceLabel, timeZone));
-    return resolveUnknown(deps, row, operationId, block.slice(0, -1));
+    return resolveNoteByReading(deps, row, operationId, block.slice(0, -1));
   }
-  if (!withinRetryWindow(row, now)) return result("retry_window_expired", operationId);
+  if (!withinNoteRetryWindow(row, now)) return result("retry_window_expired", operationId);
   if (row.leaseUntil && row.leaseUntil > now) return result("in_progress", operationId);
 
   // Lease expired before anything was sent: nothing can land, a new attempt is safe.
@@ -271,11 +297,12 @@ async function repeatOfExisting(
   const leaseToken = deps.newLeaseToken();
   const claim = await deps.store.claim({ markerId, fingerprint, target: row.target, leaseToken, now });
   if (!claim.claimed) return result("in_progress", operationId);
-  return attemptWrite(deps, request, claim.row, leaseToken, timeZone);
+  return attemptNoteWrite(deps, request, claim.row, leaseToken, timeZone);
 }
 
-function attemptWrite(
-  deps: NoteDependencies, request: WriteNoteRequest, row: NoteOperationRow, leaseToken: string, timeZone: string,
+/** One write under a held lease: build the block, mark "sent" (re-checking the destination), put, record. */
+export function attemptNoteWrite(
+  deps: NoteWriteSteps, request: NoteContent, row: NoteOperationRow, leaseToken: string, timeZone: string,
 ): Promise<NoteResult> {
   return withFile(deps, row.target,
     file => writeAttempts(deps, request, row, leaseToken, timeZone, file),
@@ -286,7 +313,7 @@ function attemptWrite(
 }
 
 async function writeAttempts(
-  deps: NoteDependencies, request: WriteNoteRequest, row: NoteOperationRow, leaseToken: string, timeZone: string,
+  deps: NoteWriteSteps, request: NoteContent, row: NoteOperationRow, leaseToken: string, timeZone: string,
   file: NoteFileAccess,
 ): Promise<NoteResult> {
   const { operationId } = request;
@@ -358,15 +385,16 @@ async function writeAttempts(
   return { ...(await giveBack("github_unavailable")), message: "Ящик меняется одновременно с записью — запись не отправлена, можно повторить." };
 }
 
-function resolveUnknown(
-  deps: NoteDependencies, row: NoteOperationRow, operationId: string, expected: string[],
+/** A sent write whose answer was lost: resolve by reading only, never by writing again. */
+export function resolveNoteByReading(
+  deps: NoteWriteSteps, row: NoteOperationRow, operationId: string, expected: string[],
 ): Promise<NoteResult> {
   const unknown = async () => result("unknown", operationId, { block_hash: row.blockHash ?? undefined });
   return withFile(deps, row.target, file => resolveUnknownByReading(deps, row, operationId, expected, file), unknown);
 }
 
 async function resolveUnknownByReading(
-  deps: NoteDependencies, row: NoteOperationRow, operationId: string, expected: string[], file: NoteFileAccess,
+  deps: NoteWriteSteps, row: NoteOperationRow, operationId: string, expected: string[], file: NoteFileAccess,
 ): Promise<NoteResult> {
   const unknown = result("unknown", operationId, { block_hash: row.blockHash ?? undefined });
   const current = await file.read();
@@ -410,12 +438,17 @@ export async function undoNote(deps: NoteDependencies, request: UndoNoteRequest)
   const denied = await deps.authorize(row.target);
   if (denied) return result("scope_denied", operationId, { deny: denied });
 
+  return undoNoteBlock(deps, row, blockHash, operationId);
+}
+
+/** Remove the unchanged block of a recorded write from its pinned file; the caller authorized the target. */
+export function undoNoteBlock(deps: NoteWriteSteps, row: NoteOperationRow, blockHash: string, operationId: string): Promise<NoteResult> {
   return withFile(deps, row.target, file => undoAttempts(deps, row, blockHash, operationId, file),
     async () => result("no_access", operationId));
 }
 
 async function undoAttempts(
-  deps: NoteDependencies, row: NoteOperationRow, blockHash: string, operationId: string, file: NoteFileAccess,
+  deps: NoteWriteSteps, row: NoteOperationRow, blockHash: string, operationId: string, file: NoteFileAccess,
 ): Promise<NoteResult> {
   for (let attempt = 1; attempt <= NOTE_MAX_ATTEMPTS; attempt++) {
     const current = await file.read();
@@ -437,7 +470,7 @@ async function undoAttempts(
   return result("github_unavailable", operationId);
 }
 
-function isKnownTimeZone(timeZone: string): boolean {
+export function isKnownTimeZone(timeZone: string): boolean {
   try {
     new Intl.DateTimeFormat("en-GB", { timeZone });
     return true;

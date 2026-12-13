@@ -5,8 +5,9 @@
 //
 // Identity, destination snapshot and admitted result are created only by the
 // factories below and recognised by identity (WeakSet), so a caller cannot hand
-// over a hand-built object. The future storing call accepts only an AdmittedIntake,
-// in the same request handler: a WeakSet does not survive a queue, RPC or another isolate.
+// over a hand-built object. The storing call (intake-write.ts) accepts only an AdmittedIntake
+// that was consumed once (consumeAdmittedIntake), in the same request handler: a WeakSet
+// does not survive a queue, RPC or another isolate.
 
 import { verifyJwtLocally } from "../auth.js";
 import { normalizeRepositoryPath } from "../repository-path.js";
@@ -70,8 +71,12 @@ const MAX_FILE_NAME_BYTES = 255;
 const owners = new WeakSet<object>();
 const snapshots = new WeakSet<object>();
 const admitted = new WeakSet<object>();
+const consumed = new WeakSet<object>();
 
 export class InvalidDestinationSnapshot extends Error {}
+
+/** Thrown for a value that is not an unconsumed result of reviewIntake. */
+export class IntakeNotAdmitted extends Error {}
 
 /** The only way to obtain a VerifiedOwner: the sign-in token is verified here, its subject is the account. */
 export async function verifyOwner(oryUrl: string, token: string): Promise<VerifiedOwner | null> {
@@ -196,4 +201,24 @@ export function isVerifiedOwner(value: unknown): value is VerifiedOwner {
 /** For the storing call: true only for a result produced by reviewIntake in this process. */
 export function isAdmittedIntake(value: unknown): value is AdmittedIntake {
   return typeof value === "object" && value !== null && admitted.has(value);
+}
+
+/**
+ * Takes an admitted result out of the admitted set, so one admission leads to at most one store.
+ * A second consume of the same object, or of anything reviewIntake did not admit, throws.
+ */
+export function consumeAdmittedIntake(value: unknown): AdmittedIntake {
+  if (typeof value !== "object" || value === null || !admitted.has(value)) {
+    throw new IntakeNotAdmitted("Intake is not admitted or was already consumed");
+  }
+  admitted.delete(value);
+  consumed.add(value);
+  return value as AdmittedIntake;
+}
+
+/** For the storing call only: true once for a consumed intake, false for anything else or a second time. */
+export function spendConsumedIntake(value: unknown): value is AdmittedIntake {
+  if (typeof value !== "object" || value === null || !consumed.has(value)) return false;
+  consumed.delete(value);
+  return true;
 }

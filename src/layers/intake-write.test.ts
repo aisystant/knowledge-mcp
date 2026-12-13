@@ -1,0 +1,272 @@
+// Acceptance scenarios for the one storing function (WP-589 D18 stage 2, design §2 "Приёмка"):
+// only a consumed admission is stored, the owner is re-checked, a destination outside the inbox
+// needs two steps, switching off THIS destination stops the send, a repeat never writes twice,
+// an old quick-note row is still matched by its formula, and the journal never holds the text.
+import { describe, expect, it, vi } from "vitest";
+import {
+  consumeAdmittedIntake, createDestinationSnapshot, reviewIntake, verifyOwner,
+  type AdmittedIntake, type EnabledDestination, type VerifiedOwner,
+} from "./intake-destinations.js";
+import { noteMarkerId, sha256Hex } from "./notes-format.js";
+import { NOTE_LEASE_MS, NOTE_RETRY_WINDOW_MS, noteFingerprintV1 } from "./notes.js";
+import {
+  INTAKE_FINGERPRINT_VERSION, intakeFingerprint, matchesOperation, readIntakeOperation, storeAdmittedIntake, undoIntake,
+  type IntakeDependencies, type IntakeOperationRow, type IntakeRoute,
+} from "./intake-write.js";
+import { INBOX, key, MemoryJournal, MemoryRepo, SOURCE, WP_INBOX } from "../test-support/intake-fakes.js";
+
+vi.mock("../auth.js", () => ({
+  verifyJwtLocally: vi.fn(async (_oryUrl: string, token: string) =>
+    ({ "token-1": "account-1", "token-2": "account-2" } as Record<string, string>)[token] ?? null),
+}));
+
+const TEXT = "Позвонить про отчёт. Детали потом";
+
+async function owner(token: string): Promise<VerifiedOwner> {
+  const verified = await verifyOwner("https://ory.example.test", token);
+  if (!verified) throw new Error("test token was not accepted");
+  return verified;
+}
+
+const DEFAULT_ENTRIES: EnabledDestination[] = [
+  { kind: "inbox", source: SOURCE, path: INBOX, enabled: true },
+  { kind: "wp_inbox", source: SOURCE, path: WP_INBOX, enabled: true },
+  { kind: "memory_note", source: "example/memory", enabled: true },
+];
+
+async function setup(accountToken = "token-1") {
+  const person = await owner(accountToken);
+  const journal = new MemoryJournal(person.accountId);
+  const repo = new MemoryRepo();
+  let clock = new Date("2026-12-13T10:00:00Z");
+  const deps: IntakeDependencies = {
+    journal,
+    openFile: async target => repo.access(target.path),
+    authorize: async () => null,
+    now: () => clock,
+    newLeaseToken: () => crypto.randomUUID(),
+  };
+  const admit = (kind: string, path: string, text = TEXT, source = SOURCE): AdmittedIntake => {
+    const snapshot = createDestinationSnapshot(person, "3", DEFAULT_ENTRIES);
+    const review = reviewIntake({ kind, source, path, text }, snapshot, person);
+    if (review.kind !== "admitted") throw new Error(`expected admission, got ${review.kind}`);
+    return consumeAdmittedIntake(review.intake);
+  };
+  const store = (intake: AdmittedIntake, operationId = "op-1", extra: { confirming?: boolean; route?: IntakeRoute } = {}) =>
+    storeAdmittedIntake(deps, { intake, owner: person, operationId, route: extra.route ?? "window", confirming: extra.confirming ?? false });
+  return { person, journal, repo, deps, admit, store, advance: (ms: number) => { clock = new Date(clock.getTime() + ms); } };
+}
+
+const blocksIn = (content: string | undefined) => (content?.match(/<!-- iwe-note:v2:[0-9a-f]{32}:start -->/g) ?? []).length;
+
+describe("storeAdmittedIntake: admission and owner", () => {
+  it("writes an inbox intake at once and keeps no text in the journal", async () => {
+    const { journal, repo, admit, store } = await setup();
+    const result = await store(admit("inbox", INBOX), "op-1", { route: "voice" });
+    expect(result).toMatchObject({ success: true, outcome: "done", destination: { kind: "inbox", source: SOURCE, path: INBOX } });
+    expect(blocksIn(repo.files.get(INBOX))).toBe(1);
+    expect(repo.files.get(INBOX)).toContain("· голос</sub>");
+    const [row] = [...journal.rows.values()];
+    expect(row).toMatchObject({ status: "done", destinationKind: "inbox", route: "voice", snapshotRevision: "3" });
+    expect(JSON.stringify(row)).not.toContain("Позвонить");
+  });
+
+  it("refuses an admission that was not consumed, and the same consumed admission a second time", async () => {
+    const { person, repo, admit, store } = await setup();
+    const snapshot = createDestinationSnapshot(person, "3", DEFAULT_ENTRIES);
+    const review = reviewIntake({ kind: "inbox", source: SOURCE, path: INBOX, text: TEXT }, snapshot, person);
+    if (review.kind !== "admitted") throw new Error("expected admission");
+    expect(await store(review.intake)).toMatchObject({ outcome: "not_admitted" });
+    expect(await store({ ...review.intake })).toMatchObject({ outcome: "not_admitted" });
+
+    const intake = admit("inbox", INBOX);
+    expect(await store(intake)).toMatchObject({ outcome: "done" });
+    expect(await store(intake, "op-2")).toMatchObject({ outcome: "not_admitted" });
+    expect(repo.puts).toBe(1);
+  });
+
+  it("refuses another owner: the signed-in identity and the journal must be the admitted account", async () => {
+    const { deps, admit } = await setup();
+    const stranger = await owner("token-2");
+    const asStranger = await storeAdmittedIntake(deps, {
+      intake: admit("inbox", INBOX), owner: stranger, operationId: "op-1", route: "window", confirming: false,
+    });
+    expect(asStranger.outcome).toBe("owner_mismatch");
+
+    const other = await setup("token-2");
+    const pilot = await owner("token-1");
+    const wrongJournal = await storeAdmittedIntake(other.deps, {
+      intake: admit("inbox", INBOX), owner: pilot, operationId: "op-1", route: "window", confirming: false,
+    });
+    expect(wrongJournal.outcome).toBe("owner_mismatch");
+    expect(other.journal.rows.size).toBe(0);
+  });
+
+  it("refuses memory_note until WP-73 answers, before touching the journal", async () => {
+    const { journal, repo, admit, store } = await setup();
+    const result = await store(admit("memory_note", "notes/monday-reports.md", TEXT, "example/memory"));
+    expect(result).toMatchObject({ success: false, outcome: "kind_not_available" });
+    expect(journal.rows.size).toBe(0);
+    expect(repo.puts).toBe(0);
+  });
+
+  it("applies one 8000-character limit to every kind", async () => {
+    const { journal, admit, store } = await setup();
+    expect(await store(admit("inbox", INBOX, "а".repeat(8001)))).toMatchObject({ outcome: "invalid_request" });
+    expect(await store(admit("wp_inbox", WP_INBOX, "а".repeat(8001)))).toMatchObject({ outcome: "invalid_request" });
+    expect(journal.rows.size).toBe(0);
+    expect(await store(admit("inbox", INBOX, "а".repeat(8000)))).toMatchObject({ outcome: "done" });
+  });
+
+  it("does not ask to confirm a write the scope check refuses", async () => {
+    const { journal, deps, admit, store } = await setup();
+    deps.authorize = async () => ({ code: -32001, message: "scope denied" });
+    expect(await store(admit("wp_inbox", WP_INBOX))).toMatchObject({ outcome: "scope_denied" });
+    expect(journal.rows.size).toBe(0);
+  });
+});
+
+describe("storeAdmittedIntake: two-step confirmation outside the inbox", () => {
+  it("stores only a fingerprint first, then writes on the confirming call with the same text", async () => {
+    const { journal, repo, admit, store } = await setup();
+    const first = await store(admit("wp_inbox", WP_INBOX));
+    expect(first).toMatchObject({ success: false, outcome: "confirmation_required", destination: { kind: "wp_inbox", path: WP_INBOX } });
+    const [waiting] = [...journal.rows.values()];
+    expect(waiting).toMatchObject({ status: "awaiting_confirmation", sentAt: null, blockHash: null });
+    expect(JSON.stringify(waiting)).not.toContain("Позвонить");
+    expect(repo.puts).toBe(0);
+
+    expect(await store(admit("wp_inbox", WP_INBOX))).toMatchObject({ outcome: "confirmation_required" });
+    expect(await store(admit("wp_inbox", WP_INBOX, "другой текст"), "op-1", { confirming: true }))
+      .toMatchObject({ outcome: "operation_conflict" });
+    expect(repo.puts).toBe(0);
+
+    expect(await store(admit("wp_inbox", WP_INBOX), "op-1", { confirming: true })).toMatchObject({ success: true, outcome: "done" });
+    expect(blocksIn(repo.files.get(WP_INBOX))).toBe(1);
+    expect(await store(admit("wp_inbox", WP_INBOX), "op-1", { confirming: true }))
+      .toMatchObject({ outcome: "done", idempotent_replay: true });
+    expect(repo.puts).toBe(1);
+  });
+
+  it("refuses a confirmation without the first step, and one after the 24-hour window", async () => {
+    const { repo, admit, store, advance } = await setup();
+    expect(await store(admit("wp_inbox", WP_INBOX), "op-1", { confirming: true })).toMatchObject({ outcome: "confirmation_missing" });
+    expect(await store(admit("wp_inbox", WP_INBOX), "op-2")).toMatchObject({ outcome: "confirmation_required" });
+    advance(NOTE_RETRY_WINDOW_MS + 1);
+    expect(await store(admit("wp_inbox", WP_INBOX), "op-2", { confirming: true })).toMatchObject({ outcome: "retry_window_expired" });
+    expect(repo.puts).toBe(0);
+  });
+
+  it("needs no confirmation for the inbox even when the caller sends confirm", async () => {
+    const { admit, store } = await setup();
+    expect(await store(admit("inbox", INBOX), "op-1", { confirming: true })).toMatchObject({ outcome: "done" });
+  });
+});
+
+describe("storeAdmittedIntake: destination switched off during the write (decision 2)", () => {
+  it("stops the send only when THIS destination was switched off", async () => {
+    const { journal, repo, admit, store } = await setup();
+    const intake = admit("inbox", INBOX);
+    journal.enabled.delete(key("inbox", SOURCE, INBOX));
+    expect(await store(intake)).toMatchObject({ success: false, outcome: "destination_off" });
+    expect(repo.puts).toBe(0);
+    expect([...journal.rows.values()][0]).toMatchObject({ status: "failed", sentAt: null });
+
+    journal.enabled.add(key("inbox", SOURCE, INBOX));
+    const other = admit("inbox", INBOX);
+    journal.enabled.delete(key("wp_inbox", SOURCE, WP_INBOX)); // another destination changed: no effect
+    expect(await store(other, "op-2")).toMatchObject({ outcome: "done" });
+  });
+});
+
+describe("storeAdmittedIntake: repeats", () => {
+  it("never writes twice for a repeat, and treats another destination under the same id as a conflict", async () => {
+    const { repo, admit, store } = await setup();
+    expect(await store(admit("inbox", INBOX))).toMatchObject({ outcome: "done" });
+    expect(await store(admit("inbox", INBOX))).toMatchObject({ outcome: "done", idempotent_replay: true });
+    expect(await store(admit("wp_inbox", WP_INBOX))).toMatchObject({ outcome: "operation_conflict" });
+    expect(repo.puts).toBe(1);
+  });
+
+  it("resolves a lost answer by reading, without a second write", async () => {
+    const { repo, admit, store, advance } = await setup();
+    repo.putModes.push("unknown_after_apply");
+    expect(await store(admit("inbox", INBOX))).toMatchObject({ outcome: "unknown" });
+    advance(NOTE_LEASE_MS + 1);
+    expect(await store(admit("inbox", INBOX))).toMatchObject({ outcome: "done", idempotent_replay: true });
+    expect(repo.puts).toBe(1);
+    expect(blocksIn(repo.files.get(INBOX))).toBe(1);
+  });
+
+  it("matches a quick-note row of formula 1 inside the retry window: the retry writes once, no conflict", async () => {
+    const { person, journal, repo, admit, store, deps } = await setup();
+    const markerId = await noteMarkerId(person.accountId, "tg:1:2:3");
+    const started = new Date(deps.now().getTime() - NOTE_LEASE_MS * 2);
+    journal.rows.set(markerId, {
+      markerId, fingerprint: await noteFingerprintV1(TEXT, null), status: "processing", target: { source: SOURCE, path: INBOX },
+      startedAt: started, leaseToken: null, leaseUntil: null, sentAt: null, blockHash: null, fileSha: null, url: null,
+      failure: null, removedAfterWrite: false, destinationKind: "inbox", snapshotRevision: null, route: null,
+    });
+    expect(await store(admit("inbox", INBOX), "tg:1:2:3", { route: "bot" })).toMatchObject({ outcome: "done" });
+    expect(repo.puts).toBe(1);
+    expect(await store(admit("inbox", INBOX), "tg:1:2:3", { route: "bot" })).toMatchObject({ outcome: "done", idempotent_replay: true });
+  });
+});
+
+describe("undoIntake and readIntakeOperation", () => {
+  it("undoes a written block, has nothing to undo while awaiting confirmation, and reports states", async () => {
+    const { person, deps, repo, admit, store } = await setup();
+    await store(admit("wp_inbox", WP_INBOX), "op-wp");
+    expect(await readIntakeOperation(deps, { owner: person, operationId: "op-wp" }))
+      .toMatchObject({ outcome: "ok", state: "awaiting_confirmation", destination: { kind: "wp_inbox" } });
+    expect(await undoIntake(deps, { owner: person, operationId: "op-wp" })).toMatchObject({ outcome: "not_found" });
+
+    await store(admit("inbox", INBOX), "op-in");
+    expect(await readIntakeOperation(deps, { owner: person, operationId: "op-in" })).toMatchObject({ state: "done" });
+    expect(await undoIntake(deps, { owner: person, operationId: "op-in" })).toMatchObject({ success: true, outcome: "undone" });
+    expect(blocksIn(repo.files.get(INBOX))).toBe(0);
+    expect(await readIntakeOperation(deps, { owner: person, operationId: "op-in" })).toMatchObject({ state: "undone" });
+    expect(await readIntakeOperation(deps, { owner: person, operationId: "missing" })).toMatchObject({ outcome: "not_found" });
+  });
+
+  it("refuses another person's identity", async () => {
+    const { deps } = await setup();
+    const stranger = await owner("token-2");
+    expect(await undoIntake(deps, { owner: stranger, operationId: "op-1" })).toMatchObject({ outcome: "owner_mismatch" });
+    expect(await readIntakeOperation(deps, { owner: stranger, operationId: "op-1" })).toMatchObject({ outcome: "owner_mismatch" });
+  });
+});
+
+describe("fingerprints", () => {
+  const target = { source: SOURCE, path: INBOX };
+
+  it("formula 2 is versioned and covers the destination kind, source and path", async () => {
+    const base = await intakeFingerprint("inbox", target, TEXT, null);
+    expect(base).toBe(await sha256Hex(JSON.stringify([INTAKE_FINGERPRINT_VERSION, "inbox", SOURCE, INBOX, TEXT, ""])));
+    expect(await intakeFingerprint("wp_inbox", target, TEXT, null)).not.toBe(base);
+    expect(await intakeFingerprint("inbox", { ...target, source: "example/other" }, TEXT, null)).not.toBe(base);
+    expect(await intakeFingerprint("inbox", { ...target, path: "inbox/other.md" }, TEXT, null)).not.toBe(base);
+    expect(await intakeFingerprint("inbox", target, TEXT, "голос")).not.toBe(base);
+    expect(base).not.toBe(await noteFingerprintV1(TEXT, null));
+  });
+
+  it("formula 1 matches only an inbox row inside the window or with a sent write to resolve", async () => {
+    const now = new Date("2026-12-13T10:00:00Z");
+    const v1 = await noteFingerprintV1(TEXT, null);
+    const v2 = await intakeFingerprint("inbox", target, TEXT, null);
+    const row = (over: Partial<IntakeOperationRow>): IntakeOperationRow => ({
+      markerId: "a".repeat(32), fingerprint: v1, status: "processing", target, startedAt: new Date(now.getTime() - 1000),
+      leaseToken: null, leaseUntil: null, sentAt: null, blockHash: null, fileSha: null, url: null, failure: null,
+      removedAfterWrite: false, destinationKind: "inbox", snapshotRevision: null, route: null, ...over,
+    });
+    const request = { kind: "inbox" as const, text: TEXT, sourceLabel: null };
+    expect(await matchesOperation(row({}), v2, request, now)).toBe(true);
+    expect(await matchesOperation(row({ fingerprint: v2 }), v2, request, now)).toBe(true);
+    expect(await matchesOperation(row({}), v2, { ...request, text: "другое" }, now)).toBe(false);
+    expect(await matchesOperation(row({}), v2, { ...request, kind: "wp_inbox" }, now)).toBe(false);
+    expect(await matchesOperation(row({ destinationKind: "wp_inbox" }), v2, request, now)).toBe(false);
+    const old = new Date(now.getTime() - NOTE_RETRY_WINDOW_MS - 1);
+    expect(await matchesOperation(row({ startedAt: old }), v2, request, now)).toBe(false);
+    expect(await matchesOperation(row({ startedAt: old, sentAt: old }), v2, request, now)).toBe(true);
+  });
+});

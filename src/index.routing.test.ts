@@ -55,6 +55,8 @@ vi.mock("./rls.js", () => ({
     sql.unsafe = (v: string) => v;
     return fn(sql);
   }),
+  // Per-request pools (notes, intake) are opened but never queried by the paths tested here.
+  createRequestPool: vi.fn(() => ({ end: async () => {} })),
 }));
 
 vi.mock("./layers/personal.js", () => ({
@@ -1429,4 +1431,32 @@ it.each([true, false])("preserves the semantic-search degradation notice (empty=
   expect(JSON.parse(result.result.content[0].text)).toEqual([...rows]);
   expect(result.result.content[1].text).toContain("Смысловой поиск недоступен");
   expect(result.result.isError === true).toBe(empty);
+});
+
+// WP-589 D18 stage 2: the intake tool is off unless the flag is "1" AND the account is allowed.
+describe("intake tool switch", () => {
+  const listed = async (env: import("./index.js").Env) => {
+    const response = await handleMcpRequest({ jsonrpc: "2.0", id: 2, method: "tools/list" } as never, env, undefined, "private",
+      new Request("https://x/mcp", { headers: { Authorization: "Bearer fake-jwt" } }));
+    return (response.result as { tools: Array<{ name: string }> }).tools.map(tool => tool.name);
+  };
+  const call = (env: import("./index.js").Env, mode: "public" | "private" = "private") => handleMcpRequest(
+    { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "intake", arguments: { action: "other" } } } as never,
+    env, undefined, mode, new Request("https://x/mcp", { headers: { Authorization: "Bearer fake-jwt" } }));
+
+  it("is neither listed nor served while the flag is off or the account is not allowed", async () => {
+    expect(await listed(ENV)).not.toContain("intake");
+    for (const env of [ENV, { ...ENV, INTAKE_WRITE_ENABLED: "1", INTAKE_WRITE_ACCOUNTS: "someone-else" }]) {
+      const response = await call(env);
+      expect(response.error).toMatchObject({ code: -32601, message: 'Tool "intake" is not available' });
+    }
+    expect((await call({ ...ENV, INTAKE_WRITE_ENABLED: "1", INTAKE_WRITE_ACCOUNTS: "user-private-1" }, "public")).error?.code).toBe(-32601);
+  });
+
+  it("reaches the intake handler for an allowed account with the flag on", async () => {
+    const response = await call({ ...ENV, INTAKE_WRITE_ENABLED: "1", INTAKE_WRITE_ACCOUNTS: "user-private-1" });
+    const result = response.result as { isError?: boolean; content: [{ text: string }] };
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("action: destinations, write, confirm, status, undo");
+  });
 });
