@@ -203,7 +203,7 @@ export const WP_CARD_MISSING_MESSAGE = "Не записано: у этого Р�
 function entryFormat(call: IntakeCall, row: IntakeOperationRow): NoteEntryFormat {
   if (row.destinationKind === "wp_inbox") {
     return wpInboxFormat(row.target.path, {
-      markerId: row.markerId, text: call.content.text, route: row.route ?? call.input.route,
+      markerId: row.markerId, text: call.content.text, route: row.route, // the route pinned at the first step, never a later call's
       startedAt: row.startedAt, timeZone: call.timeZone,
     }, async () => {
       const card = await wpCardState(call.deps.openFile, row.target.source, row.target.path);
