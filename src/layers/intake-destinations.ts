@@ -1,0 +1,171 @@
+// Admission of a write from a file-less window to one destination the person has
+// enabled (WP-589 Д19, DRR-Д19). The window's agent only proposes a destination;
+// this module decides. First slice of destinations: the person's inbox file, the
+// inbox of one work product, a note in the memory repository.
+//
+// Identity, destination snapshot and admitted result are created only by the
+// factories below and recognised by identity (WeakSet), so a caller cannot hand
+// over a hand-built object. The future storing call accepts only an AdmittedIntake,
+// in the same request handler: a WeakSet does not survive a queue, RPC or another isolate.
+
+import { verifyJwtLocally } from "../auth.js";
+import { normalizeRepositoryPath } from "../repository-path.js";
+import { screenIntake, type IntakeFinding } from "./intake-screen.js";
+
+export type DestinationKind = "inbox" | "wp_inbox" | "memory_note";
+
+export interface VerifiedOwner {
+  readonly accountId: string;
+}
+
+export interface EnabledDestination {
+  readonly kind: DestinationKind;
+  readonly source: string;
+  /** Exact file for "inbox" and "wp_inbox" (one work product per entry); not used for "memory_note". */
+  readonly path?: string;
+  readonly enabled: boolean;
+}
+
+export interface DestinationSnapshot {
+  readonly ownerAccountId: string;
+  readonly revision: string;
+  readonly entries: readonly EnabledDestination[];
+}
+
+export interface AdmittedIntake {
+  readonly kind: DestinationKind;
+  readonly source: string;
+  readonly path: string;
+  readonly text: string;
+  readonly snapshotRevision: string;
+}
+
+export type IntakeDenyReason =
+  | "invalid_request"
+  | "untrusted_identity"
+  | "untrusted_snapshot"
+  | "snapshot_owner_mismatch"
+  | "unknown_kind"
+  | "non_canonical_path"
+  | "path_shape"
+  | "not_enabled";
+
+export type IntakeReview =
+  | { readonly kind: "admitted"; readonly intake: AdmittedIntake }
+  | { readonly kind: "denied"; readonly reason: IntakeDenyReason }
+  | { readonly kind: "quarantine"; readonly findings: readonly IntakeFinding[]; readonly truncated: boolean }
+  | { readonly kind: "too_large" };
+
+const KINDS: ReadonlySet<string> = new Set<DestinationKind>(["inbox", "wp_inbox", "memory_note"]);
+const PATH_KINDS: ReadonlySet<DestinationKind> = new Set<DestinationKind>(["inbox", "wp_inbox"]);
+const WP_INBOX = /^inbox\/WP-[1-9][0-9]{0,5}\/INBOX\.md$/;
+const MEMORY_NOTE = /^notes\/[^./][^/]{0,199}\.md$/;
+
+const owners = new WeakSet<object>();
+const snapshots = new WeakSet<object>();
+const admitted = new WeakSet<object>();
+
+export class InvalidDestinationSnapshot extends Error {}
+
+/** The only way to obtain a VerifiedOwner: the sign-in token is verified here, its subject is the account. */
+export async function verifyOwner(oryUrl: string, token: string): Promise<VerifiedOwner | null> {
+  const accountId = await verifyJwtLocally(oryUrl, token);
+  if (!accountId) return null;
+  const owner = Object.freeze({ accountId });
+  owners.add(owner);
+  return owner;
+}
+
+/** False for a path the normalizer rejects (empty, absolute, backslash, escaping the root) or rewrites. */
+function canonical(path: string): boolean {
+  try {
+    return normalizeRepositoryPath(path) === path;
+  } catch (error) {
+    if (error instanceof Error) return false;
+    throw error;
+  }
+}
+
+function hasFixedShape(kind: DestinationKind, path: string): boolean {
+  if (kind === "wp_inbox") return WP_INBOX.test(path);
+  if (kind === "memory_note") return MEMORY_NOTE.test(path);
+  return !path.split("/").some(segment => segment.startsWith("."));
+}
+
+/** Built only from the person's stored list of enabled destinations. */
+export function createDestinationSnapshot(
+  owner: VerifiedOwner,
+  revision: string,
+  entries: readonly EnabledDestination[],
+): DestinationSnapshot {
+  if (!owners.has(owner)) throw new InvalidDestinationSnapshot("Snapshot owner is not a verified identity");
+  if (typeof revision !== "string" || !revision) throw new InvalidDestinationSnapshot("Snapshot needs a string revision");
+  if (!Array.isArray(entries)) throw new InvalidDestinationSnapshot("Snapshot entries must be a list");
+  for (const entry of entries as readonly unknown[]) {
+    const e = entry as Record<string, unknown>;
+    if (typeof e !== "object" || e === null || typeof e.kind !== "string" || !KINDS.has(e.kind) ||
+        typeof e.source !== "string" || !e.source || typeof e.enabled !== "boolean") {
+      throw new InvalidDestinationSnapshot("Destination entry needs a known kind, a source and a boolean enabled");
+    }
+    const kind = e.kind as DestinationKind;
+    if (PATH_KINDS.has(kind) && (typeof e.path !== "string" || !canonical(e.path) || !hasFixedShape(kind, e.path))) {
+      throw new InvalidDestinationSnapshot("Inbox and work product inbox entries need one canonical file path");
+    }
+  }
+  const snapshot = Object.freeze({
+    ownerAccountId: owner.accountId,
+    revision,
+    entries: Object.freeze(entries.map(entry => Object.freeze({ ...entry }))),
+  });
+  snapshots.add(snapshot);
+  return snapshot;
+}
+
+function admitDestination(
+  request: { kind: string; source: string; path: string },
+  snapshot: DestinationSnapshot,
+): IntakeDenyReason | null {
+  if (!KINDS.has(request.kind)) return "unknown_kind";
+  const kind = request.kind as DestinationKind;
+  if (!canonical(request.path)) return "non_canonical_path";
+  if (!hasFixedShape(kind, request.path)) return "path_shape";
+  const enabled = snapshot.entries.some(entry =>
+    entry.enabled === true && entry.kind === kind && entry.source === request.source &&
+    (!PATH_KINDS.has(kind) || entry.path === request.path));
+  return enabled ? null : "not_enabled";
+}
+
+/** The single check a storing call runs: destination admission first, then the content screen. */
+export function reviewIntake(
+  request: { kind: string; source: string; path: string; text: string },
+  snapshot: DestinationSnapshot,
+  owner: VerifiedOwner,
+): IntakeReview {
+  const fields = request as Record<string, unknown> | null;
+  if (typeof fields !== "object" || fields === null ||
+      !["kind", "source", "path", "text"].every(key => typeof fields[key] === "string")) {
+    return { kind: "denied", reason: "invalid_request" };
+  }
+  if (!owners.has(owner)) return { kind: "denied", reason: "untrusted_identity" };
+  if (!snapshots.has(snapshot)) return { kind: "denied", reason: "untrusted_snapshot" };
+  if (snapshot.ownerAccountId !== owner.accountId) return { kind: "denied", reason: "snapshot_owner_mismatch" };
+  const denied = admitDestination(request, snapshot);
+  if (denied) return { kind: "denied", reason: denied };
+  const screen = screenIntake(request.text);
+  if (screen.verdict === "too_large") return { kind: "too_large" };
+  if (screen.verdict === "quarantine") return { kind: "quarantine", findings: screen.findings, truncated: screen.truncated };
+  const intake = Object.freeze({
+    kind: request.kind as DestinationKind,
+    source: request.source,
+    path: request.path,
+    text: request.text,
+    snapshotRevision: snapshot.revision,
+  });
+  admitted.add(intake);
+  return { kind: "admitted", intake };
+}
+
+/** For the storing call: true only for a result produced by reviewIntake in this process. */
+export function isAdmittedIntake(value: unknown): value is AdmittedIntake {
+  return typeof value === "object" && value !== null && admitted.has(value);
+}
