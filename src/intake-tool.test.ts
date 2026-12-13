@@ -1,9 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { handleIntakeToolCall, intakeWriteEnabled, type IntakeToolContext } from "./intake-tool.js";
+import {
+  CLIENT_ROUTE_HEADER, GATEWAY_AUTH_HEADER, gatewayClientRoute, handleIntakeToolCall, INTAKE_TOOL, intakeWriteEnabled,
+  type IntakeToolContext,
+} from "./intake-tool.js";
 import { createDestinationSnapshot, verifyOwner, type EnabledDestination, type VerifiedOwner } from "./layers/intake-destinations.js";
 import { INBOX, MemoryJournal, MemoryRepo, SOURCE, WP_INBOX } from "./test-support/intake-fakes.js";
 
-vi.mock("./auth.js", () => ({
+vi.mock("./auth.js", async importOriginal => ({
+  ...(await importOriginal<typeof import("./auth.js")>()),
   verifyJwtLocally: vi.fn(async (_oryUrl: string, token: string) =>
     ({ "token-1": "account-1", "token-2": "account-2" } as Record<string, string>)[token] ?? null),
 }));
@@ -51,6 +55,7 @@ function context(token = "token-1", principalAccountId = "account-1") {
     openFile: async target => repo.access(target.path),
     authorizeWrite: async () => null,
     gatewayRequestId: "gw-1",
+    clientRoute: null,
     now: () => new Date("2026-12-13T10:00:00Z"),
     newLeaseToken: () => crypto.randomUUID(),
   };
@@ -119,11 +124,13 @@ describe("handleIntakeToolCall", () => {
     expect(opened).toEqual([]);
   });
 
-  it("writes to the inbox at once and records the route and gateway request id", async () => {
+  it("writes to the inbox at once and records the gateway's route and request id", async () => {
     const info = vi.spyOn(console, "info").mockImplementation(() => {});
     const { tool, journal, repo } = context();
-    expect(await handleIntakeToolCall(write({ route: "siri" }), tool)).toMatchObject({ kind: "ok", payload: { outcome: "done" } });
+    tool.clientRoute = "siri";
+    expect(await handleIntakeToolCall(write(), tool)).toMatchObject({ kind: "ok", payload: { outcome: "done" } });
     expect(repo.puts).toBe(1);
+    expect(repo.files.get(INBOX)).toContain("· Siri</sub>");
     expect([...journal()!.rows.values()][0]).toMatchObject({ route: "siri", snapshotRevision: "4" });
     expect(info.mock.calls.flat().join(" ")).not.toContain(TEXT);
     expect(await handleIntakeToolCall({ action: "status", operation_id: "op-1" }, tool))
@@ -251,5 +258,44 @@ describe("handleIntakeToolCall: enable and disable destinations", () => {
     const { tool, settings } = context("token-2", "account-1");
     expect((await handleIntakeToolCall(change("disable"), tool)).kind).toBe("denied");
     expect(settings.saved).toEqual([]);
+  });
+});
+
+describe("the entry route comes only from the gateway", () => {
+  const SECRET = ["gateway", "test", "credential"].join("-");
+  const headers = (values: Record<string, string>) => new Headers(values);
+
+  it("honours the route header only with the gateway's own credential", () => {
+    const env = { LEARNER_TOOLS_GATEWAY_SECRET: SECRET };
+    expect(gatewayClientRoute(env, headers({ [GATEWAY_AUTH_HEADER]: SECRET, [CLIENT_ROUTE_HEADER]: "voice" }))).toBe("voice");
+    expect(gatewayClientRoute(env, headers({ [CLIENT_ROUTE_HEADER]: "siri" }))).toBeNull();
+    expect(gatewayClientRoute(env, headers({ [GATEWAY_AUTH_HEADER]: `${SECRET}x`, [CLIENT_ROUTE_HEADER]: "siri" }))).toBeNull();
+    expect(gatewayClientRoute({}, headers({ [GATEWAY_AUTH_HEADER]: SECRET, [CLIENT_ROUTE_HEADER]: "siri" }))).toBeNull();
+    expect(gatewayClientRoute({ LEARNER_TOOLS_GATEWAY_SECRET: "" }, headers({ [GATEWAY_AUTH_HEADER]: "", [CLIENT_ROUTE_HEADER]: "siri" }))).toBeNull();
+    expect(gatewayClientRoute(env, headers({ [GATEWAY_AUTH_HEADER]: SECRET, [CLIENT_ROUTE_HEADER]: "email" }))).toBeNull();
+    expect(gatewayClientRoute(env, headers({ [GATEWAY_AUTH_HEADER]: SECRET }))).toBeNull();
+  });
+
+  it("has no route argument and refuses one, so a window cannot claim siri", async () => {
+    expect(Object.keys(INTAKE_TOOL.inputSchema.properties)).not.toContain("route");
+    const { tool, repo, journal } = context();
+    for (const route of ["siri", "window", 7]) {
+      expect(await handleIntakeToolCall(write({ route }), tool)).toMatchObject({ kind: "invalid", message: expect.stringContaining("шлюз") });
+    }
+    expect(repo.puts).toBe(0);
+    expect(journal()).toBeUndefined();
+  });
+
+  it("stores no route when it is unknown and labels the entry generically", async () => {
+    const { tool, repo, journal } = context();
+    repo.files.set("inbox/WP-589/WP-589.md", "# Карточка\n");
+    expect(await handleIntakeToolCall(write(), tool)).toMatchObject({ payload: { outcome: "done" } });
+    expect(repo.files.get(INBOX)).not.toMatch(/· (голос|Siri)<\/sub>/);
+    expect(await handleIntakeToolCall(write({ operation_id: "op-wp", kind: "wp_inbox", path: WP_INBOX }), tool))
+      .toMatchObject({ payload: { outcome: "confirmation_required" } });
+    expect(await handleIntakeToolCall(write({ action: "confirm", operation_id: "op-wp", kind: "wp_inbox", path: WP_INBOX }), tool))
+      .toMatchObject({ payload: { outcome: "done" } });
+    expect(repo.files.get(WP_INBOX)).toContain("· из окна, платформа · новое");
+    expect([...journal()!.rows.values()].map(row => row.route)).toEqual([null, null]);
   });
 });
