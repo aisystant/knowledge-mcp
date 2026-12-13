@@ -132,6 +132,8 @@ describe("screenIntake", () => {
     ["before a remark in brackets", join("пароль: ", "Fict10nal", " (старый)")],
     ["before a dash remark", join("пароль: ", "Fict10nal", " — не забыть")],
     ["in English with a continuation", join("password is ", "Fict10nal", " for staging")],
+    ["starting with a digit before a continuation", join("пароль: ", "9Fict10nal", " для стенда")],
+    ["starting with a sign before a continuation", join("пароль: ", "!Fict10nal", " для стенда")],
   ])("quarantines a prose password %s", (_name, text) => {
     expect(screenIntake(text)).toMatchObject({ verdict: "quarantine", findings: [{ kind: "secret:password-prose", line: 1 }] });
   });
@@ -179,6 +181,7 @@ describe("screenIntake", () => {
     ["an 11-digit number starting with 7", "заказ 78123456789", "phone"],
     ["a git remote address", join("git", "@github.com:example/repo.git"), "email"],
     ["an English password policy with a colon", "password: minimum8chars, rotate yearly", "secret:password-prose"],
+    ["a password template", "password: <your-password-1>", "secret:password-prose"],
   ])("quarantines %s (known cost of the strict first slice)", (_name, text, kind) => {
     const result = screenIntake(text);
     expect(result.verdict).toBe("quarantine");
@@ -189,6 +192,7 @@ describe("screenIntake", () => {
     ["a password on the next line", "пароль:\nFict10nal"],
     ["a password without a separator", join("пароль ", "Fict10nal")],
     ["a card number", "карта 4111 1111 1111 1111"],
+    ["a key made of plain words after TOKEN:", "TOKEN: prod-main-service-key-2026"],
   ])("does not recognise %s (known gap)", (_name, text) => {
     expect(screenIntake(text)).toEqual({ verdict: "allowed", findings: [] });
   });

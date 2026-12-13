@@ -25,7 +25,7 @@
 // Backtracking: every quantifier is bounded, no unbounded quantifier is nested,
 // and the input size is checked first.
 
-export const INTAKE_SCREEN_RULES_VERSION = "2026-12-13.4";
+export const INTAKE_SCREEN_RULES_VERSION = "2026-12-13.5";
 export const INTAKE_MAX_BYTES = 32768;
 export const INTAKE_MAX_FINDINGS = 64;
 const MAX_DECODE_LAYERS = 16;
@@ -73,10 +73,11 @@ const SECRET_RULES: ReadonlyArray<SecretRule> = [
   ["secret:password-assignment", /(?<![A-Za-z0-9])[A-Za-z0-9_]{0,64}(?:PASSWORD|PASSWD)["']?[ \t]{0,8}[:=][ \t]{0,8}["']?(?![$<{])(?=[^"'\s]{0,256}[0-9])(?=[^"'\s]{0,256}[A-Za-z])[^"'\s]{8,256}(?=["'\s,;]|$)/i],
   ["secret:sql-password", /(?<![A-Za-z0-9_])PASSWORD[ \t]{1,8}'(?=[^'\s]{0,256}[0-9])[^'\s]{8,256}'/i],
   // Prose: "пароль: abc123", "password is Qwerty12". A separator is required ("password SHA256" passes).
-  // A strong value (starts with a Latin letter, has Latin letters and digits) is caught whatever follows;
+  // A strong value (starts with a Latin letter and has a digit, or has a Latin capital, a Latin lowercase
+  // letter and a digit anywhere) is caught whatever follows;
   // a weak one (Cyrillic, starts with a digit) only when it ends the phrase, so password policies pass
   // ("пароль — минимум12 символов", "password is 8chars minimum"). Cyrillic needs explicit letter boundaries.
-  ["secret:password-prose", /(?<![\p{L}\p{N}_])(?:пароль|парол[ьяеюи]|password|passwd|pwd)(?![\p{L}\p{N}_])[ \t]{0,8}(?:[:=\-–—]|is|это|от[ \t]{1,8}[^\s:]{1,64}[ \t]{0,8}[:=\-–—])[ \t]{0,8}(?:[A-Za-z](?=[^\s]{0,127}[0-9])[^\s]{5,127}|(?=[^\s]{0,128}[0-9])(?=[^\s]{0,128}\p{L})[^\s]{6,128}(?=[ \t]{0,8}(?:[,;.)!?]|$)))/iu],
+  ["secret:password-prose", /(?<![\p{L}\p{N}_])(?:[Пп]ароль|[Пп]арол[ьяеюи]|ПАРОЛЬ|[Pp]assword|PASSWORD|[Pp]asswd|PASSWD|[Pp]wd|PWD)(?![\p{L}\p{N}_])[ \t]{0,8}(?:[:=\-–—]|is|это|от[ \t]{1,8}[^\s:]{1,64}[ \t]{0,8}[:=\-–—])[ \t]{0,8}(?:[A-Za-z](?=[^\s]{0,127}[0-9])[^\s]{5,127}|(?=[^\s]{0,128}[A-Z])(?=[^\s]{0,128}[a-z])(?=[^\s]{0,128}[0-9])[^\s]{6,128}|(?=[^\s]{0,128}[0-9])(?=[^\s]{0,128}\p{L})[^\s]{6,128}(?=[ \t]{0,8}(?:[,;.)!?]|$)))/u], // case-sensitive: the capital-letter check must see real capitals
 ];
 
 const EMAIL = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}(?![A-Za-z0-9])/;
