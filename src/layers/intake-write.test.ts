@@ -58,6 +58,7 @@ async function setup(accountToken = "token-1") {
 }
 
 const blocksIn = (content: string | undefined) => (content?.match(/<!-- iwe-note:v2:[0-9a-f]{32}:start -->/g) ?? []).length;
+const entriesIn = (content: string | undefined) => content?.split("\n").filter(line => line.startsWith("## И-")) ?? [];
 
 describe("storeAdmittedIntake: admission and owner", () => {
   it("writes an inbox intake at once and keeps no text in the journal", async () => {
@@ -142,7 +143,8 @@ describe("storeAdmittedIntake: two-step confirmation outside the inbox", () => {
     expect(repo.puts).toBe(0);
 
     expect(await store(admit("wp_inbox", WP_INBOX), "op-1", { confirming: true })).toMatchObject({ success: true, outcome: "done" });
-    expect(blocksIn(repo.files.get(WP_INBOX))).toBe(1);
+    expect(blocksIn(repo.files.get(WP_INBOX))).toBe(0);
+    expect(entriesIn(repo.files.get(WP_INBOX))).toEqual(["## И-1 · 2026-12-13 · из окна, платформа · новое"]);
     expect(await store(admit("wp_inbox", WP_INBOX), "op-1", { confirming: true }))
       .toMatchObject({ outcome: "done", idempotent_replay: true });
     expect(repo.puts).toBe(1);
@@ -268,5 +270,98 @@ describe("fingerprints", () => {
     const old = new Date(now.getTime() - NOTE_RETRY_WINDOW_MS - 1);
     expect(await matchesOperation(row({ startedAt: old }), v2, request, now)).toBe(false);
     expect(await matchesOperation(row({ startedAt: old, sentAt: old }), v2, request, now)).toBe(true);
+  });
+});
+
+describe("storeAdmittedIntake: work product inbox entries in the mailbox format", () => {
+  const MAILBOX = "# Входящие РП-589\n\n> Только дописывание. Статус записи меняет скрипт wp-inbox.sh (mark), не правка текста.\n\n" +
+    "## И-3 · 2026-11-06 · из WP-581 · учтено\nУчтено: сессия\nУказатель: x\nВыжимка: старое\n\n" +
+    "## И-7 · 2026-11-07 · из WP-611 · новое\nУказатель: y\nВыжимка: другое\n";
+
+  async function confirmed(setupResult: Awaited<ReturnType<typeof setup>>, text = "Первая строка\nвторая строка", operationId = "op-wp") {
+    const { admit, store } = setupResult;
+    expect(await store(admit("wp_inbox", WP_INBOX, text), operationId, { route: "voice" })).toMatchObject({ outcome: "confirmation_required" });
+    return store(admit("wp_inbox", WP_INBOX, text), operationId, { confirming: true, route: "voice" });
+  }
+
+  it("appends the next number after the largest existing one, folds the text, and carries the delivery id", async () => {
+    const context = await setup();
+    context.repo.files.set(WP_INBOX, MAILBOX);
+    expect(await confirmed(context)).toMatchObject({ outcome: "done" });
+    const markerId = await noteMarkerId(context.person.accountId, "op-wp");
+    expect(context.repo.files.get(WP_INBOX)).toBe(MAILBOX +
+      "\n## И-8 · 2026-12-13 · из голоса, платформа · новое\n" +
+      "Указатель: полный текст — в выжимке (запись из окна через платформу)\n" +
+      "Выжимка: Первая строка вторая строка\n" +
+      `Доставка: iwe-intake:${markerId}\n`);
+    expect(context.repo.commits.at(-1)).toContain(`[note-op:${markerId}]`);
+  });
+
+  it("starts a missing mailbox with the header the existing mailboxes use", async () => {
+    const context = await setup();
+    expect(await confirmed(context)).toMatchObject({ outcome: "done" });
+    const content = context.repo.files.get(WP_INBOX) ?? "";
+    expect(content.startsWith("# Входящие РП-589\n\n> Только дописывание.")).toBe(true);
+    expect(entriesIn(content)).toEqual(["## И-1 · 2026-12-13 · из голоса, платформа · новое"]);
+  });
+
+  it("renumbers after a concurrent append: the write is conditional on the sha it read", async () => {
+    const context = await setup();
+    context.repo.files.set(WP_INBOX, MAILBOX);
+    const base = context.repo.access(WP_INBOX);
+    let raced = false;
+    context.deps.openFile = async () => ({
+      ...base,
+      put: async (content, message, sha) => {
+        if (!raced) {
+          raced = true;
+          // Another writer appended И-8 between our read and our write.
+          context.repo.files.set(WP_INBOX, MAILBOX + "\n## И-8 · 2026-12-13 · из РП-1 · новое\nВыжимка: чужое\n");
+          return { kind: "conflict" };
+        }
+        return base.put(content, message, sha);
+      },
+    });
+    expect(await confirmed(context)).toMatchObject({ outcome: "done" });
+    expect(entriesIn(context.repo.files.get(WP_INBOX))).toEqual([
+      "## И-3 · 2026-11-06 · из WP-581 · учтено", "## И-7 · 2026-11-07 · из WP-611 · новое",
+      "## И-8 · 2026-12-13 · из РП-1 · новое", "## И-9 · 2026-12-13 · из голоса, платформа · новое",
+    ]);
+  });
+
+  it("resolves a lost answer by the delivery line, even after the entry was processed, and never writes twice", async () => {
+    const context = await setup();
+    context.repo.files.set(WP_INBOX, MAILBOX);
+    context.repo.putModes.push("unknown_after_apply");
+    expect(await confirmed(context)).toMatchObject({ outcome: "unknown" });
+    // The owner processed the entry meanwhile (wp-inbox.sh mark).
+    const marked = (context.repo.files.get(WP_INBOX) ?? "")
+      .replace("из голоса, платформа · новое", "из голоса, платформа · учтено\nУчтено: актуализация");
+    context.repo.files.set(WP_INBOX, marked);
+    context.advance(NOTE_LEASE_MS + 1);
+    expect(await context.store(context.admit("wp_inbox", WP_INBOX, "Первая строка\nвторая строка"), "op-wp", { confirming: true, route: "voice" }))
+      .toMatchObject({ outcome: "done", idempotent_replay: true });
+    expect(context.repo.puts).toBe(1);
+    // Processed: undo refuses to remove it.
+    expect(await undoIntake(context.deps, { owner: context.person, operationId: "op-wp" })).toMatchObject({ outcome: "edited" });
+    expect(context.repo.files.get(WP_INBOX)).toBe(marked);
+  });
+
+  it("undo removes exactly the unchanged entry, also when another entry was appended after it", async () => {
+    const context = await setup();
+    context.repo.files.set(WP_INBOX, MAILBOX);
+    expect(await confirmed(context)).toMatchObject({ outcome: "done" });
+    const later = "\n## И-9 · 2026-12-14 · из РП-2 · новое\nВыжимка: позже\n";
+    context.repo.files.set(WP_INBOX, (context.repo.files.get(WP_INBOX) ?? "") + later);
+    expect(await undoIntake(context.deps, { owner: context.person, operationId: "op-wp" })).toMatchObject({ outcome: "undone" });
+    expect(context.repo.files.get(WP_INBOX)).toBe(MAILBOX + later);
+    expect(context.repo.commits.at(-1)).toMatch(/^undo: work product inbox entry removed \[note-undo:[0-9a-f]{32}\]$/);
+  });
+
+  it("keeps the quick-note block format for the inbox kind", async () => {
+    const { repo, admit, store } = await setup();
+    expect(await store(admit("inbox", INBOX))).toMatchObject({ outcome: "done" });
+    expect(blocksIn(repo.files.get(INBOX))).toBe(1);
+    expect(entriesIn(repo.files.get(INBOX))).toEqual([]);
   });
 });
