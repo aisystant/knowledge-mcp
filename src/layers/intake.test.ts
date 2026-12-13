@@ -56,6 +56,23 @@ const SECRETS: Array<[string, string]> = [
   ["secret:password-prose", join("my pass", "word is ", "Qwerty12")],
 ];
 
+// Seeded generator: real random bytes, reproducible, so a miss is a stable failing case, not a flake.
+function randomKeys(count: number, length: number, alphabet: "base64" | "base64url"): string[] {
+  let state = 0x9e3779b9 ^ (length * 2654435761) ^ (alphabet === "base64" ? 1 : 2);
+  const byte = () => {
+    state ^= state << 13; state ^= state >>> 17; state ^= state << 5;
+    return (state >>> 0) & 0xff;
+  };
+  const keys: string[] = [];
+  for (let i = 0; i < count; i++) {
+    const bytes = Uint8Array.from({ length: Math.ceil(length * 3 / 4) + 3 }, byte);
+    let encoded = Buffer.from(bytes).toString(alphabet).replace(/=+$/, "");
+    if (alphabet === "base64") encoded = encoded.replace(/\+/g, "/"); // keep slashes, drop plus to stay inside one token
+    keys.push(encoded.slice(0, length));
+  }
+  return keys;
+}
+
 function snapshotFor(owner: VerifiedOwner): DestinationSnapshot {
   return createDestinationSnapshot(owner, "rev-1", [
     { kind: "inbox", source: "example/strategy", path: "inbox/fleeting-notes.md", enabled: true },
@@ -102,6 +119,43 @@ describe("screenIntake", () => {
     expect(screenIntake(join("андрей", "@mail.example.test"))).toEqual({ verdict: "allowed", findings: [] });
   });
 
+  it.each([
+    [40, "base64"], [64, "base64"], [88, "base64"], [200, "base64"], [1000, "base64"], [3000, "base64"],
+    [43, "base64url"], [200, "base64url"], [1000, "base64url"], [3000, "base64url"],
+  ] as const)("quarantines every one of 200 real random keys of %i characters (%s)", (length, alphabet) => {
+    const missed = randomKeys(200, length, alphabet).filter(key => screenIntake(`ключ ${key}`).verdict !== "quarantine");
+    expect(missed).toHaveLength(0);
+  });
+
+  it.each([
+    ["after a login", join("пароль от базы: ", "Fict10nal", " логин admin")],
+    ["before a remark in brackets", join("пароль: ", "Fict10nal", " (старый)")],
+    ["before a dash remark", join("пароль: ", "Fict10nal", " — не забыть")],
+    ["in English with a continuation", join("password is ", "Fict10nal", " for staging")],
+  ])("quarantines a prose password %s", (_name, text) => {
+    expect(screenIntake(text)).toMatchObject({ verdict: "quarantine", findings: [{ kind: "secret:password-prose", line: 1 }] });
+  });
+
+  it("quarantines a random string right after https://", () => {
+    expect(screenIntake(`https://${randomKeys(1, 40, "base64url")[0]}.example.test/`)).toMatchObject({
+      verdict: "quarantine", findings: [{ kind: "high-entropy-string", line: 1 }],
+    });
+  });
+
+  it.each([
+    ["next to a date", join("+358 40 ", "123 4567 2026-12-13")],
+    ["with a date-like digit group", join("+375 29 ", "1234-56-78")],
+  ])("quarantines a phone %s", (_name, text) => {
+    expect(screenIntake(text)).toMatchObject({ verdict: "quarantine", findings: [{ kind: "phone", line: 1 }] });
+  });
+
+  it("quarantines an unquoted password with $ inside and allows a variable reference", () => {
+    expect(screenIntake(join("DB_PASS", "WORD=", "Fict$10nal99"))).toMatchObject({
+      verdict: "quarantine", findings: [{ kind: "secret:password-assignment", line: 1 }],
+    });
+    expect(screenIntake("DB_PASSWORD=${DATABASE_PASSWORD_FROM_VAULT}")).toEqual({ verdict: "allowed", findings: [] });
+  });
+
   it.each([[40], [2049], [3000]])("quarantines a random-looking string of %i characters", length => {
     expect(screenIntake(`token ${randomLooking(length)}`)).toMatchObject({
       verdict: "quarantine", findings: [{ kind: "high-entropy-string", line: 1 }],
@@ -116,6 +170,7 @@ describe("screenIntake", () => {
     ["an English password policy", "password is 8chars minimum"],
     ["a meeting time", "встреча +2 2026-12-13 10:00"],
     ["a test name", "упал " + join("te" + "st_", "writes_note_without_secret_in_header_ok")],
+    ["a token label naming a work item", "token: wp589-intake-secrets-destinations"],
   ])("allows %s in ordinary prose", (_name, text) => {
     expect(screenIntake(text)).toEqual({ verdict: "allowed", findings: [] });
   });
@@ -123,8 +178,11 @@ describe("screenIntake", () => {
   it.each([
     ["an 11-digit number starting with 7", "заказ 78123456789", "phone"],
     ["a git remote address", join("git", "@github.com:example/repo.git"), "email"],
+    ["an English password policy with a colon", "password: minimum8chars, rotate yearly", "secret:password-prose"],
   ])("quarantines %s (known cost of the strict first slice)", (_name, text, kind) => {
-    expect(screenIntake(text)).toMatchObject({ verdict: "quarantine", findings: [{ kind, line: 1 }] });
+    const result = screenIntake(text);
+    expect(result.verdict).toBe("quarantine");
+    if (result.verdict === "quarantine") expect(result.findings).toContainEqual({ kind, line: 1 });
   });
 
   it.each([
@@ -304,6 +362,8 @@ describe("reviewIntake", async () => {
     ["a control character", "notes/a\u0007b.md"],
     ["a new line", "notes/a\nb.md"],
     ["a leading space", "notes/ a.md"],
+    ["a direction mark", "notes/a\u202eb.md"],
+    ["a line separator", "notes/a\u2028b.md"],
     ["a name over 255 bytes", `notes/${"я".repeat(127)}.md`],
   ])("refuses a note name with %s", (_name, path) => {
     expect(review("memory_note", "example/memory", path)).toEqual({ kind: "denied", reason: "path_shape" });

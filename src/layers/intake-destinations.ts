@@ -62,8 +62,9 @@ export type IntakeReview =
 const KINDS: ReadonlySet<string> = new Set<DestinationKind>(["inbox", "wp_inbox", "memory_note"]);
 const PATH_KINDS: ReadonlySet<DestinationKind> = new Set<DestinationKind>(["inbox", "wp_inbox"]);
 const WP_INBOX = /^inbox\/WP-[1-9][0-9]{0,5}\/INBOX\.md$/;
-// No control characters, no leading dot or space; the file name must fit 255 bytes (Linux limit).
-const MEMORY_NOTE = /^notes\/[^./\s\p{Cc}][^/\p{Cc}]{0,240}\.md$/u;
+// No control, format (direction marks) or line/paragraph separator characters, no leading dot or space;
+// the file name must fit 255 bytes (Linux limit).
+const MEMORY_NOTE = /^notes\/[^./\s\p{Cc}\p{Cf}\p{Zl}\p{Zp}][^/\p{Cc}\p{Cf}\p{Zl}\p{Zp}]{0,240}\.md$/u;
 const MAX_FILE_NAME_BYTES = 255;
 
 const owners = new WeakSet<object>();
