@@ -14,10 +14,11 @@ import {
 } from "./layers/intake-destinations.js";
 import type { IntakeFinding } from "./layers/intake-screen.js";
 import {
-  INTAKE_MAX_TEXT_CHARS, INTAKE_ROUTES, isIntakeRoute, isRequestId, readIntakeOperation, storeAdmittedIntake, undoIntake, wpCardState,
+  INTAKE_MAX_TEXT_CHARS, isIntakeRoute, isRequestId, readIntakeOperation, storeAdmittedIntake, undoIntake, wpCardState,
   type IntakeDependencies, type IntakeJournal, type IntakeResult, type IntakeRoute,
 } from "./layers/intake-write.js";
 import { validateOperationId, type NoteFileAccess, type NoteTargetRef } from "./layers/notes.js";
+import { secretsEqual } from "./auth.js";
 
 export const INTAKE_TOOL_NAME = "intake";
 const ACTIONS = ["destinations", "enable", "disable", "write", "confirm", "status", "undo"] as const;
@@ -45,7 +46,6 @@ export const INTAKE_TOOL = {
       source: { type: "string", description: "write/confirm/enable/disable. Destination source (a connected source)." },
       path: { type: "string", description: "write/confirm/enable/disable. Destination path: the inbox file, or inbox/WP-<N>/INBOX.md; not used for memory_note." },
       text: { type: "string", description: `write/confirm. The text as the person said it (up to ${INTAKE_MAX_TEXT_CHARS} characters); the confirming call sends the same text.` },
-      route: { type: "string", enum: [...INTAKE_ROUTES], description: "write/confirm. How the text came in; default window." },
       client_request_id: { type: "string", description: "write/confirm. Optional id of the calling client's own request (letters, digits, : . _ -)." },
       time_zone: { type: "string", description: "write/confirm. IANA zone for the time shown in the file; default Europe/Moscow." },
     },
@@ -55,6 +55,8 @@ export const INTAKE_TOOL = {
 
 export interface IntakeToolEnv {
   INTAKE_WRITE_ENABLED?: string;
+  /** WP-560 F19: the gateway's own credential; only a request presenting it may name the route. */
+  LEARNER_TOOLS_GATEWAY_SECRET?: string;
   /** Comma-separated sign-in account ids allowed to use the tool while it is tested. */
   INTAKE_WRITE_ACCOUNTS?: string;
 }
@@ -63,6 +65,23 @@ export interface IntakeToolEnv {
 export function intakeWriteEnabled(env: IntakeToolEnv, accountId: string | null | undefined): boolean {
   if (env.INTAKE_WRITE_ENABLED !== "1" || !accountId) return false;
   return (env.INTAKE_WRITE_ACCOUNTS ?? "").split(",").map(id => id.trim()).filter(Boolean).includes(accountId);
+}
+
+/** Header carrying the gateway's own credential (the same one the learner tools accept). */
+export const GATEWAY_AUTH_HEADER = "X-IWE-Service-Auth";
+/** Header the gateway sets to the client the text came from: window | bot | voice | siri. */
+export const CLIENT_ROUTE_HEADER = "X-IWE-Client-Route";
+
+/**
+ * The entry route, or null when unknown. A window agent must not be able to claim "siri", so the
+ * route is never taken from tool arguments, only from the gateway's header, and only when the
+ * request presents the gateway's OWN credential (not another platform service's); otherwise null.
+ */
+export function gatewayClientRoute(env: IntakeToolEnv, headers: Headers): IntakeRoute | null {
+  const presented = headers.get(GATEWAY_AUTH_HEADER);
+  if (!presented || !env.LEARNER_TOOLS_GATEWAY_SECRET || !secretsEqual(presented, env.LEARNER_TOOLS_GATEWAY_SECRET)) return null;
+  const route = headers.get(CLIENT_ROUTE_HEADER);
+  return isIntakeRoute(route) ? route : null;
 }
 
 export type IntakeToolResponse =
@@ -88,6 +107,8 @@ export interface IntakeToolContext {
   authorizeWrite(target: NoteTargetRef): Promise<unknown | null>;
   /** The gateway's X-Request-Id, when it is a well-formed id. */
   gatewayRequestId: string | null;
+  /** From gatewayClientRoute: null unless the gateway, with its own credential, named it. */
+  clientRoute: IntakeRoute | null;
   now(): Date;
   newLeaseToken(): string;
 }
@@ -142,7 +163,8 @@ function writeArgumentsError(args: Record<string, unknown>): string | null {
     if (typeof args[name] !== "string") return `${name} обязателен (строка).`;
   }
   if ((args.text as string).length > INTAKE_MAX_TEXT_CHARS) return `Текст длиннее ${INTAKE_MAX_TEXT_CHARS} знаков.`;
-  if (args.route !== undefined && !isIntakeRoute(args.route)) return `route: ${INTAKE_ROUTES.join(", ")} или не передавать.`;
+  // The route is the gateway's statement, never the caller's (a window could claim "siri").
+  if (args.route !== undefined) return "route не передаётся: маршрут ставит шлюз платформы.";
   if (args.client_request_id !== undefined && !isRequestId(args.client_request_id)) {
     return "client_request_id: 1–128 знаков из букв, цифр и : . _ -";
   }
@@ -263,7 +285,7 @@ async function write(args: Record<string, unknown>, tool: IntakeToolContext, own
     intake: consumeAdmittedIntake(review.intake),
     owner,
     operationId,
-    route: (args.route as IntakeRoute | undefined) ?? "window",
+    route: tool.clientRoute,
     confirming,
     clientRequestId: (args.client_request_id as string | undefined) ?? null,
     gatewayRequestId: tool.gatewayRequestId,

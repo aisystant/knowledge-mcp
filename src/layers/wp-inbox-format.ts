@@ -25,6 +25,8 @@ const ENTRY_HEADER = /^## И-([0-9]+) · /;
 const ENTRY_STATUS = / · (новое|учтено)$/;
 const PROCESSED_LINE = /^Учтено:/;
 const FROM: Readonly<Record<WpInboxRoute, string>> = { window: "окна", bot: "бота", voice: "голоса", siri: "Siri" };
+/** An unknown route claims no specific window. */
+const FROM_UNKNOWN = "окна";
 export const WP_INBOX_POINTER = "полный текст — в выжимке (запись из окна через платформу)";
 
 /** The work product number of a mailbox path, or null for any other path. */
@@ -57,7 +59,7 @@ export function wpInboxDate(at: Date, timeZone: string = DEFAULT_NOTE_TIME_ZONE)
 export interface WpInboxEntryInput {
   markerId: string;
   text: string;
-  route: WpInboxRoute;
+  route: WpInboxRoute | null;
   startedAt: Date;
   timeZone: string;
 }
@@ -65,7 +67,7 @@ export interface WpInboxEntryInput {
 /** The entry lines as appended (no leading or trailing blank line). */
 export function wpInboxEntryLines(number: number, input: WpInboxEntryInput): string[] {
   return [
-    `## И-${number} · ${wpInboxDate(input.startedAt, input.timeZone)} · из ${FROM[input.route]}, платформа · новое`,
+    `## И-${number} · ${wpInboxDate(input.startedAt, input.timeZone)} · из ${input.route ? FROM[input.route] : FROM_UNKNOWN}, платформа · новое`,
     `Указатель: ${WP_INBOX_POINTER}`,
     `Выжимка: ${foldWpInboxText(input.text)}`,
     `Доставка: ${wpInboxDeliveryId(input.markerId)}`,

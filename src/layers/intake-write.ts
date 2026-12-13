@@ -55,7 +55,8 @@ export interface IntakeOperationInput {
   kind: DestinationKind;
   target: NoteTargetRef;
   snapshotRevision: string;
-  route: IntakeRoute;
+  /** null = not known: only the gateway may name the route (see intake-tool.ts). */
+  route: IntakeRoute | null;
   clientRequestId: string | null;
   gatewayRequestId: string | null;
   screenRulesVersion: string;
@@ -89,7 +90,8 @@ export interface StoreIntakeRequest {
   intake: AdmittedIntake;
   owner: VerifiedOwner;
   operationId: string;
-  route: IntakeRoute;
+  /** Set only from the gateway's own header; null when the request did not come through it. */
+  route: IntakeRoute | null;
   /** True on the second step of a write outside the inbox. */
   confirming: boolean;
   clientRequestId?: string | null;
@@ -247,7 +249,7 @@ export function isRequestId(value: unknown): value is string {
 }
 
 function validationError(request: StoreIntakeRequest): string | null {
-  if (!isIntakeRoute(request.route)) return "route: window, bot, voice или siri.";
+  if (request.route !== null && !isIntakeRoute(request.route)) return "route: window, bot, voice, siri или неизвестен.";
   for (const id of [request.clientRequestId, request.gatewayRequestId]) {
     if (id !== undefined && id !== null && !isRequestId(id)) return "Номер запроса: 1–128 знаков из букв, цифр и : . _ -";
   }
@@ -283,7 +285,7 @@ export async function storeAdmittedIntake(deps: IntakeDependencies, request: Sto
   if (invalid) return { ...intakeResult("invalid_request", operationId), message: invalid };
 
   const target = { source: intake.source, path: intake.path };
-  const sourceLabel = SOURCE_LABELS[request.route];
+  const sourceLabel = request.route ? SOURCE_LABELS[request.route] : null;
   const now = deps.now();
   const call: IntakeCall = {
     deps,

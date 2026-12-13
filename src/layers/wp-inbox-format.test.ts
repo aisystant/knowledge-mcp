@@ -61,6 +61,8 @@ describe("wp inbox format: pure parts", () => {
       `Доставка: ${wpInboxDeliveryId(MARKER)}`,
     ]);
     expect(wpInboxDeliveryId(MARKER)).toMatch(/^[A-Za-z0-9._:-]{1,80}$/);
+    // Unknown route: no specific window is claimed.
+    expect(wpInboxEntryLines(4, { ...INPUT, route: null })[0]).toBe("## И-4 · 2026-12-14 · из окна, платформа · новое");
   });
 
   it("numbers after the largest entry, CRLF included", () => {
