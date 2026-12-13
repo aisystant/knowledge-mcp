@@ -47,6 +47,11 @@ const SECRETS: Array<[string, string]> = [
   ["secret:telegram-bot", join("123456789", ":", run("Ab1_", 8), "Abc")],
   ["secret:key-assignment", join("API", "_KEY=", run("0a1b", 9))],
   ["secret:password-assignment", join("DB_PASS", "WORD=\"", "Fict10nal99", "\"")],
+  ["secret:password-assignment", join("DB_PASS", "WORD=", "Fict10nal99")],
+  ["secret:password-assignment", join("PGPASS", "WORD=", "Fict10nal99")],
+  ["secret:key-assignment", join("TOK", "EN: ", run("Ab12", 5))],
+  ["secret:key-assignment", join("\"api", "_key\": \"", run("Ab12", 5), "\"")],
+  ["secret:url-credentials", join("ftp://deploy:", "Fict10nal", "@files.example.test/")],
   ["secret:password-prose", join("пароль от базы: ", "Fict10nal")],
   ["secret:password-prose", join("my pass", "word is ", "Qwerty12")],
 ];
@@ -97,10 +102,37 @@ describe("screenIntake", () => {
     expect(screenIntake(join("андрей", "@mail.example.test"))).toEqual({ verdict: "allowed", findings: [] });
   });
 
-  it("quarantines a long random-looking string", () => {
-    expect(screenIntake(`token ${randomLooking(40)}`)).toMatchObject({
+  it.each([[40], [2049], [3000]])("quarantines a random-looking string of %i characters", length => {
+    expect(screenIntake(`token ${randomLooking(length)}`)).toMatchObject({
       verdict: "quarantine", findings: [{ kind: "high-entropy-string", line: 1 }],
     });
+  });
+
+  it.each([
+    ["a repository path", "положил в DS-my-strategy/inbox/WP-589/INBOX.md и в knowledge-mcp-wp589-intake/src/layers"],
+    ["a long identifier", "функция parseWp589ProvenanceFromLegacyHeadersV2 падает"],
+    ["a password policy", "пароль: сменить2раза в год"],
+    ["another password policy", "пароль — минимум12 символов"],
+    ["an English password policy", "password is 8chars minimum"],
+    ["a meeting time", "встреча +2 2026-12-13 10:00"],
+    ["a test name", "упал " + join("te" + "st_", "writes_note_without_secret_in_header_ok")],
+  ])("allows %s in ordinary prose", (_name, text) => {
+    expect(screenIntake(text)).toEqual({ verdict: "allowed", findings: [] });
+  });
+
+  it.each([
+    ["an 11-digit number starting with 7", "заказ 78123456789", "phone"],
+    ["a git remote address", join("git", "@github.com:example/repo.git"), "email"],
+  ])("quarantines %s (known cost of the strict first slice)", (_name, text, kind) => {
+    expect(screenIntake(text)).toMatchObject({ verdict: "quarantine", findings: [{ kind, line: 1 }] });
+  });
+
+  it.each([
+    ["a password on the next line", "пароль:\nFict10nal"],
+    ["a password without a separator", join("пароль ", "Fict10nal")],
+    ["a card number", "карта 4111 1111 1111 1111"],
+  ])("does not recognise %s (known gap)", (_name, text) => {
+    expect(screenIntake(text)).toEqual({ verdict: "allowed", findings: [] });
   });
 
   it("checks link userinfo, fragment and up to three percent-decoding layers of a path", () => {
@@ -205,7 +237,7 @@ describe("reviewIntake", async () => {
       const result = review(kind, source, path);
       expect(result).toEqual({
         kind: "admitted",
-        intake: { kind, source, path, text: "отчёты по понедельникам", snapshotRevision: "rev-1" },
+        intake: { ownerAccountId: "account-1", kind, source, path, text: "отчёты по понедельникам", snapshotRevision: "rev-1" },
       });
       if (result.kind !== "admitted") continue;
       expect(Object.isFrozen(result.intake)).toBe(true);
@@ -261,6 +293,24 @@ describe("reviewIntake", async () => {
     [{ kind: "memory_note", source: null, path: "notes/a.md", text: "x" }], [{ kind: "memory_note", source: "example/memory", path: "notes/a.md" }],
   ])("refuses a malformed request %j without throwing", request => {
     expect(reviewIntake(request as never, snapshot, pilot)).toEqual({ kind: "denied", reason: "invalid_request" });
+  });
+
+  it("screens the note file name the window chose", () => {
+    const result = review("memory_note", "example/memory", join("notes/key-", "gh", "p_", run("Ab12", 9), ".md"));
+    expect(result).toMatchObject({ kind: "quarantine", inPath: true, findings: [{ kind: "secret:github-token", line: 1 }] });
+  });
+
+  it.each([
+    ["a control character", "notes/a\u0007b.md"],
+    ["a new line", "notes/a\nb.md"],
+    ["a leading space", "notes/ a.md"],
+    ["a name over 255 bytes", `notes/${"я".repeat(127)}.md`],
+  ])("refuses a note name with %s", (_name, path) => {
+    expect(review("memory_note", "example/memory", path)).toEqual({ kind: "denied", reason: "path_shape" });
+  });
+
+  it("accepts a Cyrillic note name of exactly 255 bytes", () => {
+    expect(review("memory_note", "example/memory", `notes/${"я".repeat(126)}.md`)).toMatchObject({ kind: "admitted" });
   });
 
   it("passes the size refusal through for an admitted destination", () => {

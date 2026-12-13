@@ -33,6 +33,8 @@ export interface DestinationSnapshot {
 }
 
 export interface AdmittedIntake {
+  /** The storing call writes only into this person's repository and re-checks the snapshot revision. */
+  readonly ownerAccountId: string;
   readonly kind: DestinationKind;
   readonly source: string;
   readonly path: string;
@@ -53,13 +55,16 @@ export type IntakeDenyReason =
 export type IntakeReview =
   | { readonly kind: "admitted"; readonly intake: AdmittedIntake }
   | { readonly kind: "denied"; readonly reason: IntakeDenyReason }
-  | { readonly kind: "quarantine"; readonly findings: readonly IntakeFinding[]; readonly truncated: boolean }
+  /** `inPath`: the finding is in the file name the window chose, not in the text. */
+  | { readonly kind: "quarantine"; readonly findings: readonly IntakeFinding[]; readonly truncated: boolean; readonly inPath: boolean }
   | { readonly kind: "too_large" };
 
 const KINDS: ReadonlySet<string> = new Set<DestinationKind>(["inbox", "wp_inbox", "memory_note"]);
 const PATH_KINDS: ReadonlySet<DestinationKind> = new Set<DestinationKind>(["inbox", "wp_inbox"]);
 const WP_INBOX = /^inbox\/WP-[1-9][0-9]{0,5}\/INBOX\.md$/;
-const MEMORY_NOTE = /^notes\/[^./][^/]{0,199}\.md$/;
+// No control characters, no leading dot or space; the file name must fit 255 bytes (Linux limit).
+const MEMORY_NOTE = /^notes\/[^./\s\p{Cc}][^/\p{Cc}]{0,240}\.md$/u;
+const MAX_FILE_NAME_BYTES = 255;
 
 const owners = new WeakSet<object>();
 const snapshots = new WeakSet<object>();
@@ -88,7 +93,9 @@ function canonical(path: string): boolean {
 
 function hasFixedShape(kind: DestinationKind, path: string): boolean {
   if (kind === "wp_inbox") return WP_INBOX.test(path);
-  if (kind === "memory_note") return MEMORY_NOTE.test(path);
+  if (kind === "memory_note") {
+    return MEMORY_NOTE.test(path) && new TextEncoder().encode(path.slice("notes/".length)).length <= MAX_FILE_NAME_BYTES;
+  }
   return !path.split("/").some(segment => segment.startsWith("."));
 }
 
@@ -101,22 +108,23 @@ export function createDestinationSnapshot(
   if (!owners.has(owner)) throw new InvalidDestinationSnapshot("Snapshot owner is not a verified identity");
   if (typeof revision !== "string" || !revision) throw new InvalidDestinationSnapshot("Snapshot needs a string revision");
   if (!Array.isArray(entries)) throw new InvalidDestinationSnapshot("Snapshot entries must be a list");
-  for (const entry of entries as readonly unknown[]) {
-    const e = entry as Record<string, unknown>;
-    if (typeof e !== "object" || e === null || typeof e.kind !== "string" || !KINDS.has(e.kind) ||
-        typeof e.source !== "string" || !e.source || typeof e.enabled !== "boolean") {
+  // Copy each field once, then validate the copy: what was checked is exactly what is stored.
+  const copies = (entries as readonly unknown[]).map(entry => {
+    if (typeof entry !== "object" || entry === null) {
+      throw new InvalidDestinationSnapshot("Destination entry must be an object");
+    }
+    const { kind, source, path, enabled } = entry as Record<string, unknown>;
+    if (typeof kind !== "string" || !KINDS.has(kind) || typeof source !== "string" || !source || typeof enabled !== "boolean") {
       throw new InvalidDestinationSnapshot("Destination entry needs a known kind, a source and a boolean enabled");
     }
-    const kind = e.kind as DestinationKind;
-    if (PATH_KINDS.has(kind) && (typeof e.path !== "string" || !canonical(e.path) || !hasFixedShape(kind, e.path))) {
+    const destination = kind as DestinationKind;
+    if (!PATH_KINDS.has(destination)) return Object.freeze({ kind: destination, source, enabled });
+    if (typeof path !== "string" || !canonical(path) || !hasFixedShape(destination, path)) {
       throw new InvalidDestinationSnapshot("Inbox and work product inbox entries need one canonical file path");
     }
-  }
-  const snapshot = Object.freeze({
-    ownerAccountId: owner.accountId,
-    revision,
-    entries: Object.freeze(entries.map(entry => Object.freeze({ ...entry }))),
+    return Object.freeze({ kind: destination, source, path, enabled });
   });
+  const snapshot = Object.freeze({ ownerAccountId: owner.accountId, revision, entries: Object.freeze(copies) });
   snapshots.add(snapshot);
   return snapshot;
 }
@@ -141,24 +149,33 @@ export function reviewIntake(
   snapshot: DestinationSnapshot,
   owner: VerifiedOwner,
 ): IntakeReview {
+  // Each field is read once, so a getter cannot show one value to the checks and another to the result.
   const fields = request as Record<string, unknown> | null;
-  if (typeof fields !== "object" || fields === null ||
-      !["kind", "source", "path", "text"].every(key => typeof fields[key] === "string")) {
+  if (typeof fields !== "object" || fields === null) return { kind: "denied", reason: "invalid_request" };
+  const { kind, source, path, text } = fields;
+  if (typeof kind !== "string" || typeof source !== "string" || typeof path !== "string" || typeof text !== "string") {
     return { kind: "denied", reason: "invalid_request" };
   }
   if (!owners.has(owner)) return { kind: "denied", reason: "untrusted_identity" };
   if (!snapshots.has(snapshot)) return { kind: "denied", reason: "untrusted_snapshot" };
   if (snapshot.ownerAccountId !== owner.accountId) return { kind: "denied", reason: "snapshot_owner_mismatch" };
-  const denied = admitDestination(request, snapshot);
+  const denied = admitDestination({ kind, source, path }, snapshot);
   if (denied) return { kind: "denied", reason: denied };
-  const screen = screenIntake(request.text);
+  const pathScreen = screenIntake(path);
+  if (pathScreen.verdict === "quarantine") {
+    return { kind: "quarantine", findings: pathScreen.findings, truncated: pathScreen.truncated, inPath: true };
+  }
+  const screen = screenIntake(text);
   if (screen.verdict === "too_large") return { kind: "too_large" };
-  if (screen.verdict === "quarantine") return { kind: "quarantine", findings: screen.findings, truncated: screen.truncated };
+  if (screen.verdict === "quarantine") {
+    return { kind: "quarantine", findings: screen.findings, truncated: screen.truncated, inPath: false };
+  }
   const intake = Object.freeze({
-    kind: request.kind as DestinationKind,
-    source: request.source,
-    path: request.path,
-    text: request.text,
+    ownerAccountId: owner.accountId,
+    kind: kind as DestinationKind,
+    source,
+    path,
+    text,
     snapshotRevision: snapshot.revision,
   });
   admitted.add(intake);
