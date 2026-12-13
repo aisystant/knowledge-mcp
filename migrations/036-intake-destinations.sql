@@ -30,6 +30,8 @@
 -- Roll back: migrations/036-intake-destinations-down.sql
 
 BEGIN;
+-- Lifting FORCE takes an exclusive lock on note_inbox; behind a long transaction, fail and retry instead of queueing quick notes.
+SET LOCAL lock_timeout = '5s';
 
 DO $$
 BEGIN
