@@ -134,6 +134,11 @@ describe("screenIntake", () => {
     ["in English with a continuation", join("password is ", "Fict10nal", " for staging")],
     ["starting with a digit before a continuation", join("пароль: ", "9Fict10nal", " для стенда")],
     ["starting with a sign before a continuation", join("пароль: ", "!Fict10nal", " для стенда")],
+    ["with an upper-case link word", join("PASSWORD IS ", "Fict10nal")],
+    ["with a capitalised link word", join("Password Is ", "Fict10nal")],
+    ["in an upper-case case form", join("ПАРОЛЯ - ", "Fict10nal")],
+    ["in mixed case", join("PassWord - ", "Fict10nal")],
+    ["with an upper-case Russian link word", join("Пароль ОТ БАЗЫ: ", "Fict10nal")],
   ])("quarantines a prose password %s", (_name, text) => {
     expect(screenIntake(text)).toMatchObject({ verdict: "quarantine", findings: [{ kind: "secret:password-prose", line: 1 }] });
   });
