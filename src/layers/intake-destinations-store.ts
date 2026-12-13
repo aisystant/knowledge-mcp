@@ -7,7 +7,6 @@
 // transaction, so a snapshot never pairs an old list with a new revision.
 
 import type { Pool } from "@neondatabase/serverless";
-import { withUserContext } from "../rls.js";
 import { getKnowledgeSchema } from "../utils/db.js";
 import {
   createDestinationSnapshot,
@@ -19,7 +18,7 @@ import {
   validateDestinationEntry,
   type VerifiedOwner,
 } from "./intake-destinations.js";
-import { NOTES_DB_ROLE, type NoteStoreEnv } from "./notes-store.js";
+import { notesRoleRunner, type NoteStoreEnv } from "./notes-store.js";
 
 type Row = Record<string, unknown>;
 
@@ -58,13 +57,9 @@ export function createPgDestinationStore(env: NoteStoreEnv, owner: VerifiedOwner
   if (!env.DATABASE_URL) throw new Error("DATABASE_URL is required for the destination store");
   // A hand-built identity would let a caller read or change another person's list.
   if (!isVerifiedOwner(owner)) throw new Error("Destination store needs an identity issued by verifyOwner");
-  const connectionString = env.DATABASE_URL;
   const userId = owner.accountId;
   const tables = destinationTables(env);
-  const run = <T>(fn: Parameters<typeof withUserContext<T>>[2]) => withUserContext(connectionString, userId, async sql => {
-    await sql`SET LOCAL ROLE ${sql.unsafe(NOTES_DB_ROLE)}`;
-    return fn(sql);
-  }, pool);
+  const run = notesRoleRunner(env.DATABASE_URL, userId, pool);
 
   return {
     async list() {

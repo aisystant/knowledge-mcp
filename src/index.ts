@@ -40,6 +40,11 @@ import { withUserContext, createRequestPool } from "./rls.js";
 import { handleNoteToolCall, isNoteToolCall } from "./notes-tool.js";
 import { createPgNoteStore } from "./layers/notes-store.js";
 import { createNoteFileAccessFactory } from "./layers/notes-github.js";
+import { handleIntakeToolCall, INTAKE_TOOL, INTAKE_TOOL_NAME, intakeWriteEnabled } from "./intake-tool.js";
+import { verifyOwner } from "./layers/intake-destinations.js";
+import { createPgDestinationStore, loadDestinationSnapshot } from "./layers/intake-destinations-store.js";
+import { createPgIntakeJournal } from "./layers/intake-journal-store.js";
+import { isRequestId } from "./layers/intake-write.js";
 import { resolveVectorScanConfig, applyVectorScanSettings, isStatementTimeout, VectorScanTimeoutError, type VectorScanEnv } from "./vector-scan.js";
 import { beginObservation, enqueueObservation, recordObservationFeedback, expireObservations,
   type ObservationEnv, type ObservationRuntime } from "./retrieval-observations.js";
@@ -55,7 +60,7 @@ import { reindexConceptsForFiles } from "./concept-indexer.js";
 import { resolveMode, type McpMode } from "./mode.js";
 import { isToolAllowedInMode, JwtScopeGuard, ScopeDeniedError, PRIVATE_TOOL_NAMES, DUAL_MODE_TOOL_NAMES } from "./layers/private.js";
 import { provisionBridgeScopes } from "./scope.js";
-import { verifyJwtLocally, secretsEqual } from "./auth.js";
+import { verifyJwtLocally, secretsEqual, extractBearerToken } from "./auth.js";
 import { fetchGitHubApi } from "./github-api.js";
 import { planPrune, PRUNE_MAX_RATIO } from "./full-ingest-prune.js";
 import {
@@ -140,6 +145,10 @@ export interface Env extends ObservationEnv, VectorScanEnv {
   GITHUB_APP_PRIVATE_KEY?: string;
   /** Disabled by default until the team-repository acceptance gate is complete. */
   GITHUB_TEAM_REPOS_ENABLED?: string;
+  /** WP-589 D19: the "intake" tool is served only when this is "1" AND the account is in INTAKE_WRITE_ACCOUNTS. */
+  INTAKE_WRITE_ENABLED?: string;
+  /** WP-589 D19: comma-separated sign-in account ids allowed to use the "intake" tool while it is tested. */
+  INTAKE_WRITE_ACCOUNTS?: string;
   GITHUB_INTEGRATION_URL?: string;
   GITHUB_BROKER_SHARED_SECRET?: string;
   /** WP-532 Ф9 follow-up (2026-10-01): optional token for api.github.com reads of the platform
@@ -3684,6 +3693,13 @@ export function gateLearnerCall(env: Env, tool: string, caller: LearnerCaller, a
   return null;
 }
 
+/** WP-589 D19: list the intake tool only for an allowed, signed-in account while the flag is on; no work when it is off. */
+async function intakeToolListed(env: Env, rawRequest: Request | undefined): Promise<boolean> {
+  if (env.INTAKE_WRITE_ENABLED !== "1" || !rawRequest || !env.ORY_URL) return false;
+  const token = extractBearerToken(rawRequest);
+  return token !== null && intakeWriteEnabled(env, await verifyJwtLocally(env.ORY_URL, token));
+}
+
 export async function handleMcpRequest(request: McpRequest, env: Env, userId?: string, mode: McpMode = "public", rawRequest?: Request, jwtSubject?: string, observationRuntime?: ObservationRuntime): Promise<McpResponse> {
   const boundedRead = mode === "private" && request.method === "tools/call"
     && ["search", "get_document", "wp_list", "wp_card", "day_plan", "week_plan"].includes(request.params?.name as string);
@@ -3719,7 +3735,11 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
           id,
           result: {
             tools: mode === "private"
-              ? [...shownTools.filter(tool => !PUBLIC_ONLY_TOOL_NAMES.has(tool.name)).map(privateToolDefinition), ...PRIVATE_TOOLS]
+              ? [
+                ...shownTools.filter(tool => !PUBLIC_ONLY_TOOL_NAMES.has(tool.name)).map(privateToolDefinition),
+                ...PRIVATE_TOOLS,
+                ...(await intakeToolListed(env, rawRequest) ? [INTAKE_TOOL] : []),
+              ]
               : shownTools,
           },
         };
@@ -3765,11 +3785,63 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
             }, "auth");
           }
 
+          // WP-589 D19: off unless the flag is on AND this account is allowed; then the tool does not exist for the caller.
+          if (toolName === INTAKE_TOOL_NAME && !intakeWriteEnabled(env, principal.userId)) {
+            return { jsonrpc: "2.0", id, error: { code: -32601, message: `Tool "${INTAKE_TOOL_NAME}" is not available` } };
+          }
+
           const ctx = await resolveUserContext(env, principal.userId, {
             includeInitialTeamWrite: toolName === "write",
           });
           const meta = (params as { _meta?: Record<string, unknown> })._meta;
           const requestId = typeof meta?.request_id === "string" ? meta.request_id : undefined;
+
+          // WP-589 D18 stage 2: intake writes; the destination is admitted from the person's list
+          // and the write-scope check runs on it (handleIntakeToolCall), not on raw args.
+          if (toolName === INTAKE_TOOL_NAME) {
+            const intakeDsn = env.DATABASE_URL;
+            if (!intakeDsn || !env.ORY_URL) return toolError(id, "Приём записей недоступен: база или вход не настроены.", "validation");
+            const oryUrl = env.ORY_URL;
+            const token = extractBearerToken(rawRequest);
+            const gatewayRequestId = rawRequest.headers.get("X-Request-Id");
+            const intakePool = createRequestPool(intakeDsn);
+            try {
+              const intakeResponse = await handleIntakeToolCall(args, {
+                principalAccountId: principal.userId,
+                verifyOwner: async () => (token ? verifyOwner(oryUrl, token) : null),
+                loadSnapshot: owner => loadDestinationSnapshot(createPgDestinationStore(env, owner, intakePool), owner),
+                openJournal: owner => createPgIntakeJournal(env, owner, intakePool),
+                openFile: createNoteFileAccessFactory(env, ctx),
+                authorizeWrite: async target => {
+                  try {
+                    await guard.authorize(principal, {
+                      toolName: "personal_write",
+                      // Only the destination: the text never leaves the intake module.
+                      args: { source: target.source, path: target.path },
+                      requestId,
+                      activeSources: ctx.sourceNames,
+                      indicatorsDatabaseUrl: env.INDICATORS_DATABASE_URL,
+                      scopeGuardMode: env.SCOPE_GUARD_MODE,
+                      policy: "configured",
+                      requiresPath: true,
+                    });
+                    return null;
+                  } catch (err) {
+                    if (err instanceof ScopeDeniedError) return err.denyResponse;
+                    throw err;
+                  }
+                },
+                gatewayRequestId: isRequestId(gatewayRequestId) ? gatewayRequestId : null,
+                now: () => new Date(),
+                newLeaseToken: () => crypto.randomUUID(),
+              });
+              if (intakeResponse.kind === "invalid") return toolError(id, intakeResponse.message, "validation");
+              if (intakeResponse.kind === "denied") return toolError(id, { error: intakeResponse.denyResponse }, "auth");
+              return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(intakeResponse.payload, null, 2) }] } };
+            } finally {
+              await intakePool.end().catch(err => console.error("[intake] pool.end() failed (contained):", err));
+            }
+          }
 
           // WP-262 F4 stage 2: quick notes resolve their target inside the service, so the
           // write-scope check runs on that resolved target (handleNoteToolCall), not on args.

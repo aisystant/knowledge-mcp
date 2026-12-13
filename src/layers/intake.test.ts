@@ -1,9 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import { INTAKE_MAX_BYTES, INTAKE_MAX_FINDINGS, screenIntake } from "./intake-screen.js";
 import {
+  consumeAdmittedIntake,
   createDestinationSnapshot,
+  IntakeNotAdmitted,
   InvalidDestinationSnapshot,
   isAdmittedIntake,
+  spendConsumedIntake,
   reviewIntake,
   verifyOwner,
   type DestinationSnapshot,
@@ -411,5 +414,25 @@ describe("reviewIntake", async () => {
       .toThrow(InvalidDestinationSnapshot);
     expect(() => createDestinationSnapshot(pilot, "rev", [{ kind: "memory_note", source: "example/memory", enabled: "false" as never }]))
       .toThrow(InvalidDestinationSnapshot);
+  });
+
+  it("consumes an admitted result once: a second consume fails, and so does a hand-built one", () => {
+    const result = review("inbox", "example/strategy", "inbox/fleeting-notes.md");
+    if (result.kind !== "admitted") throw new Error("expected admission");
+    expect(consumeAdmittedIntake(result.intake)).toBe(result.intake);
+    expect(isAdmittedIntake(result.intake)).toBe(false);
+    expect(() => consumeAdmittedIntake(result.intake)).toThrow(IntakeNotAdmitted);
+    expect(() => consumeAdmittedIntake({ ...result.intake })).toThrow(IntakeNotAdmitted);
+    expect(() => consumeAdmittedIntake(null)).toThrow(IntakeNotAdmitted);
+  });
+
+  it("lets a consumed result be spent by the storing call exactly once", () => {
+    const result = review("wp_inbox", "example/strategy", "inbox/WP-589/INBOX.md");
+    if (result.kind !== "admitted") throw new Error("expected admission");
+    expect(spendConsumedIntake(result.intake)).toBe(false); // admitted, not consumed yet
+    consumeAdmittedIntake(result.intake);
+    expect(spendConsumedIntake({ ...result.intake })).toBe(false);
+    expect(spendConsumedIntake(result.intake)).toBe(true);
+    expect(spendConsumedIntake(result.intake)).toBe(false);
   });
 });

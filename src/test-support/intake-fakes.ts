@@ -1,0 +1,117 @@
+// In-memory intake journal and repository for tests of the intake path (WP-589 D18 stage 2).
+// The journal mirrors the SQL of intake-journal-store.ts; the PostgreSQL test checks the real one.
+import { sha256Hex } from "../layers/notes-format.js";
+import { NOTE_LEASE_MS, NOTE_RETRY_WINDOW_MS, type NoteFileAccess, type NoteFinish, type NotePutResult } from "../layers/notes.js";
+import type { IntakeJournal, IntakeOperationInput, IntakeOperationRow } from "../layers/intake-write.js";
+
+export const SOURCE = "example/strategy";
+export const INBOX = "inbox/fleeting-notes.md";
+export const WP_INBOX = "inbox/WP-589/INBOX.md";
+
+export const key = (kind: string, source: string, path: string) => `${kind}|${source}|${path}`;
+
+export class MemoryJournal implements IntakeJournal {
+  rows = new Map<string, IntakeOperationRow>();
+  enabled = new Set<string>([key("inbox", SOURCE, INBOX), key("wp_inbox", SOURCE, WP_INBOX)]);
+  constructor(readonly accountId: string) {}
+
+  async getOperation(markerId: string) { const row = this.rows.get(markerId); return row ? { ...row } : null; }
+
+  private insert(input: IntakeOperationInput, status: IntakeOperationRow["status"], lease: { token: string; until: Date } | null) {
+    const row: IntakeOperationRow = {
+      markerId: input.markerId, fingerprint: input.fingerprint, status, target: input.target, startedAt: input.now,
+      leaseToken: lease?.token ?? null, leaseUntil: lease?.until ?? null, sentAt: null, blockHash: null, fileSha: null,
+      url: null, failure: null, removedAfterWrite: false, destinationKind: input.kind, snapshotRevision: input.snapshotRevision,
+      route: input.route,
+    };
+    this.rows.set(input.markerId, row);
+    return row;
+  }
+
+  async requestConfirmation(input: IntakeOperationInput) {
+    const existing = this.rows.get(input.markerId);
+    if (existing) return { created: false, row: { ...existing } };
+    return { created: true, row: { ...this.insert(input, "awaiting_confirmation", null) } };
+  }
+
+  async claim(input: IntakeOperationInput & { leaseToken: string; confirming: boolean }) {
+    const until = new Date(input.now.getTime() + NOTE_LEASE_MS);
+    const row = this.rows.get(input.markerId);
+    if (!row) return { claimed: true, row: { ...this.insert(input, "processing", { token: input.leaseToken, until }) } };
+    const takeOver = row.status === "processing" && !row.sentAt && (!row.leaseUntil || row.leaseUntil < input.now);
+    const promote = input.confirming && row.status === "awaiting_confirmation"
+      && input.now.getTime() - row.startedAt.getTime() <= NOTE_RETRY_WINDOW_MS;
+    if (row.fingerprint === input.fingerprint && (takeOver || promote)) {
+      Object.assign(row, { status: "processing", leaseToken: input.leaseToken, leaseUntil: until, snapshotRevision: input.snapshotRevision });
+      if (promote) row.startedAt = input.now;
+      return { claimed: true, row: { ...row } };
+    }
+    return { claimed: false, row: { ...row } };
+  }
+
+  async markSent(markerId: string, leaseToken: string, blockHash: string, now: Date) {
+    const row = this.rows.get(markerId)!;
+    if (row.leaseToken !== leaseToken || row.status !== "processing" || !(row.leaseUntil! > now)) return "lease_lost" as const;
+    if (!this.enabled.has(key(row.destinationKind, row.target.source, row.target.path))) return "consent_revoked" as const;
+    Object.assign(row, { sentAt: now, blockHash });
+    return "sent" as const;
+  }
+
+  async clearSent(markerId: string, leaseToken: string) {
+    const row = this.rows.get(markerId)!;
+    if (row.leaseToken === leaseToken && row.status === "processing") row.sentAt = null;
+  }
+
+  async releaseLease(markerId: string, leaseToken: string) {
+    const row = this.rows.get(markerId)!;
+    if (row.leaseToken === leaseToken) Object.assign(row, { leaseToken: null, leaseUntil: null });
+  }
+
+  async finishHeld(markerId: string, leaseToken: string, outcome: NoteFinish) {
+    const row = this.rows.get(markerId)!;
+    if (row.status === "processing" && row.leaseToken === leaseToken) this.apply(row, outcome);
+  }
+
+  async finishResolved(markerId: string, now: Date, outcome: NoteFinish) {
+    const row = this.rows.get(markerId)!;
+    if (row.status === "processing" && row.sentAt && !(row.leaseUntil && row.leaseUntil > now)) this.apply(row, outcome);
+  }
+
+  private apply(row: IntakeOperationRow, outcome: NoteFinish) {
+    Object.assign(row, {
+      status: outcome.status, blockHash: outcome.blockHash ?? row.blockHash, fileSha: outcome.fileSha ?? null,
+      url: outcome.url ?? null, failure: outcome.failure ?? null, removedAfterWrite: outcome.removedAfterWrite === true,
+      leaseToken: null, leaseUntil: null,
+    });
+  }
+
+  async markUndone(markerId: string) {
+    const row = this.rows.get(markerId)!;
+    if (row.status === "done" || row.status === "processing") row.status = "undone";
+  }
+}
+
+/** Files of one repository; put modes script GitHub's answers. */
+export class MemoryRepo {
+  files = new Map<string, string>([[INBOX, "---\ntype: inbox\n---\n\n# Fleeting Notes\n\n---\n\nстарая заметка"]]);
+  commits: string[] = [];
+  putModes: Array<"apply" | "unknown_after_apply"> = [];
+  puts = 0;
+
+  access(path: string): NoteFileAccess {
+    return {
+      read: async () => {
+        const content = this.files.get(path);
+        return content === undefined ? { state: "missing" } : { state: "exists", content, sha: (await sha256Hex(content)).slice(0, 40) };
+      },
+      put: async (content, message): Promise<NotePutResult> => {
+        this.puts++;
+        this.files.set(path, content);
+        this.commits.push(message);
+        return this.putModes.shift() === "unknown_after_apply" ? { kind: "unknown" } : { kind: "ok", fileSha: "f".repeat(40), url: null };
+      },
+      commitMessagesSince: async () => ({ complete: true, messages: [...this.commits] }),
+      release: async () => {},
+    };
+  }
+}

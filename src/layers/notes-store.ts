@@ -24,7 +24,7 @@ function toDate(value: unknown): Date | null {
   return value instanceof Date ? value : new Date(String(value));
 }
 
-function toOperation(row: Row): NoteOperationRow {
+export function toNoteOperation(row: Row): NoteOperationRow {
   return {
     markerId: String(row.marker_id),
     fingerprint: String(row.fingerprint),
@@ -59,17 +59,22 @@ export function noteTables(env: NoteStoreEnv): { inbox: string; operations: stri
   return { inbox: `${schema}.note_inbox`, operations: `${schema}.note_operations` };
 }
 
-export function createPgNoteStore(env: NoteStoreEnv, userId: string, pool: Pool): NoteStore {
-  if (!env.DATABASE_URL) throw new Error("DATABASE_URL is required for the note store");
-  const connectionString = env.DATABASE_URL;
-  const tables = noteTables(env);
-  // Every statement runs as the narrow notes role, so row level security applies even when
-  // the service connects as the database owner (which bypasses it). If the service's login
-  // role is not a member of that role, the switch fails loudly instead of running unprotected.
-  const run = <T>(fn: Parameters<typeof withUserContext<T>>[2]) => withUserContext(connectionString, userId, async sql => {
+/**
+ * Runs one transaction for one account as the narrow notes role, so row level security applies
+ * even when the service connects as the database owner (which bypasses it). If the service's
+ * login role is not a member of that role, the switch fails loudly instead of running unprotected.
+ */
+export function notesRoleRunner(connectionString: string, userId: string, pool: Pool) {
+  return <T>(fn: Parameters<typeof withUserContext<T>>[2]) => withUserContext(connectionString, userId, async sql => {
     await sql`SET LOCAL ROLE ${sql.unsafe(NOTES_DB_ROLE)}`;
     return fn(sql);
   }, pool);
+}
+
+export function createPgNoteStore(env: NoteStoreEnv, userId: string, pool: Pool): NoteStore {
+  if (!env.DATABASE_URL) throw new Error("DATABASE_URL is required for the note store");
+  const tables = noteTables(env);
+  const run = notesRoleRunner(env.DATABASE_URL, userId, pool);
 
   return {
     async getInbox() {
@@ -91,7 +96,7 @@ export function createPgNoteStore(env: NoteStoreEnv, userId: string, pool: Pool)
     async getOperation(markerId) {
       const rows = await run(sql => sql<Row>`
         SELECT * FROM ${sql.unsafe(tables.operations)} WHERE user_id = ${userId} AND marker_id = ${markerId}`);
-      return rows[0] ? toOperation(rows[0]) : null;
+      return rows[0] ? toNoteOperation(rows[0]) : null;
     },
 
     async claim({ markerId, fingerprint, target, leaseToken, now }: {
@@ -109,10 +114,10 @@ export function createPgNoteStore(env: NoteStoreEnv, userId: string, pool: Pool)
             WHERE o.status = 'processing' AND o.sent_at IS NULL AND o.fingerprint = EXCLUDED.fingerprint
               AND (o.lease_until IS NULL OR o.lease_until < ${now})
           RETURNING *`;
-        if (claimed[0]) return { claimed: true, row: toOperation(claimed[0]) };
+        if (claimed[0]) return { claimed: true, row: toNoteOperation(claimed[0]) };
         const existing = await sql<Row>`
           SELECT * FROM ${sql.unsafe(tables.operations)} WHERE user_id = ${userId} AND marker_id = ${markerId}`;
-        return { claimed: false, row: toOperation(existing[0]) };
+        return { claimed: false, row: toNoteOperation(existing[0]) };
       });
     },
 

@@ -34,6 +34,8 @@ export const PRIVATE_TOOL_NAMES: ReadonlySet<string> = new Set([
   "write",
   // WP-262 F4 stage 2: the person's quick-notes inbox setting and readiness.
   "note_inbox",
+  // WP-589 D18 stage 2: intake writes; listed and served only behind INTAKE_WRITE_ENABLED + allow-list.
+  "intake",
   "propose_capture",
   "delete",
   "new_post",
