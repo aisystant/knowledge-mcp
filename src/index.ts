@@ -37,7 +37,7 @@ export { normalizeSearchResultLimit } from "./search-limits.js";
 
 import { neon, type NeonQueryFunction, type Pool } from "@neondatabase/serverless";
 import { withUserContext, createRequestPool } from "./rls.js";
-import { handleNoteToolCall, isNoteToolCall } from "./notes-tool.js";
+import { checkTarget as checkNoteTarget, handleNoteToolCall, isNoteToolCall } from "./notes-tool.js";
 import { createPgNoteStore } from "./layers/notes-store.js";
 import { createNoteFileAccessFactory } from "./layers/notes-github.js";
 import { handleIntakeToolCall, INTAKE_TOOL, INTAKE_TOOL_NAME, intakeWriteEnabled } from "./intake-tool.js";
@@ -3805,13 +3805,20 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
             const token = extractBearerToken(rawRequest);
             const gatewayRequestId = rawRequest.headers.get("X-Request-Id");
             const intakePool = createRequestPool(intakeDsn);
+            const intakeOpenFile = createNoteFileAccessFactory(env, ctx);
             try {
               const intakeResponse = await handleIntakeToolCall(args, {
                 principalAccountId: principal.userId,
                 verifyOwner: async () => (token ? verifyOwner(oryUrl, token) : null),
                 loadSnapshot: owner => loadDestinationSnapshot(createPgDestinationStore(env, owner, intakePool), owner),
+                setDestination: (owner, entry) => createPgDestinationStore(env, owner, intakePool).set(entry),
+                checkWritable: async target => {
+                  const { matches, checks } = await checkNoteTarget({ ctx, openFile: intakeOpenFile }, target);
+                  return { ready: matches, checks };
+                },
+                readNoteInbox: () => createPgNoteStore(env, principal.userId, intakePool).getInbox(),
                 openJournal: owner => createPgIntakeJournal(env, owner, intakePool),
-                openFile: createNoteFileAccessFactory(env, ctx),
+                openFile: intakeOpenFile,
                 authorizeWrite: async target => {
                   try {
                     await guard.authorize(principal, {

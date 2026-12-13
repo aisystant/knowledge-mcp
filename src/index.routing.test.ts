@@ -1457,6 +1457,6 @@ describe("intake tool switch", () => {
     const response = await call({ ...ENV, INTAKE_WRITE_ENABLED: "1", INTAKE_WRITE_ACCOUNTS: "user-private-1" });
     const result = response.result as { isError?: boolean; content: [{ text: string }] };
     expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain("action: destinations, write, confirm, status, undo");
+    expect(result.content[0].text).toContain("action: destinations, enable, disable, write, confirm, status, undo");
   });
 });

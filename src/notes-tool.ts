@@ -156,7 +156,7 @@ async function setInbox(args: Record<string, unknown>, tool: NoteToolContext): P
 }
 
 /** What the calling window believes the inbox leads to; every given value must match. */
-interface ExpectedTarget {
+export interface ExpectedTarget {
   repository?: string;
   branch?: string;
   path?: string;
@@ -174,8 +174,11 @@ function parseExpected(args: Record<string, unknown>): ExpectedTarget | { invali
   };
 }
 
-/** Where a target really leads: write access plus the repository, branch and path behind it. */
-async function checkTarget(tool: NoteToolContext, target: NoteTargetRef, expected: ExpectedTarget) {
+/**
+ * Where a target really leads: write access plus the repository, branch and path behind it.
+ * Also used by the intake tool before a person enables a destination (WP-589 D18).
+ */
+export async function checkTarget(tool: Pick<NoteToolContext, "ctx" | "openFile">, target: NoteTargetRef, expected: ExpectedTarget = {}) {
   const userSource = tool.ctx.sources.find(s => s.source === target.source);
   const connected = userSource !== undefined && tool.ctx.sourceNames.includes(target.source);
   const repository = userSource ? `${userSource.githubOwner}/${userSource.githubRepo}` : null;
