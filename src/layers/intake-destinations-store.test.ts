@@ -1,7 +1,9 @@
 import type { Pool } from "@neondatabase/serverless";
 import { describe, expect, it, vi } from "vitest";
-import { verifyOwner, type VerifiedOwner } from "./intake-destinations.js";
-import { createPgDestinationStore, loadDestinationSnapshot, type DestinationStore } from "./intake-destinations-store.js";
+import { inboxDestinationFromNoteInbox, verifyOwner, type VerifiedOwner } from "./intake-destinations.js";
+import {
+  createPgDestinationStore, createSyncedNoteInboxSetter, loadDestinationSnapshot, type DestinationStore,
+} from "./intake-destinations-store.js";
 import { NOTES_DB_ROLE } from "./notes-store.js";
 
 vi.mock("../auth.js", () => ({
@@ -151,5 +153,57 @@ describe("loadDestinationSnapshot", () => {
 
   it("refuses a list read for another account", async () => {
     await expect(loadDestinationSnapshot(listOf("account-2"), await owner("token-1"))).rejects.toThrow(/another account/);
+  });
+});
+
+describe("inbox destination from the quick-notes consent", () => {
+  it("keeps a canonical path, canonicalizes the forms migration 036 skipped, refuses what the rule refuses", () => {
+    const at = (path: string, enabled = true) => inboxDestinationFromNoteInbox({ source: "example/strategy", path, enabled });
+    expect(at("inbox/n.md")).toEqual({ kind: "inbox", source: "example/strategy", path: "inbox/n.md", enabled: true });
+    expect(at("./inbox/notes.md", false)).toEqual({ kind: "inbox", source: "example/strategy", path: "inbox/notes.md", enabled: false });
+    expect(at("inbox//x.md")?.path).toBe("inbox/x.md");
+    expect(at("inbox/sub/../x.md")?.path).toBe("inbox/x.md");
+    for (const refused of ["../x.md", "/abs.md", ".github/x.md", "inbox\\x.md", ""]) expect(at(refused)).toBeNull();
+  });
+});
+
+describe("synced note inbox setter", () => {
+  function statementsOf(transactions: string[][]) {
+    const [statements] = transactions;
+    return {
+      statements,
+      saveNotes: statements.findIndex(s => s.includes('"note_inbox" (user_id')),
+      switchOthersOff: statements.findIndex(s => s.includes('"intake_destinations" SET enabled = FALSE')),
+      upsert: statements.findIndex(s => s.includes('"intake_destinations" (user_id')),
+      raise: statements.findIndex(s => s.includes('"intake_destination_revisions"')),
+    };
+  }
+
+  it("saves note_inbox exactly as given and mirrors it, canonical, in the same transaction", async () => {
+    const { pool, transactions, params } = recordingPool([
+      { source: "example/strategy", path: "./inbox/notes.md", enabled: true, updated_at: new Date() },
+    ]);
+    const saved = await createSyncedNoteInboxSetter(ENV, "account-1", pool)({ source: "example/strategy", path: "./inbox/notes.md", enabled: true });
+    expect(saved).toMatchObject({ source: "example/strategy", path: "./inbox/notes.md", enabled: true });
+    const { statements, saveNotes, switchOthersOff, upsert, raise } = statementsOf(transactions);
+    expect(transactions).toHaveLength(1);
+    expect(statements.findIndex(s => s.startsWith("SET LOCAL ROLE"))).toBeLessThan(saveNotes);
+    expect(saveNotes).toBeLessThan(switchOthersOff);
+    expect(switchOthersOff).toBeLessThan(upsert);
+    expect(upsert).toBeLessThan(raise);
+    expect(statements.at(-1)).toBe("COMMIT");
+    expect(params.some(values => values.includes("./inbox/notes.md"))).toBe(true);
+    expect(params.some(values => values.includes("inbox/notes.md"))).toBe(true);
+  });
+
+  it("switches every inbox destination off when the quick-notes path does not fit the rule", async () => {
+    const { pool, transactions } = recordingPool([
+      { source: "example/strategy", path: ".notes/inbox.md", enabled: true, updated_at: new Date() },
+    ]);
+    await createSyncedNoteInboxSetter(ENV, "account-1", pool)({ source: "example/strategy", path: ".notes/inbox.md", enabled: true });
+    const { statements, switchOthersOff, upsert, raise } = statementsOf(transactions);
+    expect(upsert).toBe(-1);
+    expect(statements[switchOthersOff]).not.toContain("NOT (source");
+    expect(raise).toBeGreaterThan(switchOthersOff);
   });
 });

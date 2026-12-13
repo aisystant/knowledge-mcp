@@ -51,6 +51,20 @@ function toInbox(row: Row): NoteInbox {
   };
 }
 
+/** The tagged-template client one notes-role transaction gets. */
+export type NotesSql = Parameters<Parameters<typeof withUserContext>[2]>[0];
+
+/** The one statement that saves the quick-notes consent; shared with the intake sync (WP-589 D18). */
+export async function upsertNoteInbox(sql: NotesSql, table: string, userId: string, inbox: Omit<NoteInbox, "updatedAt">): Promise<NoteInbox> {
+  const rows = await sql<Row>`
+    INSERT INTO ${sql.unsafe(table)} (user_id, source, path, enabled, updated_at)
+    VALUES (${userId}, ${inbox.source}, ${inbox.path}, ${inbox.enabled}, NOW())
+    ON CONFLICT (user_id) DO UPDATE
+      SET source = EXCLUDED.source, path = EXCLUDED.path, enabled = EXCLUDED.enabled, updated_at = NOW()
+    RETURNING source, path, enabled, updated_at`;
+  return toInbox(rows[0]);
+}
+
 /** NOLOGIN, NOBYPASSRLS role created by migration 034; owns no tables, has rights only on the notes tables. */
 export const NOTES_DB_ROLE = "knowledge_notes";
 
@@ -84,13 +98,7 @@ export function createPgNoteStore(env: NoteStoreEnv, userId: string, pool: Pool)
     },
 
     async setInbox(inbox) {
-      const rows = await run(sql => sql<Row>`
-        INSERT INTO ${sql.unsafe(tables.inbox)} (user_id, source, path, enabled, updated_at)
-        VALUES (${userId}, ${inbox.source}, ${inbox.path}, ${inbox.enabled}, NOW())
-        ON CONFLICT (user_id) DO UPDATE
-          SET source = EXCLUDED.source, path = EXCLUDED.path, enabled = EXCLUDED.enabled, updated_at = NOW()
-        RETURNING source, path, enabled, updated_at`);
-      return toInbox(rows[0]);
+      return run(sql => upsertNoteInbox(sql, tables.inbox, userId, inbox));
     },
 
     async getOperation(markerId) {

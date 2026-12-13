@@ -42,7 +42,7 @@ import { createPgNoteStore } from "./layers/notes-store.js";
 import { createNoteFileAccessFactory } from "./layers/notes-github.js";
 import { handleIntakeToolCall, INTAKE_TOOL, INTAKE_TOOL_NAME, intakeWriteEnabled } from "./intake-tool.js";
 import { verifyOwner } from "./layers/intake-destinations.js";
-import { createPgDestinationStore, loadDestinationSnapshot } from "./layers/intake-destinations-store.js";
+import { createPgDestinationStore, createSyncedNoteInboxSetter, loadDestinationSnapshot } from "./layers/intake-destinations-store.js";
 import { createPgIntakeJournal } from "./layers/intake-journal-store.js";
 import { isRequestId } from "./layers/intake-write.js";
 import { resolveVectorScanConfig, applyVectorScanSettings, isStatementTimeout, VectorScanTimeoutError, type VectorScanEnv } from "./vector-scan.js";
@@ -3850,10 +3850,17 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
             if (!noteDsn) return toolError(id, "Запись заметок недоступна: база не настроена.", "validation");
             const notePool = createRequestPool(noteDsn);
             try {
+              const noteStore = createPgNoteStore(env, principal.userId, notePool);
+              // WP-589 D18: while the intake tool is on for this account, saving the quick-notes
+              // inbox also makes its inbox destination equal, in the same transaction ("note_inbox
+              // wins"). Off, quick notes touch only their own table (the intake tables may be absent).
+              if (intakeWriteEnabled(env, principal.userId)) {
+                noteStore.setInbox = createSyncedNoteInboxSetter(env, principal.userId, notePool);
+              }
               const noteResponse = await handleNoteToolCall(toolName, args, {
                 userId: principal.userId,
                 ctx,
-                store: createPgNoteStore(env, principal.userId, notePool),
+                store: noteStore,
                 openFile: createNoteFileAccessFactory(env, ctx),
                 authorizeWrite: async target => {
                   try {

@@ -365,3 +365,24 @@ describe("storeAdmittedIntake: work product inbox entries in the mailbox format"
     expect(entriesIn(repo.files.get(INBOX))).toEqual([]);
   });
 });
+
+describe("storeAdmittedIntake: the quick-notes consent wins for the inbox", () => {
+  it("switching quick notes off, or pointing them at another file, stops inbox writes; work product inboxes are not affected", async () => {
+    const { journal, repo, admit, store } = await setup();
+    journal.noteInbox = { source: SOURCE, path: INBOX, enabled: false };
+    expect(await store(admit("inbox", INBOX))).toMatchObject({ outcome: "destination_off" });
+    journal.noteInbox = { source: SOURCE, path: "inbox/other.md", enabled: true };
+    expect(await store(admit("inbox", INBOX), "op-2")).toMatchObject({ outcome: "destination_off" });
+    journal.noteInbox = null;
+    expect(await store(admit("inbox", INBOX), "op-3")).toMatchObject({ outcome: "destination_off" });
+    expect(repo.puts).toBe(0);
+    expect(await store(admit("wp_inbox", WP_INBOX), "op-wp")).toMatchObject({ outcome: "confirmation_required" });
+    expect(await store(admit("wp_inbox", WP_INBOX), "op-wp", { confirming: true })).toMatchObject({ outcome: "done" });
+  });
+
+  it("matches a quick-notes path stored in a non-canonical form", async () => {
+    const { journal, admit, store } = await setup();
+    journal.noteInbox = { source: SOURCE, path: `./${INBOX.replace("/", "//")}`, enabled: true };
+    expect(await store(admit("inbox", INBOX))).toMatchObject({ outcome: "done" });
+  });
+});

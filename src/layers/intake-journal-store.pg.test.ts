@@ -1,7 +1,8 @@
 /**
  * The intake journal store against a REAL PostgreSQL (WP-589 D18 stage 2, migrations 034 + 036 + 037).
- * The SQL (promotion of a confirmation row, the "sent" mark that re-checks only this destination,
- * row level security under the notes role) is invisible to the in-memory fakes of intake-write.test.ts.
+ * The SQL (promotion of a confirmation row, the "sent" mark that re-checks only this destination and,
+ * for the inbox, the quick-notes consent; the note_inbox sync; row level security under the notes
+ * role) is invisible to the in-memory fakes of intake-write.test.ts.
  *
  * Skipped unless INTAKE_PG_URL is set. It must point at a LOOPBACK database with migrations 034, 036
  * and 037 applied in schema knowledge; rows of random fictional accounts are left behind (the notes
@@ -15,7 +16,8 @@
 import type { Pool } from "@neondatabase/serverless";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { consumeAdmittedIntake, reviewIntake, verifyOwner, type VerifiedOwner } from "./intake-destinations.js";
-import { createPgDestinationStore, loadDestinationSnapshot } from "./intake-destinations-store.js";
+import { createPgDestinationStore, createSyncedNoteInboxSetter, loadDestinationSnapshot } from "./intake-destinations-store.js";
+import { createPgNoteStore } from "./notes-store.js";
 import { createPgIntakeJournal } from "./intake-journal-store.js";
 import { storeAdmittedIntake, type IntakeOperationInput } from "./intake-write.js";
 import type { NoteFileAccess } from "./notes.js";
@@ -61,6 +63,60 @@ describe.skipIf(!PG_URL)("intake journal store on PostgreSQL", () => {
     };
   }
 
+  async function inboxRow(owner: VerifiedOwner) {
+    const journal = createPgIntakeJournal(env, owner, pool);
+    const row = input({ kind: "inbox", target: { source: SOURCE, path: INBOX } });
+    expect((await journal.claim({ ...row, leaseToken: "lease-1", confirming: false })).claimed).toBe(true);
+    return { journal, row };
+  }
+
+  it("an inbox send also needs the quick-notes consent for the same file (note_inbox wins)", async () => {
+    const owner = await person();
+    await createPgDestinationStore(env, owner, pool).set({ kind: "inbox", source: SOURCE, path: INBOX, enabled: true });
+    const notes = createPgNoteStore(env, owner.accountId, pool);
+    const { journal, row } = await inboxRow(owner);
+    const mark = () => journal.markSent(row.markerId, "lease-1", "c".repeat(12), new Date());
+
+    expect(await mark()).toBe("consent_revoked"); // no note_inbox at all
+    await notes.setInbox({ source: SOURCE, path: INBOX, enabled: false });
+    expect(await mark()).toBe("consent_revoked");
+    await notes.setInbox({ source: SOURCE, path: "inbox/other.md", enabled: true });
+    expect(await mark()).toBe("consent_revoked");
+    await notes.setInbox({ source: SOURCE, path: `./${INBOX}`, enabled: true }); // non-canonical form of the same file
+    expect(await mark()).toBe("sent");
+  });
+
+  it("saving note_inbox through the sync keeps the inbox destination equal, in canonical form", async () => {
+    const owner = await person();
+    const destinations = createPgDestinationStore(env, owner, pool);
+    const setInbox = createSyncedNoteInboxSetter(env, owner.accountId, pool);
+    const inboxes = async () => (await destinations.list()).entries.filter(entry => entry.kind === "inbox");
+
+    // A path migration 036 skipped is stored canonical; note_inbox keeps exactly what was given.
+    expect(await setInbox({ source: SOURCE, path: "./inbox//notes.md", enabled: true })).toMatchObject({ path: "./inbox//notes.md" });
+    expect(await createPgNoteStore(env, owner.accountId, pool).getInbox()).toMatchObject({ path: "./inbox//notes.md", enabled: true });
+    expect(await inboxes()).toEqual([{ kind: "inbox", source: SOURCE, path: "inbox/notes.md", enabled: true }]);
+    expect((await destinations.list()).revision).toBe("1");
+
+    // Pointing quick notes elsewhere switches the old inbox destination off.
+    await setInbox({ source: SOURCE, path: INBOX, enabled: true });
+    expect(await inboxes()).toEqual([
+      { kind: "inbox", source: SOURCE, path: INBOX, enabled: true },
+      { kind: "inbox", source: SOURCE, path: "inbox/notes.md", enabled: false },
+    ]);
+    // Switching quick notes off switches the inbox destination off; a work product inbox stays.
+    await destinations.set({ kind: "wp_inbox", source: SOURCE, path: WP_INBOX, enabled: true });
+    await setInbox({ source: SOURCE, path: INBOX, enabled: false });
+    expect((await destinations.list()).entries.filter(entry => entry.enabled)).toEqual([
+      { kind: "wp_inbox", source: SOURCE, path: WP_INBOX, enabled: true },
+    ]);
+    // A path the destination rule refuses leaves no inbox enabled.
+    await setInbox({ source: SOURCE, path: INBOX, enabled: true });
+    await setInbox({ source: SOURCE, path: ".hidden/notes.md", enabled: true });
+    expect((await inboxes()).some(entry => entry.enabled)).toBe(false);
+    expect((await destinations.list()).revision).toBe("6");
+  });
+
   it("promotes a confirmation row only when confirming, and the sent mark re-checks only this destination", async () => {
     const owner = await person();
     const destinations = createPgDestinationStore(env, owner, pool);
@@ -100,7 +156,7 @@ describe.skipIf(!PG_URL)("intake journal store on PostgreSQL", () => {
   it("stores an admitted inbox intake end to end and records the audit columns", async () => {
     const owner = await person();
     const destinations = createPgDestinationStore(env, owner, pool);
-    await destinations.set({ kind: "inbox", source: SOURCE, path: INBOX, enabled: true });
+    await createSyncedNoteInboxSetter(env, owner.accountId, pool)({ source: SOURCE, path: INBOX, enabled: true });
     const snapshot = await loadDestinationSnapshot(destinations, owner);
     const review = reviewIntake({ kind: "inbox", source: SOURCE, path: INBOX, text: "Купить бумагу" }, snapshot, owner);
     if (review.kind !== "admitted") throw new Error("expected admission");
