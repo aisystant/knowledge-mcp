@@ -100,6 +100,26 @@ function hasFixedShape(kind: DestinationKind, path: string): boolean {
   return !path.split("/").some(segment => segment.startsWith("."));
 }
 
+/**
+ * The one rule for a list entry, shared by the snapshot and by the store before it writes.
+ * Copies each field once, then validates the copy: what was checked is exactly what is kept.
+ */
+export function validateDestinationEntry(entry: unknown): EnabledDestination {
+  if (typeof entry !== "object" || entry === null) {
+    throw new InvalidDestinationSnapshot("Destination entry must be an object");
+  }
+  const { kind, source, path, enabled } = entry as Record<string, unknown>;
+  if (typeof kind !== "string" || !KINDS.has(kind) || typeof source !== "string" || !source || typeof enabled !== "boolean") {
+    throw new InvalidDestinationSnapshot("Destination entry needs a known kind, a source and a boolean enabled");
+  }
+  const destination = kind as DestinationKind;
+  if (!PATH_KINDS.has(destination)) return Object.freeze({ kind: destination, source, enabled });
+  if (typeof path !== "string" || !canonical(path) || !hasFixedShape(destination, path)) {
+    throw new InvalidDestinationSnapshot("Inbox and work product inbox entries need one canonical file path");
+  }
+  return Object.freeze({ kind: destination, source, path, enabled });
+}
+
 /** Built only from the person's stored list of enabled destinations. */
 export function createDestinationSnapshot(
   owner: VerifiedOwner,
@@ -109,22 +129,7 @@ export function createDestinationSnapshot(
   if (!owners.has(owner)) throw new InvalidDestinationSnapshot("Snapshot owner is not a verified identity");
   if (typeof revision !== "string" || !revision) throw new InvalidDestinationSnapshot("Snapshot needs a string revision");
   if (!Array.isArray(entries)) throw new InvalidDestinationSnapshot("Snapshot entries must be a list");
-  // Copy each field once, then validate the copy: what was checked is exactly what is stored.
-  const copies = (entries as readonly unknown[]).map(entry => {
-    if (typeof entry !== "object" || entry === null) {
-      throw new InvalidDestinationSnapshot("Destination entry must be an object");
-    }
-    const { kind, source, path, enabled } = entry as Record<string, unknown>;
-    if (typeof kind !== "string" || !KINDS.has(kind) || typeof source !== "string" || !source || typeof enabled !== "boolean") {
-      throw new InvalidDestinationSnapshot("Destination entry needs a known kind, a source and a boolean enabled");
-    }
-    const destination = kind as DestinationKind;
-    if (!PATH_KINDS.has(destination)) return Object.freeze({ kind: destination, source, enabled });
-    if (typeof path !== "string" || !canonical(path) || !hasFixedShape(destination, path)) {
-      throw new InvalidDestinationSnapshot("Inbox and work product inbox entries need one canonical file path");
-    }
-    return Object.freeze({ kind: destination, source, path, enabled });
-  });
+  const copies = (entries as readonly unknown[]).map(validateDestinationEntry);
   const snapshot = Object.freeze({ ownerAccountId: owner.accountId, revision, entries: Object.freeze(copies) });
   snapshots.add(snapshot);
   return snapshot;

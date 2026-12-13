@@ -2,8 +2,9 @@
 //
 // Same protection as the notes store: every statement runs through withUserContext()
 // (app.user_id for the transaction) and the narrow knowledge_notes role, and also filters
-// user_id explicitly. The list and its revision are read in one transaction, and every
-// change raises the revision in the same transaction, so a snapshot never mixes two states.
+// user_id explicitly. The list and its revision are read by ONE statement (one point in
+// time even at READ COMMITTED), and every change raises the revision in the same
+// transaction, so a snapshot never pairs an old list with a new revision.
 
 import type { Pool } from "@neondatabase/serverless";
 import { withUserContext } from "../rls.js";
@@ -13,7 +14,9 @@ import {
   type DestinationKind,
   type DestinationSnapshot,
   type EnabledDestination,
+  InvalidDestinationSnapshot,
   isVerifiedOwner,
+  validateDestinationEntry,
   type VerifiedOwner,
 } from "./intake-destinations.js";
 import { NOTES_DB_ROLE, type NoteStoreEnv } from "./notes-store.js";
@@ -47,6 +50,10 @@ function toEntry(row: Row): EnabledDestination {
   return kind === "memory_note" ? base : { ...base, path: String(row.path) };
 }
 
+function parseEntries(value: unknown): Row[] {
+  return (typeof value === "string" ? JSON.parse(value) : value ?? []) as Row[];
+}
+
 export function createPgDestinationStore(env: NoteStoreEnv, owner: VerifiedOwner, pool: Pool): DestinationStore {
   if (!env.DATABASE_URL) throw new Error("DATABASE_URL is required for the destination store");
   // A hand-built identity would let a caller read or change another person's list.
@@ -62,16 +69,26 @@ export function createPgDestinationStore(env: NoteStoreEnv, owner: VerifiedOwner
   return {
     async list() {
       return run(async sql => {
-        const entries = await sql<Row>`
-          SELECT kind, source, path, enabled FROM ${sql.unsafe(tables.destinations)}
-          WHERE user_id = ${userId} ORDER BY kind, source, path`;
-        const revision = await sql<Row>`
-          SELECT revision FROM ${sql.unsafe(tables.revisions)} WHERE user_id = ${userId}`;
-        return { accountId: userId, revision: revision[0] ? String(revision[0].revision) : "0", entries: entries.map(toEntry) };
+        // An aggregate without GROUP BY returns one row even for an empty list.
+        const rows = await sql<Row>`
+          SELECT
+            (SELECT revision FROM ${sql.unsafe(tables.revisions)} WHERE user_id = ${userId}) AS revision,
+            COALESCE(json_agg(json_build_object('kind', d.kind, 'source', d.source, 'path', d.path, 'enabled', d.enabled)
+                              ORDER BY d.kind, d.source, d.path), '[]'::json) AS entries
+          FROM ${sql.unsafe(tables.destinations)} d
+          WHERE d.user_id = ${userId}`;
+        const row = rows[0] ?? {};
+        return {
+          accountId: userId,
+          revision: row.revision === null || row.revision === undefined ? "0" : String(row.revision),
+          entries: parseEntries(row.entries).map(toEntry),
+        };
       });
     },
 
-    async set(entry) {
+    async set(input) {
+      // The same rule as the snapshot: a row the code would refuse never reaches the table.
+      const entry = validateDestinationEntry(input);
       return run(async sql => {
         await sql`
           INSERT INTO ${sql.unsafe(tables.destinations)} (user_id, kind, source, path, enabled, updated_at)
@@ -88,9 +105,25 @@ export function createPgDestinationStore(env: NoteStoreEnv, owner: VerifiedOwner
   };
 }
 
-/** Reads the person's list and builds the snapshot reviewIntake accepts; refuses a list read for another account. */
+/**
+ * Reads the person's list and builds the snapshot reviewIntake accepts; refuses a list read for
+ * another account. A stored row the code refuses (left from before the shared rule) is left out
+ * of the snapshot, so it admits nothing, and the other destinations keep working; only the count
+ * is logged, never the row.
+ */
 export async function loadDestinationSnapshot(store: DestinationStore, owner: VerifiedOwner): Promise<DestinationSnapshot> {
   const list = await store.list();
   if (list.accountId !== owner.accountId) throw new Error("Destination list belongs to another account");
-  return createDestinationSnapshot(owner, list.revision, list.entries);
+  const valid: EnabledDestination[] = [];
+  let skipped = 0;
+  for (const entry of list.entries) {
+    try {
+      valid.push(validateDestinationEntry(entry));
+    } catch (error) {
+      if (!(error instanceof InvalidDestinationSnapshot)) throw error;
+      skipped++;
+    }
+  }
+  if (skipped) console.warn("[intake-destinations] skipped invalid stored destinations", { skipped });
+  return createDestinationSnapshot(owner, list.revision, valid);
 }

@@ -1,6 +1,8 @@
 -- Local PostgreSQL probe on fictional data for migration 036 (WP-589 D18 stage 2).
--- Order: apply 034, insert the fictional note_inbox row below as the owner, apply 036, run this file.
---   INSERT INTO knowledge.note_inbox (user_id, source, path, enabled) VALUES ('test-account-a', 'example/strategy', 'inbox/fleeting-notes.md', true);
+-- Order: apply 034, insert the fictional note_inbox rows below as the owner, apply 036, run this file.
+--   INSERT INTO knowledge.note_inbox (user_id, source, path, enabled) VALUES
+--     ('test-account-a', 'example/strategy', 'inbox/fleeting-notes.md', true),
+--     ('test-account-c', 'example/strategy', './inbox/notes.md', true);  -- not copied: does not fit the rule
 \set ON_ERROR_STOP on
 BEGIN;
 SET LOCAL ROLE knowledge_notes;
@@ -68,6 +70,14 @@ BEGIN
     rejected := true;
   END;
   ASSERT rejected, 'an inbox path escaping its folder must be refused';
+  BEGIN
+    INSERT INTO knowledge.intake_destinations (user_id, kind, source, path, enabled)
+    VALUES (user_a, 'inbox', 'example/strategy', 'inbox//notes.md', true);
+    rejected := false;
+  EXCEPTION WHEN check_violation THEN
+    rejected := true;
+  END;
+  ASSERT rejected, 'a doubled slash must be refused, as the code refuses it';
   BEGIN
     INSERT INTO knowledge.intake_destinations (user_id, kind, source, path, enabled)
     VALUES (user_a, 'persona', 'example/persona', 'card.md', true);
