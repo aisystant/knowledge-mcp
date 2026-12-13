@@ -13,7 +13,7 @@ import {
   INTAKE_FINGERPRINT_VERSION, intakeFingerprint, matchesOperation, readIntakeOperation, storeAdmittedIntake, undoIntake,
   type IntakeDependencies, type IntakeOperationRow, type IntakeRoute,
 } from "./intake-write.js";
-import { INBOX, key, MemoryJournal, MemoryRepo, SOURCE, WP_INBOX } from "../test-support/intake-fakes.js";
+import { INBOX, key, MemoryJournal, MemoryRepo, SOURCE, WP_CARD, WP_INBOX } from "../test-support/intake-fakes.js";
 
 vi.mock("../auth.js", () => ({
   verifyJwtLocally: vi.fn(async (_oryUrl: string, token: string) =>
@@ -303,6 +303,18 @@ describe("storeAdmittedIntake: work product inbox entries in the mailbox format"
     const content = context.repo.files.get(WP_INBOX) ?? "";
     expect(content.startsWith("# Входящие РП-589\n\n> Только дописывание.")).toBe(true);
     expect(entriesIn(content)).toEqual(["## И-1 · 2026-12-13 · из голоса, платформа · новое"]);
+  });
+
+  it("does not start a mailbox for a work product without a card; an existing mailbox needs no card check", async () => {
+    const context = await setup();
+    context.repo.files.delete(WP_CARD);
+    expect(await confirmed(context)).toMatchObject({ success: false, outcome: "failed", message: expect.stringContaining("нет карточки") });
+    expect(context.repo.files.has(WP_INBOX)).toBe(false);
+    expect(context.repo.puts).toBe(0);
+    expect([...context.journal.rows.values()][0]).toMatchObject({ status: "failed", sentAt: null });
+
+    context.repo.files.set(WP_INBOX, MAILBOX);
+    expect(await confirmed(context, "Другая запись", "op-wp-2")).toMatchObject({ outcome: "done" });
   });
 
   it("renumbers after a concurrent append: the write is conditional on the sha it read", async () => {

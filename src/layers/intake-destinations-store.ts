@@ -145,6 +145,26 @@ export function createSyncedNoteInboxSetter(env: NoteStoreEnv, userId: string, p
 }
 
 /**
+ * Switching quick notes off must always work: if the aligned save fails (the intake tables are
+ * missing, any other error) and the request revokes the consent, note_inbox is saved through the
+ * ordinary path. The inbox destination may then stay enabled, but the "sent" mark also requires
+ * note_inbox enabled for the file, so the new tool's inbox writes stop anyway. Enabling with a
+ * failed alignment still fails loudly.
+ */
+export function withRevokeFallback(synced: NoteStore["setInbox"], plain: NoteStore["setInbox"]): NoteStore["setInbox"] {
+  return async inbox => {
+    try {
+      return await synced(inbox);
+    } catch (error) {
+      if (inbox.enabled) throw error;
+      // Only the error class: the message may carry the path.
+      console.error(JSON.stringify({ event: "note_inbox_sync_failed_revoke_saved", error: error instanceof Error ? error.name : "unknown" }));
+      return plain(inbox);
+    }
+  };
+}
+
+/**
  * Reads the person's list and builds the snapshot reviewIntake accepts; refuses a list read for
  * another account. A stored row the code refuses (left from before the shared rule) is left out
  * of the snapshot, so it admits nothing, and the other destinations keep working; only the count

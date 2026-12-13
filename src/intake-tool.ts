@@ -14,7 +14,7 @@ import {
 } from "./layers/intake-destinations.js";
 import type { IntakeFinding } from "./layers/intake-screen.js";
 import {
-  INTAKE_MAX_TEXT_CHARS, INTAKE_ROUTES, isIntakeRoute, isRequestId, readIntakeOperation, storeAdmittedIntake, undoIntake,
+  INTAKE_MAX_TEXT_CHARS, INTAKE_ROUTES, isIntakeRoute, isRequestId, readIntakeOperation, storeAdmittedIntake, undoIntake, wpCardState,
   type IntakeDependencies, type IntakeJournal, type IntakeResult, type IntakeRoute,
 } from "./layers/intake-write.js";
 import { validateOperationId, type NoteFileAccess, type NoteTargetRef } from "./layers/notes.js";
@@ -180,7 +180,10 @@ const SETTING_MESSAGES = {
   kind_not_available: "Заметки памяти пока нельзя включить: ждёт решения о праве записи в репозиторий памяти (РП-73).",
   note_inbox_mismatch: "Входящие следуют ящику быстрых заметок: сначала включите этот файл через note_inbox (action: 'set').",
   not_ready: "Платформа не может писать в это место (источник не подключён или нет права записи) — не включено.",
+  wp_card_missing: "У этого РП нет карточки (inbox/WP-N/WP-N.md) в этом источнике — входящие закрытого или незаведённого РП не включаются.",
 } as const;
+
+const INBOX_OFF_NOTE = " Входящие следуют ящику быстрых заметок: если снова сохранить его через note_inbox, место включится опять.";
 
 function refusal(outcome: keyof typeof SETTING_MESSAGES, destination: object, extra: object = {}): IntakeToolResponse {
   return { kind: "ok", payload: { success: false, outcome, destination, ...extra, message: SETTING_MESSAGES[outcome] } };
@@ -201,7 +204,13 @@ async function enableRefusal(entry: EnabledDestination, tool: IntakeToolContext)
   const denied = await tool.authorizeWrite(target);
   if (denied) return { kind: "denied", denyResponse: denied };
   const readiness = await tool.checkWritable(target);
-  return readiness.ready ? null : refusal("not_ready", destination, { checks: readiness.checks });
+  if (!readiness.ready) return refusal("not_ready", destination, { checks: readiness.checks });
+  if (entry.kind === "wp_inbox") {
+    const card = await wpCardState(tool.openFile, target.source, target.path);
+    if (card === "missing") return refusal("wp_card_missing", destination);
+    if (card === "unavailable") return refusal("not_ready", destination, { checks: { ...readiness.checks, card_readable: false } });
+  }
+  return null;
 }
 
 async function changeDestination(
@@ -221,7 +230,8 @@ async function changeDestination(
   const revision = await tool.setDestination(owner, entry);
   return { kind: "ok", payload: {
     success: true, outcome: "ok", destination: { kind: entry.kind, source: entry.source, path: entry.path ?? "" }, enabled, revision,
-    message: enabled ? "Место включено для записи платформой." : "Место выключено: платформа больше не пишет туда.",
+    message: enabled ? "Место включено для записи платформой."
+      : `Место выключено: платформа больше не пишет туда.${entry.kind === "inbox" ? INBOX_OFF_NOTE : ""}`,
   } };
 }
 

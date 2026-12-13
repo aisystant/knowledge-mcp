@@ -35,6 +35,23 @@ describe("wp inbox format: pure parts", () => {
     expect(foldWpInboxText("## заголовок")).toBe("# заголовок");
   });
 
+  it("folds rare line breaks too: VT, FF, NEL, U+2028, U+2029", () => {
+    expect(foldWpInboxText("а\vб\fв\u0085г\u2028д\u2029е")).toBe("а б в г д е");
+    const [, , summary] = wpInboxEntryLines(1, { ...INPUT, text: "один\u2028## И-5 · подделка" });
+    expect(summary).toBe("Выжимка: один ## И-5 · подделка");
+  });
+
+  it("an id quoted in another entry's text blocks neither reconciliation nor undo of the real entry", async () => {
+    const entryA = wpInboxEntryLines(1, INPUT);
+    const textB = `ссылка на ${wpInboxDeliveryId(MARKER)} и даже Доставка: ${wpInboxDeliveryId(MARKER)}`;
+    const entryB = wpInboxEntryLines(2, { ...INPUT, markerId: "f".repeat(32), text: textB });
+    const before = newWpInboxFileHeader(589);
+    const content = appendWpInboxEntry(appendWpInboxEntry(before, entryA), entryB);
+    expect(locateWpInboxEntry(content.split("\n"), MARKER)).toEqual({ kind: "found", entry: entryA });
+    expect(await removeWpInboxEntry(content, MARKER, await noteBlockHash(entryA)))
+      .toEqual({ kind: "removed", content: appendWpInboxEntry(before, entryB) });
+  });
+
   it("dates the entry in the person's zone and builds the four lines", () => {
     expect(wpInboxDate(INPUT.startedAt, "Europe/Moscow")).toBe("2026-12-14");
     expect(wpInboxEntryLines(4, INPUT)).toEqual([

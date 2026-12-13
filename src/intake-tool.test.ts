@@ -158,6 +158,7 @@ describe("handleIntakeToolCall: enable and disable destinations", () => {
 
   it("enables a work product inbox after the scope and write checks, and the destination becomes writable", async () => {
     const { tool, settings, repo } = context();
+    repo.files.set("inbox/WP-1/WP-1.md", "# Карточка\n");
     expect(await handleIntakeToolCall(change("enable"), tool)).toMatchObject({ kind: "ok", payload: {
       success: true, outcome: "ok", enabled: true, revision: "5", destination: { kind: "wp_inbox", source: SOURCE, path: OTHER_WP },
     } });
@@ -178,6 +179,22 @@ describe("handleIntakeToolCall: enable and disable destinations", () => {
     tool.authorizeWrite = async () => ({ code: -32001, message: "scope denied" });
     expect(await handleIntakeToolCall(change("enable"), tool)).toMatchObject({ kind: "denied" });
     expect(settings.saved).toEqual([]);
+  });
+
+  it("does not enable the inbox of a work product without a card", async () => {
+    const { tool, settings } = context();
+    expect(await handleIntakeToolCall(change("enable"), tool)).toMatchObject({ kind: "ok", payload: {
+      success: false, outcome: "wp_card_missing", message: expect.stringContaining("нет карточки"),
+    } });
+    expect(settings.saved).toEqual([]);
+  });
+
+  it("says, when the inbox is switched off, that saving the quick-notes inbox again switches it back on", async () => {
+    const { tool } = context();
+    const off = await handleIntakeToolCall(change("disable", { kind: "inbox", path: INBOX }), tool);
+    expect(off).toMatchObject({ kind: "ok", payload: { outcome: "ok", enabled: false, message: expect.stringContaining("note_inbox") } });
+    const wpOff = await handleIntakeToolCall(change("disable", { path: WP_INBOX }), tool);
+    expect((wpOff as { payload: { message: string } }).payload.message).not.toContain("note_inbox");
   });
 
   it("refuses to enable memory notes until WP-73 answers, without any check", async () => {

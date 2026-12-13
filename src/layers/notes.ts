@@ -188,7 +188,15 @@ export interface NoteEntryFormat extends NoteEntryMatcher {
   /** New file content with the entry added (null = the file is missing) and the entry as written. */
   insert(current: string | null): { content: string; entry: string[] };
   commitMessage: string;
+  /** Optional: whether a missing file may be created (a mailbox only for an existing work product). */
+  mayCreate?(): Promise<NoteCreateCheck>;
 }
+
+export type NoteCreateCheck =
+  | { kind: "ok" }
+  | { kind: "unavailable" }
+  /** Final: nothing was sent; failure goes to the journal, message to the person. */
+  | { kind: "refused"; failure: string; message: string };
 
 /** The quick-note block remover: blocks between v2 markers. */
 export const NOTE_BLOCK_REMOVER: NoteEntryRemover = {
@@ -406,6 +414,14 @@ async function writeAttempts(
       if (found.kind !== "none") {
         await deps.store.finishHeld(row.markerId, leaseToken, { status: "failed", failure: "в файле есть изменённый или неполный блок этой заметки" });
         return { ...result("failed", operationId), message: "Не записано: в ящике есть изменённый блок этой заметки." };
+      }
+    }
+    if (current.state === "missing" && format.mayCreate) {
+      const check = await format.mayCreate();
+      if (check.kind === "unavailable") return giveBack("github_unavailable");
+      if (check.kind === "refused") {
+        await deps.store.finishHeld(row.markerId, leaseToken, { status: "failed", failure: check.failure });
+        return { ...result("failed", operationId), message: check.message };
       }
     }
     // Built from the content just read: a format may number its entry after the ones already there.

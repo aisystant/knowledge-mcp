@@ -38,9 +38,13 @@ export function wpInboxDeliveryId(markerId: string): string {
   return `iwe-intake:${markerId}`;
 }
 
-/** wp-inbox.sh one_line(): CR, LF and TAB become spaces, runs of spaces collapse, edges trimmed, no leading «## ». */
+/**
+ * wp-inbox.sh one_line(): CR, LF and TAB become spaces, runs of spaces collapse, edges trimmed, no
+ * leading «## ». Rarer line breaks (VT, FF, NEL, U+2028, U+2029) are folded too, so no reader that
+ * splits on them sees a second line.
+ */
 export function foldWpInboxText(text: string): string {
-  return text.replace(/[\r\n\t]/g, " ").replace(/ {2,}/g, " ").replace(/^ +| +$/g, "").replace(/^## /, "# ");
+  return text.replace(/[\r\n\t\v\f\u0085\u2028\u2029]/g, " ").replace(/ {2,}/g, " ").replace(/^ +| +$/g, "").replace(/^## /, "# ");
 }
 
 /** YYYY-MM-DD of the moment in the given IANA zone. */
@@ -80,6 +84,13 @@ export function nextWpInboxNumber(lines: string[]): number {
   return max + 1;
 }
 
+/** The work product card next to a mailbox: inbox/WP-<N>/WP-<N>.md (wp-inbox.sh add requires it). */
+export function wpCardPath(mailboxPath: string): string {
+  const wpNumber = wpInboxNumber(mailboxPath);
+  if (wpNumber === null) throw new Error("Not a work product inbox path");
+  return `inbox/WP-${wpNumber}/WP-${wpNumber}.md`;
+}
+
 /** The header a new mailbox starts with: the same text wp-inbox.sh add writes. */
 export function newWpInboxFileHeader(wpNumber: number): string {
   return `# Входящие РП-${wpNumber}\n\n> Только дописывание. Статус записи меняет скрипт wp-inbox.sh (mark), не правка текста.\n`;
@@ -104,7 +115,8 @@ function findEntry(lines: string[], markerId: string): EntryBounds | "none" | "d
   const want = `Доставка: ${id}`;
   const clean = lines.map(stripCr);
   const exact = clean.flatMap((line, i) => (line === want ? [i] : []));
-  const traces = clean.filter(line => line.includes(id)).length;
+  // Only delivery lines count: the id quoted inside another entry's text must not block this one.
+  const traces = clean.filter(line => line.startsWith("Доставка: ") && line.includes(id)).length;
   if (exact.length === 0) return traces > 0 ? "damaged" : "none";
   if (exact.length > 1 || traces > 1) return "damaged";
   let start = -1;
@@ -167,10 +179,13 @@ export const WP_INBOX_REMOVER: NoteEntryRemover = {
 };
 
 /** The mailbox entry format for one operation; the number is taken from the file at every attempt. */
-export function wpInboxFormat(path: string, input: WpInboxEntryInput): NoteEntryFormat {
+export function wpInboxFormat(
+  path: string, input: WpInboxEntryInput, mayCreate?: NoteEntryFormat["mayCreate"],
+): NoteEntryFormat {
   const wpNumber = wpInboxNumber(path);
   if (wpNumber === null) throw new Error("Not a work product inbox path");
   return {
+    mayCreate,
     locate: lines => locateWpInboxEntry(lines, input.markerId),
     isSameEntry: entry => isSameWpInboxEntry(entry, input),
     insert(current) {

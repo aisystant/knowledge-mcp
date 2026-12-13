@@ -12,17 +12,52 @@
  *   psql ... -d probe -f migrations/034-note-inbox-operations.sql (then 036, 037)
  *   npm i --no-save pg
  *   INTAKE_PG_URL=postgres://postgres@127.0.0.1:55440/probe npx vitest run src/layers/intake-journal-store.pg.test.ts
+ * INTAKE_PG_NOTES_ONLY_URL (optional): another loopback database with ONLY migration 034 applied, for the
+ * case "the switch is on but 036 is not applied yet": switching quick notes off must still be saved.
  */
 import type { Pool } from "@neondatabase/serverless";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { consumeAdmittedIntake, reviewIntake, verifyOwner, type VerifiedOwner } from "./intake-destinations.js";
-import { createPgDestinationStore, createSyncedNoteInboxSetter, loadDestinationSnapshot } from "./intake-destinations-store.js";
+import {
+  createPgDestinationStore, createSyncedNoteInboxSetter, loadDestinationSnapshot, withRevokeFallback,
+} from "./intake-destinations-store.js";
 import { createPgNoteStore } from "./notes-store.js";
 import { createPgIntakeJournal } from "./intake-journal-store.js";
 import { storeAdmittedIntake, type IntakeOperationInput } from "./intake-write.js";
 import type { NoteFileAccess } from "./notes.js";
 
 const PG_URL = process.env.INTAKE_PG_URL;
+const NOTES_ONLY_URL = process.env.INTAKE_PG_NOTES_ONLY_URL;
+
+async function loopbackPool(connectionString: string): Promise<Pool & { end(): Promise<void> }> {
+  const url = new URL(connectionString);
+  if (!["127.0.0.1", "localhost", "::1", "[::1]"].includes(url.hostname)) throw new Error("test databases must be loopback");
+  // Optional dependency, installed with --no-save only for this probe.
+  const pg = await import("pg" as string);
+  return new pg.default.Pool({ connectionString, max: 2 });
+}
+
+describe.skipIf(!NOTES_ONLY_URL)("note inbox sync without migration 036", () => {
+  it("saves switching quick notes off through the ordinary path; enabling fails loudly", async () => {
+    const pool = await loopbackPool(NOTES_ONLY_URL ?? "");
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const env = { DATABASE_URL: NOTES_ONLY_URL ?? "" };
+      const account = `test-account-${crypto.randomUUID()}`;
+      const notes = createPgNoteStore(env, account, pool);
+      const setInbox = withRevokeFallback(createSyncedNoteInboxSetter(env, account, pool), notes.setInbox);
+      await notes.setInbox({ source: SOURCE, path: INBOX, enabled: true });
+
+      await expect(setInbox({ source: SOURCE, path: INBOX, enabled: true })).rejects.toThrow(/intake_destinations/);
+      expect(await setInbox({ source: SOURCE, path: INBOX, enabled: false })).toMatchObject({ enabled: false });
+      expect(await notes.getInbox()).toMatchObject({ source: SOURCE, path: INBOX, enabled: false });
+      expect(errors).toHaveBeenCalledTimes(1);
+    } finally {
+      errors.mockRestore();
+      await pool.end();
+    }
+  });
+});
 const accounts = vi.hoisted(() => new Map<string, string>());
 
 vi.mock("../auth.js", () => ({

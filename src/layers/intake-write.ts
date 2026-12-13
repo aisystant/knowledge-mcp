@@ -28,7 +28,7 @@ import {
   type NoteContent, type NoteEntryFormat, type NoteEntryRemover, type NoteFileAccess, type NoteOperationLog, type NoteOperationRow,
   type NoteOutcome, type NoteResult, type NoteSourceLabel, type NoteTargetRef, type NoteWriteSteps,
 } from "./notes.js";
-import { WP_INBOX_REMOVER, wpInboxFormat } from "./wp-inbox-format.js";
+import { WP_INBOX_REMOVER, wpCardPath, wpInboxFormat } from "./wp-inbox-format.js";
 import { isVerifiedOwner, spendConsumedIntake, type AdmittedIntake, type DestinationKind, type VerifiedOwner } from "./intake-destinations.js";
 import { INTAKE_SCREEN_RULES_VERSION } from "./intake-screen.js";
 
@@ -169,12 +169,45 @@ function destinationOf(row: IntakeOperationRow): IntakeDestinationRef {
   return { kind: row.destinationKind, source: row.target.source, path: row.target.path };
 }
 
+export type WpCardState = "exists" | "missing" | "unavailable";
+
+/**
+ * Whether the work product card (inbox/WP-<N>/WP-<N>.md) is in the same source as its mailbox:
+ * the platform, like wp-inbox.sh add, never starts a mailbox for a work product without a card.
+ */
+export async function wpCardState(
+  openFile: (target: NoteTargetRef) => Promise<NoteFileAccess | null>, source: string, mailboxPath: string,
+): Promise<WpCardState> {
+  let file: NoteFileAccess | null;
+  try {
+    file = await openFile({ source, path: wpCardPath(mailboxPath) });
+  } catch (err) {
+    console.error(JSON.stringify({ event: "intake_card_open_failed", error: err instanceof Error ? err.name : "unknown" }));
+    return "unavailable";
+  }
+  if (!file) return "unavailable";
+  try {
+    const read = await file.read();
+    if (read.state === "missing") return "missing";
+    return read.state === "unavailable" ? "unavailable" : "exists";
+  } finally {
+    await file.release();
+  }
+}
+
+export const WP_CARD_MISSING_MESSAGE = "Не записано: у этого РП нет карточки (inbox/WP-N/WP-N.md) — ящик входящих не создаётся для закрытого или незаведённого РП.";
+
 /** How this operation's entry is written: by the row's pinned kind, route and start time. */
 function entryFormat(call: IntakeCall, row: IntakeOperationRow): NoteEntryFormat {
   if (row.destinationKind === "wp_inbox") {
     return wpInboxFormat(row.target.path, {
       markerId: row.markerId, text: call.content.text, route: row.route ?? call.input.route,
       startedAt: row.startedAt, timeZone: call.timeZone,
+    }, async () => {
+      const card = await wpCardState(call.deps.openFile, row.target.source, row.target.path);
+      if (card === "exists") return { kind: "ok" };
+      if (card === "unavailable") return { kind: "unavailable" };
+      return { kind: "refused", failure: "у РП нет карточки", message: WP_CARD_MISSING_MESSAGE };
     });
   }
   return noteBlockFormat(row.markerId, call.content, row.startedAt, call.timeZone);

@@ -2,7 +2,7 @@ import type { Pool } from "@neondatabase/serverless";
 import { describe, expect, it, vi } from "vitest";
 import { inboxDestinationFromNoteInbox, verifyOwner, type VerifiedOwner } from "./intake-destinations.js";
 import {
-  createPgDestinationStore, createSyncedNoteInboxSetter, loadDestinationSnapshot, type DestinationStore,
+  createPgDestinationStore, createSyncedNoteInboxSetter, loadDestinationSnapshot, withRevokeFallback, type DestinationStore,
 } from "./intake-destinations-store.js";
 import { NOTES_DB_ROLE } from "./notes-store.js";
 
@@ -205,5 +205,29 @@ describe("synced note inbox setter", () => {
     expect(upsert).toBe(-1);
     expect(statements[switchOthersOff]).not.toContain("NOT (source");
     expect(raise).toBeGreaterThan(switchOthersOff);
+  });
+});
+
+describe("switching quick notes off always works", () => {
+  const saved = (enabled: boolean) => ({ source: "example/strategy", path: "inbox/n.md", enabled, updatedAt: new Date() });
+
+  it("saves a revocation through the ordinary path when the alignment fails, and fails loudly when enabling", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const plain = vi.fn(async (inbox: { source: string; path: string; enabled: boolean }) => saved(inbox.enabled));
+    const setInbox = withRevokeFallback(async () => { throw new Error('relation "knowledge.intake_destinations" does not exist'); }, plain);
+
+    expect(await setInbox({ source: "example/strategy", path: "inbox/n.md", enabled: false })).toMatchObject({ enabled: false });
+    expect(plain).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(error.mock.calls)).not.toContain("inbox/n.md");
+    await expect(setInbox({ source: "example/strategy", path: "inbox/n.md", enabled: true })).rejects.toThrow("does not exist");
+    expect(plain).toHaveBeenCalledTimes(1);
+    error.mockRestore();
+  });
+
+  it("uses only the aligned save when it works", async () => {
+    const plain = vi.fn(async () => saved(false));
+    const setInbox = withRevokeFallback(async inbox => saved(inbox.enabled), plain);
+    expect(await setInbox({ source: "example/strategy", path: "inbox/n.md", enabled: false })).toMatchObject({ enabled: false });
+    expect(plain).not.toHaveBeenCalled();
   });
 });

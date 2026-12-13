@@ -8,6 +8,7 @@ import { inboxDestinationFromNoteInbox } from "../layers/intake-destinations.js"
 export const SOURCE = "example/strategy";
 export const INBOX = "inbox/fleeting-notes.md";
 export const WP_INBOX = "inbox/WP-589/INBOX.md";
+export const WP_CARD = "inbox/WP-589/WP-589.md";
 
 export const key = (kind: string, source: string, path: string) => `${kind}|${source}|${path}`;
 
@@ -100,7 +101,10 @@ export class MemoryJournal implements IntakeJournal {
 
 /** Files of one repository; put modes script GitHub's answers. */
 export class MemoryRepo {
-  files = new Map<string, string>([[INBOX, "---\ntype: inbox\n---\n\n# Fleeting Notes\n\n---\n\nстарая заметка"]]);
+  files = new Map<string, string>([
+    [INBOX, "---\ntype: inbox\n---\n\n# Fleeting Notes\n\n---\n\nстарая заметка"],
+    [WP_CARD, "---\nwp: WP-589\n---\n# Карточка\n"],
+  ]);
   commits: string[] = [];
   putModes: Array<"apply" | "unknown_after_apply"> = [];
   puts = 0;
