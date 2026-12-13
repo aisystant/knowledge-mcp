@@ -183,6 +183,11 @@ export function reviewIntake(
   return { kind: "admitted", intake };
 }
 
+/** True only for an identity issued by verifyOwner in this process. */
+export function isVerifiedOwner(value: unknown): value is VerifiedOwner {
+  return typeof value === "object" && value !== null && owners.has(value);
+}
+
 /** For the storing call: true only for a result produced by reviewIntake in this process. */
 export function isAdmittedIntake(value: unknown): value is AdmittedIntake {
   return typeof value === "object" && value !== null && admitted.has(value);
