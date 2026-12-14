@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { detectQueryType, resolveGithubUrl, hashQuery, rerankWithLLM, enrichWithParentContent, getEmbedding, reindexFiles, searchDocuments, compactSearchResultsForResponse, buildSearchToolResponse, SEARCH_TOOL_RESPONSE_BUDGET_BYTES, normalizeSearchResultLimit, resolveDocument, normalizeDocumentLookupQuery, classifyDocumentResolution, handleMcpRequest, TOOLS, PRIVATE_TOOLS, PUBLIC_ONLY_TOOL_NAMES, WITHDRAWN_TOOL_MESSAGES, extractTitle, buildPathTree, checkFileSizeAdmission, partitionFilesBySize, SKILL_FILE_PATTERN, resolveScheduledJob, FULL_INGEST_SOURCES, HEARTBEAT_PACK_SOURCES, heartbeatSourceOrder, buildFullIngestBatchRanges, fullIngestDisabled, splitForSendBatch, groupStagingRows, fullIngestRetryDelaySeconds, dedupeChunkFilenames, PLATFORM_DENY_SOURCES, isPlatformDeniedSource } from "./index.js";
+import { detectQueryType, resolveGithubUrl, hashQuery, rerankWithLLM, enrichWithParentContent, getEmbedding, reindexFiles, searchDocuments, compactSearchResultsForResponse, buildSearchToolResponse, SEARCH_TOOL_RESPONSE_BUDGET_BYTES, normalizeSearchResultLimit, resolveDocument, normalizeDocumentLookupQuery, classifyDocumentResolution, handleMcpRequest, TOOLS, PRIVATE_TOOLS, PUBLIC_ONLY_TOOL_NAMES, WITHDRAWN_TOOL_MESSAGES, extractTitle, buildPathTree, checkFileSizeAdmission, partitionFilesBySize, SKILL_FILE_PATTERN, resolveScheduledJob, FULL_INGEST_SOURCES, HEARTBEAT_PACK_SOURCES, heartbeatSourceOrder, buildFullIngestBatchRanges, fullIngestDisabled, splitForSendBatch, groupStagingRows, fullIngestRetryDelaySeconds, dedupeChunkFilenames, PLATFORM_ALLOWED_SOURCES, isPlatformAllowedSource } from "./index.js";
 import type { SearchResult, Env } from "./index.js";
 import worker from "./index.js";
 import { PRIVATE_TOOL_NAMES } from "./layers/private.js";
@@ -540,23 +540,40 @@ describe("checkFileSizeAdmission", () => {
   });
 });
 
-// --- isPlatformDeniedSource (WP-604 Ф14, 2026-10-19 — temporary deny-list
-// closing a live leak: a clean third-party account with no rights on these
-// sources got full document text back through knowledge_search) ---
-describe("isPlatformDeniedSource", () => {
-  it("denies every source on the list", () => {
-    for (const source of PLATFORM_DENY_SOURCES) {
-      expect(isPlatformDeniedSource(source)).toBe(true);
+// --- isPlatformAllowedSource (WP-608, 2026-12-14 — platform-pool allow-list
+// replacing the WP-604 Ф14 deny-list: only owner-approved sources are readable,
+// a newly indexed source stays hidden until it is added) ---
+describe("isPlatformAllowedSource", () => {
+  it("allows exactly the owner-approved sources", () => {
+    expect([...PLATFORM_ALLOWED_SOURCES].sort()).toEqual([
+      "FMT-exocortex-template",
+      "FPF",
+      "PACK-MIM",
+      "PACK-digital-platform",
+      "PACK-ecosystem",
+      "PACK-personal",
+      "docs-courses",
+      "exocortex-template-docs",
+    ]);
+    for (const source of PLATFORM_ALLOWED_SOURCES) {
+      expect(isPlatformAllowedSource(source)).toBe(true);
     }
   });
 
-  it("allows a source not on the list", () => {
-    expect(isPlatformDeniedSource("PACK-digital-platform")).toBe(false);
+  it("hides sources the owner did not approve, including formerly open ones", () => {
+    for (const source of ["DS-Knowledge-Index-Tseren", "aist-bot-docs", "FMT-s2r", "SPF", "PACK-rhetoric", "PACK-verification", "club-tseren-tserenov"]) {
+      expect(isPlatformAllowedSource(source)).toBe(false);
+    }
   });
 
-  it("allows null/undefined (callers pass this for 'no source filter')", () => {
-    expect(isPlatformDeniedSource(null)).toBe(false);
-    expect(isPlatformDeniedSource(undefined)).toBe(false);
+  it("hides a newly indexed source by default", () => {
+    expect(isPlatformAllowedSource("PACK-some-new-source")).toBe(false);
+  });
+
+  it("hides a row with no or an empty source name", () => {
+    expect(isPlatformAllowedSource(null)).toBe(false);
+    expect(isPlatformAllowedSource(undefined)).toBe(false);
+    expect(isPlatformAllowedSource("")).toBe(false);
   });
 });
 
@@ -1193,7 +1210,7 @@ describe("platform search stage diagnostics", () => {
 
   it.each(["keyword", "vector"])("traces the %s path and forwards one trace to database calls without logging input", async path => {
     const query = path === "keyword" ? "DP.PRIVATE.123" : "synthetic private natural language query";
-    const rows = [makeResult({ id: 1, score: 0.9, content: "synthetic-private-document", filename: "private-path.md" }), makeResult({ id: 2, score: 0.8 })];
+    const rows = [makeResult({ id: 1, score: 0.9, content: "synthetic-private-document", filename: "private-path.md", source: "FPF" }), makeResult({ id: 2, score: 0.8, source: "FPF" })];
     let call = 0;
     mockWithUserContextImpl = fn => fn(makeMockSql(call++ === 0 ? rows : []));
     vi.mocked(withUserContext).mockClear();
@@ -1964,12 +1981,13 @@ describe("searchDocuments empty-vector keyword fallback", () => {
     });
   });
 
-  it("drops a denied platform source from keyword results (WP-604 Ф14)", async () => {
+  it("drops a platform source that is not on the allow-list from keyword results", async () => {
     const fetchMock = vi.fn().mockResolvedValue(mockEmbeddingResponse([0.1, 0.2, 0.3]));
     globalThis.fetch = fetchMock;
     const keywordRows = [
       { id: 1, filename: "closed-doc.md", content: "секретный текст", source: "PACK-verification", source_type: "pack", score: 0.95 },
       { id: 2, filename: "open-doc.md", content: "открытый текст", source: "docs-courses", source_type: "course", score: 0.9 },
+      { id: 3, filename: "notes.md", content: "черновик", source: "DS-Knowledge-Index-Tseren", source_type: "content", score: 0.85 },
     ];
     // DB call order: vectorSearch (empty) → keywordSearch (both rows) → enrichWithParentContent.
     const rowBatches = [[], keywordRows, []];
@@ -1982,6 +2000,7 @@ describe("searchDocuments empty-vector keyword fallback", () => {
     expect(results).toHaveLength(1);
     expect(results.map((r) => r.source)).toEqual(["docs-courses"]);
     expect(results.find((r) => r.source === "PACK-verification")).toBeUndefined();
+    expect(results.find((r) => r.source === "DS-Knowledge-Index-Tseren")).toBeUndefined();
   });
 
   it("does not repeat keyword search for a keyword-typed query that already found nothing", async () => {

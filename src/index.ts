@@ -484,48 +484,50 @@ const LARGE_FILE_THRESHOLD = CHUNK_CHAR_LIMIT;
 const MAX_FILE_CHARS = 1_000_000;
 
 /**
- * WP-604 Ф14 (2026-10-19) — temporary deny-list, not a real ACL.
+ * Platform-pool allow-list (WP-608, owner decision 2026-12-14). Replaces the
+ * WP-604 Ф14 deny-list of 2026-10-19.
  *
- * Every row in knowledge_chunk with account_id IS NULL is returned by every
- * platform-pool read path (search, get_document, list_sources, list_documents,
- * list_path, the resolveDocument alias lookup) with no per-source authorization
- * check — account_id IS NULL only distinguishes "platform pool" from "personal",
- * not "this source was ever approved for anonymous/third-party readers" within
- * the platform pool. Confirmed by a live negative probe 2026-10-19 (clean
- * third-party account, no rights on any of these sources, still got full
- * document text back through knowledge_search).
+ * Every row in knowledge_chunk with account_id IS NULL used to be returned by
+ * every platform-pool read path (search, get_document, list_sources,
+ * list_documents, list_path, the resolveDocument alias lookup, the concept
+ * graph) unless its source was on a deny-list; account_id IS NULL only
+ * distinguishes "platform pool" from "personal". A newly indexed source was
+ * therefore readable by anyone, including guests of open.aisystant.com, the
+ * moment it was indexed.
  *
- * This list hides these sources from every platform-pool read path below
- * until Ф8' replaces it with real per-source ACL (see WP-604 card, "Фазы
- * реализации"). Seven sources are the closed repositories inventoried in
- * `inbox/WP-604/f13-evidence-2026-10-17.md` §2-4 whose publication decision is
- * unconfirmed; `club-tseren-tserenov` is the pilot's personal Discourse export
- * (see scripts/club-etl.py) misfiled with account_id IS NULL by the same class
- * of bug, not a GitHub repository.
+ * Now only the sources below are readable from the platform pool, for every
+ * caller alike (guest, subscriber, service): the owner decided that the other
+ * indexed sources are not needed by anyone. Opening a source is a product
+ * decision of the owner, made by adding it here. Personal sources
+ * (account_id = the caller) are not affected.
  *
- * Removing an entry here before Ф8' ships is a product decision (pilot signs
- * off on each source's publication status, WP-604 "Открытое решение"), not a
- * code change.
+ * Still a code constant, not a real per-source ACL: WP-604 Ф6/Ф8' replace it
+ * with per-source access records. Concept-graph rows with no source_repo stay
+ * visible, as before.
  */
-export const PLATFORM_DENY_SOURCES = [
-  "DS-autonomous-agents",
-  "DS-ecosystem-development",
-  "PACK-agent-rules",
-  "PACK-autonomous-agents",
-  "PACK-engineering-management",
-  "PACK-systems-art",
-  "PACK-verification",
-  "club-tseren-tserenov",
+export const PLATFORM_ALLOWED_SOURCES = [
+  "FPF",
+  "PACK-MIM",
+  "PACK-ecosystem",
+  "PACK-personal",
+  "PACK-digital-platform",
+  "docs-courses",
+  "FMT-exocortex-template",
+  "exocortex-template-docs",
 ] as const;
 
-/** True when `source` must be hidden from platform-pool (account_id IS NULL) reads. */
-export function isPlatformDeniedSource(source: string | null | undefined): boolean {
-  return source != null && (PLATFORM_DENY_SOURCES as readonly string[]).includes(source);
+/**
+ * True when `source` may be read from the platform pool (account_id IS NULL).
+ * Closed by default: a source not on the list, an empty name or a missing one
+ * is hidden, so a newly indexed source stays unreadable until it is added here.
+ */
+export function isPlatformAllowedSource(source: string | null | undefined): boolean {
+  return source != null && (PLATFORM_ALLOWED_SOURCES as readonly string[]).includes(source);
 }
 
 // Plain mutable array for `= ANY($1::text[])` query params — the SQL client
 // takes `unknown[]`, and every call site below needs this shape once.
-const PLATFORM_DENY_SOURCES_PARAM: string[] = [...PLATFORM_DENY_SOURCES];
+const PLATFORM_ALLOWED_SOURCES_PARAM: string[] = [...PLATFORM_ALLOWED_SOURCES];
 
 /**
  * Pure size-admission check for reindexFiles(), split out so the policy is
@@ -1066,7 +1068,7 @@ export async function resolveDocument(
                1.0 AS score
         FROM ${sql.unsafe(knowledgeChunkTable)}
         WHERE account_id IS NULL
-          AND NOT (source = ANY(${PLATFORM_DENY_SOURCES_PARAM}::text[]))
+          AND source = ANY(${PLATFORM_ALLOWED_SOURCES_PARAM}::text[])
           AND parent_chunk_id IS NULL
           AND source_uri NOT LIKE '%::%'
           AND source = ${referenceAlias.source}
@@ -1107,7 +1109,7 @@ export async function resolveDocument(
                ) AS title
         FROM ${sql.unsafe(knowledgeChunkTable)}
         WHERE account_id IS NULL
-          AND NOT (source = ANY(${PLATFORM_DENY_SOURCES_PARAM}::text[]))
+          AND source = ANY(${PLATFORM_ALLOWED_SOURCES_PARAM}::text[])
           AND parent_chunk_id IS NULL
           AND source_uri NOT LIKE '%::%'
           AND (${src}::text IS NULL OR source = ${src})
@@ -1148,6 +1150,10 @@ export async function resolveDocument(
   }
 }
 
+// Hidden sources still occupy candidates of search_platform_keyword_candidates
+// (filtered after the call), so the call over-fetches by this factor.
+const KEYWORD_CANDIDATE_OVERFETCH = 3;
+
 async function keywordSearch(
   env: Env,
   query: string,
@@ -1186,7 +1192,7 @@ async function keywordSearch(
                    WHERE chunk.legacy_id = candidates.id AND chunk.account_id IS NULL)
            END AS indexed_content_hash
     FROM ${sql.unsafe(`${getKnowledgeSchema(env)}.search_platform_keyword_candidates`)}(
-      ${pattern}, ${entityPattern}, ${sectionPattern}, ${ftsQuery}, ${src}, ${stype}, ${limit}
+      ${pattern}, ${entityPattern}, ${sectionPattern}, ${ftsQuery}, ${src}, ${stype}, ${limit * KEYWORD_CANDIDATE_OVERFETCH}
     ) AS candidates
     ORDER BY candidates.score DESC, candidates.sort_path_priority, candidates.sort_content_length DESC
   `, pool, trace);
@@ -1195,12 +1201,13 @@ async function keywordSearch(
   // SECURITY DEFINER function with its own BYPASSRLS owner and restricted
   // grants — changing its SQL is a migration, not a code deploy. Filtering
   // the already-fetched rows here is a smaller, reversible surface for a
-  // temporary deny-list; it does cost ranking slots (a denied row still
-  // took one of the function's LIMIT-ed candidates), which is acceptable for
-  // an urgent patch that only needs to stop returning content, not preserve
-  // result completeness. Ф8' moves this into the query itself.
+  // platform allow-list. A hidden row still takes one of the function's
+  // LIMIT-ed candidates, so the function is asked for KEYWORD_CANDIDATE_OVERFETCH
+  // times the limit and the allowed rows are cut back to the limit.
+  // Ф8' moves this into the query itself.
   return rows
-    .filter((r) => !isPlatformDeniedSource(r.source as string))
+    .filter((r) => isPlatformAllowedSource(r.source as string))
+    .slice(0, limit)
     .map((r) => {
       const source = (r.source as string) || "";
       const filename = r.filename as string;
@@ -1256,7 +1263,7 @@ async function vectorSearch(
       AND (${src}::text IS NULL OR source = ${src})
       AND (${stype}::text IS NULL OR source_kind = ${stype})
       AND account_id IS NULL
-      AND NOT (source = ANY(${PLATFORM_DENY_SOURCES_PARAM}::text[]))
+      AND source = ANY(${PLATFORM_ALLOWED_SOURCES_PARAM}::text[])
     ORDER BY embedding <=> ${vec}::vector
     LIMIT ${limit}
   `;
@@ -1434,7 +1441,7 @@ export async function enrichWithParentContent(env: Env, results: SearchResult[],
       )
       AND p.account_id IS NULL
       AND c.account_id IS NULL
-      AND NOT (p.source = ANY(${PLATFORM_DENY_SOURCES_PARAM}::text[]))
+      AND p.source = ANY(${PLATFORM_ALLOWED_SOURCES_PARAM}::text[])
   `, pool, trace);
 
   const parentMap = new Map<string, { parent_filename: string; parent_content: string }>();
@@ -1581,7 +1588,7 @@ async function getDocument(
     WHERE source_uri = ${filename}
       AND (${src}::text IS NULL OR source = ${src})
       AND account_id IS NULL
-      AND NOT (source = ANY(${PLATFORM_DENY_SOURCES_PARAM}::text[]))
+      AND source = ANY(${PLATFORM_ALLOWED_SOURCES_PARAM}::text[])
     LIMIT 1
   `);
 
@@ -1764,7 +1771,7 @@ async function listSources(
     FROM ${sql.unsafe(knowledgeChunkTable)}
     WHERE (${stype}::text IS NULL OR source_kind = ${stype})
       AND account_id IS NULL
-      AND NOT (source = ANY(${PLATFORM_DENY_SOURCES_PARAM}::text[]))
+      AND source = ANY(${PLATFORM_ALLOWED_SOURCES_PARAM}::text[])
     GROUP BY source, source_kind
     ORDER BY source_kind, source
   `);
@@ -1802,7 +1809,7 @@ async function listDocuments(
       AND (${src}::text IS NULL OR source = ${src})
       AND (${stype}::text IS NULL OR source_kind = ${stype})
       AND account_id IS NULL
-      AND NOT (source = ANY(${PLATFORM_DENY_SOURCES_PARAM}::text[]))
+      AND source = ANY(${PLATFORM_ALLOWED_SOURCES_PARAM}::text[])
     GROUP BY source_uri, source, source_kind
     ORDER BY source, source_uri
     LIMIT ${limit}
@@ -1848,7 +1855,7 @@ async function listPath(
       AND (${src}::text IS NULL OR source = ${src})
       AND (${prefix}::text = '' OR source_uri LIKE ${likePrefix} ESCAPE '\')
       AND account_id IS NULL
-      AND NOT (source = ANY(${PLATFORM_DENY_SOURCES_PARAM}::text[]))
+      AND source = ANY(${PLATFORM_ALLOWED_SOURCES_PARAM}::text[])
     ORDER BY source, source_uri
     LIMIT ${limit}
   `);
@@ -1992,7 +1999,7 @@ async function analyzeVerbalization(
              1 - (embedding <=> ${vecStr}::vector) AS similarity
       FROM ${sql.unsafe(conceptsTable)}
       WHERE status = 'active'
-        AND (source_repo IS NULL OR NOT (source_repo = ANY(${PLATFORM_DENY_SOURCES_PARAM}::text[])))
+        AND (source_repo IS NULL OR source_repo = ANY(${PLATFORM_ALLOWED_SOURCES_PARAM}::text[]))
       ORDER BY embedding <=> ${vecStr}::vector
       LIMIT 50
     `;
@@ -2004,7 +2011,7 @@ async function analyzeVerbalization(
       WHERE status = 'active'
         AND (${domain}::text IS NULL OR domain = ${domain})
         AND (${level}::text IS NULL OR level = ${level})
-        AND (source_repo IS NULL OR NOT (source_repo = ANY(${PLATFORM_DENY_SOURCES_PARAM}::text[])))
+        AND (source_repo IS NULL OR source_repo = ANY(${PLATFORM_ALLOWED_SOURCES_PARAM}::text[]))
       LIMIT 100
     `;
   }
@@ -2414,7 +2421,7 @@ async function getConceptStatus(
 ): Promise<ConceptStatusRow | null> {
   const sql = db(env);
 
-  // WP-604 Ф14-б (2026-10-19) — same temporary deny-list as PLATFORM_DENY_SOURCES
+  // WP-604 Ф14-б (2026-10-19), allow-list since 2026-12-14 — same PLATFORM_ALLOWED_SOURCES
   // on knowledge_chunk, applied here to concept_graph.concepts (separate DB/schema,
   // not covered by Ф14's original patch). superseded_by must be re-derived from the
   // filtered `sb` join (not the raw c.superseded_by id) so a denied successor's id
@@ -2438,9 +2445,9 @@ async function getConceptStatus(
            c.level, c.domain, c.definition, c.name_en, c.name_en_status
     FROM ${sql.unsafe(conceptsTable)} c
     LEFT JOIN ${sql.unsafe(conceptsTable)} sb ON sb.id = c.superseded_by
-      AND (sb.source_repo IS NULL OR NOT (sb.source_repo = ANY(${PLATFORM_DENY_SOURCES_PARAM}::text[])))
+      AND (sb.source_repo IS NULL OR sb.source_repo = ANY(${PLATFORM_ALLOWED_SOURCES_PARAM}::text[]))
     WHERE ${lookup}
-      AND (c.source_repo IS NULL OR NOT (c.source_repo = ANY(${PLATFORM_DENY_SOURCES_PARAM}::text[])))
+      AND (c.source_repo IS NULL OR c.source_repo = ANY(${PLATFORM_ALLOWED_SOURCES_PARAM}::text[]))
     ${order}
     LIMIT 1
   ` as ConceptStatusSqlRow[];
@@ -2478,7 +2485,7 @@ async function searchConceptByName(
            c.name_en, c.name_en_status
     FROM ${sql.unsafe(conceptsTable)} c
     WHERE c.name % ${name}
-      AND (c.source_repo IS NULL OR NOT (c.source_repo = ANY(${PLATFORM_DENY_SOURCES_PARAM}::text[])))
+      AND (c.source_repo IS NULL OR c.source_repo = ANY(${PLATFORM_ALLOWED_SOURCES_PARAM}::text[]))
       ${opts.include_inactive ? sql`` : sql`AND c.status = 'active'`}
     ORDER BY similarity DESC, c.id
     LIMIT ${limit}
@@ -2550,8 +2557,8 @@ async function expandConcept(
       WHERE (e.from_concept_id = ANY(${frontier}::bigint[])
           OR e.to_concept_id = ANY(${frontier}::bigint[]))
         AND e.edge_type = ANY(${edgeTypes}::text[])
-        AND (fc.source_repo IS NULL OR NOT (fc.source_repo = ANY(${PLATFORM_DENY_SOURCES_PARAM}::text[])))
-        AND (tc.source_repo IS NULL OR NOT (tc.source_repo = ANY(${PLATFORM_DENY_SOURCES_PARAM}::text[])))
+        AND (fc.source_repo IS NULL OR fc.source_repo = ANY(${PLATFORM_ALLOWED_SOURCES_PARAM}::text[]))
+        AND (tc.source_repo IS NULL OR tc.source_repo = ANY(${PLATFORM_ALLOWED_SOURCES_PARAM}::text[]))
         ${opts.include_inactive ? sql`` : sql`AND fc.status = 'active' AND tc.status = 'active'`}
     ` as Array<{
       edge_id: number;
@@ -2668,7 +2675,7 @@ async function expandArtifact(
     FROM ${sql.unsafe(conceptsTable)}
     WHERE code = ANY(${seedCodes}::text[])
       AND node_type = 'artifact'
-      AND (source_repo IS NULL OR NOT (source_repo = ANY(${PLATFORM_DENY_SOURCES_PARAM}::text[])))
+      AND (source_repo IS NULL OR source_repo = ANY(${PLATFORM_ALLOWED_SOURCES_PARAM}::text[]))
   ` as Array<{ id: number; code: string | null; name: string; level: string; domain: string | null; node_type: string }>;
 
   const seedIds = seedRows.map((r) => r.id);
@@ -2698,8 +2705,8 @@ async function expandArtifact(
       WHERE e.from_concept_id = ANY(${frontier}::bigint[])
         AND e.edge_type = ANY(${edgeTypes}::text[])
         AND fc.node_type = 'artifact'
-        AND (fc.source_repo IS NULL OR NOT (fc.source_repo = ANY(${PLATFORM_DENY_SOURCES_PARAM}::text[])))
-        AND (tc.source_repo IS NULL OR NOT (tc.source_repo = ANY(${PLATFORM_DENY_SOURCES_PARAM}::text[])))
+        AND (fc.source_repo IS NULL OR fc.source_repo = ANY(${PLATFORM_ALLOWED_SOURCES_PARAM}::text[]))
+        AND (tc.source_repo IS NULL OR tc.source_repo = ANY(${PLATFORM_ALLOWED_SOURCES_PARAM}::text[]))
     ` as Array<{
       edge_id: number;
       from_concept_id: number;
@@ -2758,7 +2765,7 @@ async function listConcepts(env: Env, afterId: number, limit: number) {
     FROM ${sql.unsafe(conceptsTable)} c
     WHERE c.status = 'active'
       AND c.id > ${afterId}
-      AND (c.source_repo IS NULL OR NOT (c.source_repo = ANY(${PLATFORM_DENY_SOURCES_PARAM}::text[])))
+      AND (c.source_repo IS NULL OR c.source_repo = ANY(${PLATFORM_ALLOWED_SOURCES_PARAM}::text[]))
     ORDER BY c.id
     LIMIT ${limit + 1}
   ` as ConceptListSqlRow[];
@@ -2780,7 +2787,7 @@ async function getGraphStats(env: Env) {
           (name_en IS NOT NULL
             AND btrim(name_en, ${NAME_EN_BLANK_CHARS}) <> ''
             AND name_en_status = ${NAME_EN_PUBLISHABLE_STATUS}) AS publishable,
-          (source_repo = ANY(${PLATFORM_DENY_SOURCES_PARAM}::text[])) AS hidden
+          (source_repo IS NOT NULL AND NOT (source_repo = ANY(${PLATFORM_ALLOWED_SOURCES_PARAM}::text[]))) AS hidden
         FROM ${sql.unsafe(conceptsTable)}
         WHERE status = 'active'
       )
@@ -2816,7 +2823,7 @@ async function getGraphStats(env: Env) {
       LEFT JOIN ${sql.unsafe(conceptEdgesTable)} e1 ON e1.from_concept_id = c.id
       LEFT JOIN ${sql.unsafe(conceptEdgesTable)} e2 ON e2.to_concept_id = c.id
       WHERE c.status = 'active' AND e1.id IS NULL AND e2.id IS NULL
-        AND (c.source_repo IS NULL OR NOT (c.source_repo = ANY(${PLATFORM_DENY_SOURCES_PARAM}::text[])))
+        AND (c.source_repo IS NULL OR c.source_repo = ANY(${PLATFORM_ALLOWED_SOURCES_PARAM}::text[]))
       LIMIT 20
     `;
 
@@ -2830,8 +2837,8 @@ async function getGraphStats(env: Env) {
       JOIN ${sql.unsafe(conceptsTable)} c2 ON c2.id = e.to_concept_id
       WHERE e.edge_type = 'specializes'
         AND e.weight_source = 'embedding'
-        AND (c1.source_repo IS NULL OR NOT (c1.source_repo = ANY(${PLATFORM_DENY_SOURCES_PARAM}::text[])))
-        AND (c2.source_repo IS NULL OR NOT (c2.source_repo = ANY(${PLATFORM_DENY_SOURCES_PARAM}::text[])))
+        AND (c1.source_repo IS NULL OR c1.source_repo = ANY(${PLATFORM_ALLOWED_SOURCES_PARAM}::text[]))
+        AND (c2.source_repo IS NULL OR c2.source_repo = ANY(${PLATFORM_ALLOWED_SOURCES_PARAM}::text[]))
         AND e.weight < 0.8
       LIMIT 20
     `;
@@ -2841,7 +2848,7 @@ async function getGraphStats(env: Env) {
       FROM ${sql.unsafe(conceptsTable)} c
       LEFT JOIN ${sql.unsafe(conceptEdgesTable)} e ON e.from_concept_id = c.id OR e.to_concept_id = c.id
       WHERE c.status = 'active'
-        AND (c.source_repo IS NULL OR NOT (c.source_repo = ANY(${PLATFORM_DENY_SOURCES_PARAM}::text[])))
+        AND (c.source_repo IS NULL OR c.source_repo = ANY(${PLATFORM_ALLOWED_SOURCES_PARAM}::text[]))
       GROUP BY c.id, c.code, c.name
       ORDER BY connections DESC
       LIMIT 10
@@ -2909,7 +2916,7 @@ async function getLearnerProgress(env: Env, userId: string, domain: string | und
       JOIN ${sql.unsafe(conceptsTable)} c ON c.id = lm.concept_id
       WHERE lm.user_id = ${userId}
         AND (${domain}::text IS NULL OR c.domain = ${domain})
-        AND (c.source_repo IS NULL OR NOT (c.source_repo = ANY(${PLATFORM_DENY_SOURCES_PARAM}::text[])))
+        AND (c.source_repo IS NULL OR c.source_repo = ANY(${PLATFORM_ALLOWED_SOURCES_PARAM}::text[]))
       ORDER BY lm.mastery DESC
       LIMIT 10
     `;
@@ -2921,7 +2928,7 @@ async function getLearnerProgress(env: Env, userId: string, domain: string | und
       JOIN ${sql.unsafe(conceptsTable)} c ON c.id = lm.concept_id
       WHERE lm.user_id = ${userId} AND lm.mastery < 0.5 AND lm.attempts >= 1
         AND (${domain}::text IS NULL OR c.domain = ${domain})
-        AND (c.source_repo IS NULL OR NOT (c.source_repo = ANY(${PLATFORM_DENY_SOURCES_PARAM}::text[])))
+        AND (c.source_repo IS NULL OR c.source_repo = ANY(${PLATFORM_ALLOWED_SOURCES_PARAM}::text[]))
       ORDER BY lm.mastery ASC
       LIMIT 10
     `;
@@ -2936,7 +2943,7 @@ async function getLearnerProgress(env: Env, userId: string, domain: string | und
       WHERE c.status = 'active' AND lm.id IS NULL
         AND c.level IN ('guide', 'pack')
         AND (${domain}::text IS NULL OR c.domain = ${domain})
-        AND (c.source_repo IS NULL OR NOT (c.source_repo = ANY(${PLATFORM_DENY_SOURCES_PARAM}::text[])))
+        AND (c.source_repo IS NULL OR c.source_repo = ANY(${PLATFORM_ALLOWED_SOURCES_PARAM}::text[]))
       GROUP BY c.id, c.code, c.name, c.level, c.domain
       ORDER BY connections DESC
       LIMIT 5

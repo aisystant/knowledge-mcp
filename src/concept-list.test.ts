@@ -4,7 +4,7 @@
  */
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { handleMcpRequest, PLATFORM_DENY_SOURCES } from "./index.js";
+import { handleMcpRequest, PLATFORM_ALLOWED_SOURCES } from "./index.js";
 import type { Env } from "./index.js";
 import { NAME_EN_PUBLISHABLE_RULES_VERSION } from "./name-en-publishable.js";
 import { buildConceptListPage, parseAfterId, parseLimit } from "./concept-list.js";
@@ -141,11 +141,11 @@ describe("the page", () => {
     expect(select?.values[select.values.length - 1]).toBe(4);
   });
 
-  it("applies the closed-source deny-list in the query", async () => {
+  it("applies the platform allow-list in the query", async () => {
     await call({}, asService());
     const select = calls.find((c) => c.text.includes("ORDER BY c.id"));
     expect(select?.text).toContain("c.source_repo = ANY(?::text[])");
-    expect(select?.values).toContainEqual([...PLATFORM_DENY_SOURCES]);
+    expect(select?.values).toContainEqual([...PLATFORM_ALLOWED_SOURCES]);
   });
 
   it("turns a bigint id from the driver into a number", () => {
