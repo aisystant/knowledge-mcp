@@ -10,7 +10,7 @@ vi.mock("./rls.js", () => ({
   withUserContext: async (_dsn: string, _account: string, fn: (sql: unknown) => Promise<unknown>) => {
     const sql = Object.assign(async (parts: TemplateStringsArray, ...values: unknown[]) => {
       mocks.queries.push(parts.map((part, index) => part + String(values[index] ?? "")).join(""));
-      return [{ id: 10, filename: "fixture.md", source: "fixture", content: "Example",
+      return [{ id: 10, filename: "fixture.md", source: "FPF", content: "Example",
         source_type: "pack", score: 1, indexed_content_hash: "a".repeat(64) }];
     }, { unsafe: (value: string) => value });
     return fn(sql);

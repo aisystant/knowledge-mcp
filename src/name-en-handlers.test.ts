@@ -241,7 +241,7 @@ describe("graph_stats", () => {
     expect(got.name_en_publishable_count - got.name_en_publishable_hidden_count).toBe(3218);
     const count = calls.find((call) => call.text.includes("name_en_publishable_count"));
     expect(count?.text).toContain("source_repo = ANY(?::text[])");
-    expect(count?.values.some((v) => Array.isArray(v) && v.includes("PACK-verification") && v.includes("PACK-agent-rules"))).toBe(true);
+    expect(count?.values.some((v) => Array.isArray(v) && v.includes("FPF") && !v.includes("PACK-verification"))).toBe(true);
   });
 
   it("counts with the same blank characters and status that nameEnFields uses", async () => {
