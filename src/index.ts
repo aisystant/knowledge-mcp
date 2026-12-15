@@ -84,6 +84,7 @@ import {
   connectSource,
   disconnectSource,
   purgeSource,
+  listOwnedSourceNames,
   personalDb,
   personalGetDocumentLive,
   personalListDirectoryLive,
@@ -3602,7 +3603,7 @@ export const PRIVATE_TOOLS = [
   },
   {
     name: "purge_source",
-    description: "GDPR hard delete: полностью удалить все данные репозитория из личной базы знаний (documents, reindex_jobs, запись user_source). Необратимо. Для мягкого отключения с сохранением данных используй disconnect_source.",
+    description: "GDPR hard delete: удалить из личной базы знаний индекс репозитория: документы вместе с векторами поиска (documents), статусы файлов, задачи индексации (reindex_jobs) и запись об источнике (user_source). Необратимо. Работает и для отключённого (неактивного) репозитория: так удаляют данные после disconnect_source или после потери доступа GitHub App. Файлы в самом GitHub не меняются. Другие записи об источнике (ящик заметок, места приёма записей, права агентов) эта команда не трогает. Ответ status=purged приходит только после повторной проверки, что в перечисленных таблицах (поле verified_tables) ничего не осталось; status=partial с полем remaining означает, что удалено не всё: повтори вызов, он дочистит остаток. Для мягкого отключения с сохранением данных используй disconnect_source.",
     inputSchema: {
       type: "object",
       properties: {
@@ -3955,11 +3956,23 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
 
           if (canonicalToolName) {
             try {
+              // purge_source must reach sources that are already inactive (disconnected, or the
+              // GitHub App lost access): they still hold the person's data. Ownership is by
+              // user_id, so the list never contains another person's source. Every other tool
+              // keeps the active-only list.
+              // The handlers below trim `source`; the scope check must judge the same value.
+              const scopedArgs = (toolName === "purge_source" || toolName === "disconnect_source")
+                && typeof args.source === "string"
+                ? { ...args, source: args.source.trim() }
+                : args;
+              const authorizedSources = toolName === "purge_source" && typeof scopedArgs.source === "string" && scopedArgs.source !== ""
+                ? await listOwnedSourceNames(env, principal.userId)
+                : ctx.sourceNames;
               await guard.authorize(principal, {
                 toolName: canonicalToolName,
-                args,
+                args: scopedArgs,
                 requestId,
-                activeSources: ctx.sourceNames,
+                activeSources: authorizedSources,
                 indicatorsDatabaseUrl: env.INDICATORS_DATABASE_URL,
                 scopeGuardMode: env.SCOPE_GUARD_MODE,
                 policy: toolName === "delete" ? "required" : "configured",
@@ -4258,10 +4271,11 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
               return toolError(id, "Error: confirm must be true — это необратимое удаление всех данных репозитория.", "validation");
             }
             const purgeResult = await purgeSource(env, principal.userId, source);
-            // purgeSource's only error path is status:"not_found" (no such source for this
-            // user) — a not_found condition, not an upstream failure.
+            // "not_found": no such source for this user. "partial": the delete ran but the
+            // re-count still found rows, so it is not reported as success (DP.SC.210).
+            const purgeErrorCode = purgeResult.status === "partial" ? "upstream" : "not_found";
             return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(purgeResult, null, 2) }],
-              ...(purgeResult.error ? { isError: true, error_code: "not_found" } : {}) } };
+              ...(purgeResult.error ? { isError: true, error_code: purgeErrorCode } : {}) } };
           }
 
           // Defensive: every name in PRIVATE_TOOL_NAMES must have a dispatch branch above —

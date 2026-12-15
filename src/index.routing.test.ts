@@ -103,6 +103,7 @@ vi.mock("./layers/personal.js", () => ({
   connectSource: vi.fn(),
   disconnectSource: vi.fn(),
   purgeSource: vi.fn(),
+  listOwnedSourceNames: vi.fn().mockResolvedValue([]),
   writeToGitHub: vi.fn(),
   appendToGitHub: vi.fn(),
   strReplaceInGitHub: vi.fn(),
@@ -131,7 +132,7 @@ vi.mock("./layers/private.js", async (importOriginal) => {
 });
 
 const { handleMcpRequest, TOOLS, default: worker } = await import("./index.js");
-const { AmbiguousSourceError, resolveUserContext, personalSearchDocuments, personalGetDocument, personalGetDocumentWithSha, personalGetDocumentHistory, personalGetDocumentLive, personalListDirectoryLive, personalListSources, personalListDocuments, personalListPath, writeToGitHub, appendToGitHub, strReplaceInGitHub, deleteFromGitHub, disconnectSource, purgeSource } = await import("./layers/personal.js");
+const { AmbiguousSourceError, resolveUserContext, personalSearchDocuments, personalGetDocument, personalGetDocumentWithSha, personalGetDocumentHistory, personalGetDocumentLive, personalListDirectoryLive, personalListSources, personalListDocuments, personalListPath, writeToGitHub, appendToGitHub, strReplaceInGitHub, deleteFromGitHub, disconnectSource, purgeSource, listOwnedSourceNames } = await import("./layers/personal.js");
 
 const ENV = {
   KNOWLEDGE_DATABASE_URL: "postgres://fake-public",
@@ -265,6 +266,70 @@ describe("dual-mode routing: private mode reaches the personal layer, never the 
       const response = await callTool("purge_source", { source: "DS-my-strategy", confirm: true }, "private");
       expect((response.result as { isError?: boolean; error_code?: string }).isError).toBe(true);
       expect((response.result as { error_code?: string }).error_code).toBe("not_found");
+    });
+
+    // WP-554 (2026-12-15): a person restricted the GitHub App to one repository; the other five
+    // sources became inactive and purge_source was denied "source not allowed for peer-pilot helper"
+    // because the check used the active-only list.
+    it("authorizes purge_source against every owned source, including inactive ones", async () => {
+      const authorize = vi.spyOn(FakeJwtScopeGuard.prototype, "authorize");
+      vi.mocked(resolveUserContext).mockResolvedValueOnce({
+        userId: "user-private-1", sources: [], sourceNames: ["MIM"],
+      });
+      vi.mocked(listOwnedSourceNames).mockResolvedValueOnce(["MIM", "itikuyig"]);
+      vi.mocked(purgeSource).mockResolvedValueOnce({
+        source: "itikuyig", status: "purged", documents_deleted: 361, jobs_deleted: 20,
+        verified_tables: ["documents", "file_index_status", "reindex_jobs", "user_sources"],
+      });
+      const response = await callTool("purge_source", { source: "itikuyig", confirm: true }, "private");
+      expect(listOwnedSourceNames).toHaveBeenCalledWith(expect.anything(), "user-private-1");
+      expect(authorize).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+        toolName: "personal_write",
+        activeSources: ["MIM", "itikuyig"],
+        requiresPath: false,
+      }));
+      expect((response.result as { isError?: boolean }).isError).toBeUndefined();
+    });
+
+    it("keeps the active-only source list for every other write tool", async () => {
+      const authorize = vi.spyOn(FakeJwtScopeGuard.prototype, "authorize");
+      vi.mocked(resolveUserContext).mockResolvedValueOnce({
+        userId: "user-private-1", sources: [], sourceNames: ["MIM"],
+      });
+      vi.mocked(disconnectSource).mockResolvedValueOnce({ source: "MIM", status: "disconnected", documents_kept: 1 });
+      await callTool("disconnect_source", { source: "MIM" }, "private");
+      expect(listOwnedSourceNames).not.toHaveBeenCalled();
+      expect(authorize).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ activeSources: ["MIM"] }));
+    });
+
+    it("judges the same trimmed source the handler acts on, and skips the owned-source lookup when none is given", async () => {
+      const authorize = vi.spyOn(FakeJwtScopeGuard.prototype, "authorize");
+      vi.mocked(listOwnedSourceNames).mockResolvedValueOnce(["itikuyig"]);
+      vi.mocked(purgeSource).mockResolvedValueOnce({
+        source: "itikuyig", status: "purged", documents_deleted: 1, jobs_deleted: 0,
+      });
+      await callTool("purge_source", { source: "  itikuyig  ", confirm: true }, "private");
+      expect(authorize).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+        args: expect.objectContaining({ source: "itikuyig" }),
+      }));
+      expect(purgeSource).toHaveBeenCalledWith(expect.anything(), "user-private-1", "itikuyig");
+
+      vi.mocked(listOwnedSourceNames).mockClear();
+      const missing = await callTool("purge_source", { confirm: true }, "private");
+      expect(listOwnedSourceNames).not.toHaveBeenCalled();
+      expect((missing.result as { error_code?: string }).error_code).toBe("validation");
+    });
+
+    it("reports a partial purge as an error, not as success", async () => {
+      vi.mocked(purgeSource).mockResolvedValueOnce({
+        source: "itikuyig", status: "partial", documents_deleted: 361, jobs_deleted: 20,
+        remaining: { documents: 3 }, error: "Удалено не полностью: осталось {\"documents\":3}.",
+      });
+      const response = await callTool("purge_source", { source: "itikuyig", confirm: true }, "private");
+      const result = response.result as { isError?: boolean; error_code?: string; content: [{ text: string }] };
+      expect(result.isError).toBe(true);
+      expect(result.error_code).toBe("upstream");
+      expect(JSON.parse(result.content[0].text)).toMatchObject({ status: "partial", remaining: { documents: 3 } });
     });
   });
 

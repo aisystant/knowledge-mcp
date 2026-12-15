@@ -368,6 +368,33 @@ describe("checkBridgeWriteScope: requiresPath=false (disconnect_source/purge_sou
     expect(r.reason).toBe("source_not_allowed");
   });
 
+  // WP-554 (2026-12-15): the caller of purge now passes every source the user owns. An inactive
+  // own source passes; a source the user does not own is still denied, whatever the list holds.
+  it("inactive own source passes when the caller lists owned sources, a foreign one is still denied", async () => {
+    const ownedIncludingInactive = ["MIM", "itikuyig"];
+    const own = await checkBridgeWriteScope({
+      ...base, agentId: undefined, source: "itikuyig", path: undefined,
+      requiresPath: false, activeSources: ownedIncludingInactive, indicatorsSql: makeSelfHealSql().sql,
+    });
+    expect(own.allow).toBe(true);
+
+    const foreign = await checkBridgeWriteScope({
+      ...base, agentId: undefined, source: "someone-elses-repo", path: undefined,
+      requiresPath: false, activeSources: ownedIncludingInactive, indicatorsSql: makeSql([]),
+    });
+    expect(foreign.allow).toBe(false);
+    expect(foreign.reason).toBe("source_not_allowed");
+  });
+
+  it("with the active-only list the inactive own source is denied: the 2026-12-15 failure", async () => {
+    const r = await checkBridgeWriteScope({
+      ...base, agentId: undefined, source: "itikuyig", path: undefined,
+      requiresPath: false, activeSources: ["MIM"], indicatorsSql: makeSql([]),
+    });
+    expect(r.allow).toBe(false);
+    expect(r.reason).toBe("source_not_allowed");
+  });
+
   it("requiresPath defaults to true — write/delete unaffected, still deny on missing path", async () => {
     const r = await checkBridgeWriteScope({ ...base, agentId: undefined, path: undefined, indicatorsSql: makeSql([]) });
     expect(r.reason).toBe("path_not_allowed");
