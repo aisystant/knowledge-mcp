@@ -22,7 +22,7 @@
  * Usage:
  *   npx tsx scripts/ingest.ts --source PACK-digital-platform --type pack --path ~/IWE/PACK-digital-platform/pack
  *   npx tsx scripts/ingest.ts --config scripts/sources.json   # bulk ingest from config
- *   (single-source mode takes the same switches as flags: --exclude-drafts --prune-missing --prune-max-ratio 0.2 --dry-run)
+ *   (single-source mode takes the same switches as flags: --exclude <pattern> (repeatable) --exclude-drafts --prune-missing --prune-max-ratio 0.2 --dry-run)
  *
  * Environment variables (or .dev.vars file):
  *   DATABASE_URL — Neon PostgreSQL connection string (knowledge DB)
@@ -669,6 +669,23 @@ export async function ingestSource(
 
 // --- CLI ---
 
+// Every `--exclude <pattern>` in single-source mode, in order. selective-reindex.sh runs one source
+// at a time through this mode, so without the flag the nightly path ignored a source's exclude list
+// (WP-581, 2026-12-15: the template indexed its docs/ twice).
+export function parseExcludeArgs(args: string[]): string[] {
+  const patterns: string[] = [];
+  args.forEach((arg, i) => {
+    if (arg !== "--exclude") return;
+    const value = args[i + 1];
+    if (value === undefined || value.startsWith("--")) {
+      console.error("--exclude expects a pattern");
+      process.exit(1);
+    }
+    patterns.push(value);
+  });
+  return patterns;
+}
+
 function parsePruneMaxRatio(args: string[]): number | undefined {
   const idx = args.indexOf("--prune-max-ratio");
   if (idx === -1) return undefined;
@@ -746,6 +763,7 @@ async function main() {
     const uidIdx = args.indexOf("--user-id");
     const userId: string | undefined = uidIdx !== -1 ? args[uidIdx + 1] : undefined;
 
+    const exclude = parseExcludeArgs(args);
     const config: SourceConfig = {
       source: args[sourceIdx + 1],
       source_type: args[typeIdx + 1] as "pack" | "guides" | "ds",
@@ -753,6 +771,7 @@ async function main() {
       user_id: userId,
       source_class: args[classIdx + 1] as SourceClass,
       source_owner: args[ownerIdx + 1],
+      ...(exclude.length > 0 ? { exclude } : {}),
       ...(args.includes("--exclude-drafts") ? { exclude_drafts: true } : {}),
       ...(args.includes("--prune-missing") ? { prune_missing: true } : {}),
     };

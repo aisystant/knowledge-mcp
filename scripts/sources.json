@@ -172,5 +172,19 @@
     "exclude": [],
     "source_class": "methodology",
     "source_owner": "platform"
+  },
+  {
+    "source": "FMT-exocortex-template",
+    "source_type": "guides",
+    "path": "~/IWE/IWE-index",
+    "exclude": [
+      "node_modules/",
+      ".git/",
+      "docs/",
+      "images/",
+      "assets/"
+    ],
+    "source_class": "methodology",
+    "source_owner": "platform"
   }
 ]
