@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
-import { ingestSource, contentHash, chunkLargeFile, validateSourceConfigs, SERVER_OWNED_SOURCES, draftReason, type SourceConfig } from "./ingest.js";
+import { ingestSource, contentHash, chunkLargeFile, validateSourceConfigs, SERVER_OWNED_SOURCES, draftReason, parseExcludeArgs, type SourceConfig } from "./ingest.js";
 
 type MockQuery = { text: string; type: "select" | "delete" | "insert" | "lock" };
 
@@ -448,5 +448,16 @@ describe("ingestSource — prune_missing (WP-596 Ф10 п.5)", () => {
     expect(pruneDelete(allQueries, "normal.md")).toHaveLength(0);
     // the only RETURNING delete is the draft purge of draft-status.md
     expect(returningDeletes(allQueries)).toHaveLength(1);
+  });
+});
+
+describe("parseExcludeArgs (single-source mode, WP-581)", () => {
+  it("collects every --exclude pattern in order", () => {
+    const args = ["--source", "X", "--exclude", "docs/", "--path", "/p", "--exclude", "assets/"];
+    expect(parseExcludeArgs(args)).toEqual(["docs/", "assets/"]);
+  });
+
+  it("returns an empty list when no --exclude is given", () => {
+    expect(parseExcludeArgs(["--source", "X", "--path", "/p"])).toEqual([]);
   });
 });

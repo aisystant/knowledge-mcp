@@ -73,7 +73,10 @@ for name in requested:
         # would index drafts back. "1"/"0" keeps the field non-empty (read splits on tabs).
         drafts = "1" if s.get("exclude_drafts") else "0"
         prune = "1" if s.get("prune_missing") else "0"
-        print(f"{s['source']}\t{s['source_type']}\t{path}\t{s.get('user_id') or '-'}\t{s['source_class']}\t{s['source_owner']}\t{drafts}\t{prune}")
+        # WP-581: the exclude list travels too ("|"-joined, "-" for none), or the nightly path
+        # indexes what the source config leaves out.
+        exclude = "|".join(s.get("exclude") or []) or "-"
+        print(f"{s['source']}\t{s['source_type']}\t{path}\t{s.get('user_id') or '-'}\t{s['source_class']}\t{s['source_owner']}\t{drafts}\t{prune}\t{exclude}")
     else:
         print(f"ERROR\t{name}\tnot found in sources.json", file=sys.stderr)
         sys.exit(1)
@@ -87,7 +90,7 @@ PYEOF
 cd "$MCP_DIR"
 
 FAILED_SOURCES=()
-while IFS=$'\t' read -r SOURCE SOURCE_TYPE SOURCE_PATH USER_ID SOURCE_CLASS SOURCE_OWNER EXCLUDE_DRAFTS PRUNE_MISSING; do
+while IFS=$'\t' read -r SOURCE SOURCE_TYPE SOURCE_PATH USER_ID SOURCE_CLASS SOURCE_OWNER EXCLUDE_DRAFTS PRUNE_MISSING EXCLUDE_LIST; do
     log "→ Indexing: $SOURCE ($SOURCE_TYPE) from $SOURCE_PATH"
 
     # An empty field would collapse under IFS=tab (tab is whitespace for `read`) and shift every
@@ -99,6 +102,10 @@ while IFS=$'\t' read -r SOURCE SOURCE_TYPE SOURCE_PATH USER_ID SOURCE_CLASS SOUR
     SWITCH_ARGS=()
     [ "$EXCLUDE_DRAFTS" = "1" ] && SWITCH_ARGS+=(--exclude-drafts)
     [ "$PRUNE_MISSING" = "1" ] && SWITCH_ARGS+=(--prune-missing)
+    if [ "$EXCLUDE_LIST" != "-" ]; then
+        IFS='|' read -r -a EXCLUDE_PATTERNS <<< "$EXCLUDE_LIST"
+        for PATTERN in "${EXCLUDE_PATTERNS[@]}"; do SWITCH_ARGS+=(--exclude "$PATTERN"); done
+    fi
 
     # `set -u` (line 12) makes a bare "${UID_ARGS[@]}" on a genuinely empty
     # array an unbound-variable error in bash — the L2 (platform) case, which
