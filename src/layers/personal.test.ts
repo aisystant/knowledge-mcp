@@ -67,6 +67,7 @@ import {
   personalGetDocumentHistory,
   disconnectSource,
   purgeSource,
+  listOwnedSourceNames,
   INDEXING_ASYNC_NOTICE,
   joinAppendedContent,
   appendToGitHub,
@@ -2554,15 +2555,123 @@ describe("purgeSource", () => {
     queryQueue.push([]); // DELETE file_index_status
     queryQueue.push([{ cnt: 2 }]); // reindex_jobs DELETE...RETURNING count
     queryQueue.push([]); // final DELETE user_sources
+    queryQueue.push([{ documents: 0, file_index_status: 0, reindex_jobs: 0, user_sources: 0 }]); // re-count after delete
     const result = await purgeSource(ENV, "user-1", "DS-my-strategy");
     expect(result.status).toBe("purged");
     expect(result.documents_deleted).toBe(7);
     expect(result.jobs_deleted).toBe(2);
+    expect(result.verified_tables).toEqual(["documents", "file_index_status", "reindex_jobs", "user_sources"]);
+    expect(result.remaining).toBeUndefined();
+    expect(result.error).toBeUndefined();
     const statements = sqlCalls.map(([template]) => (template as TemplateStringsArray).join(" "));
     expect(statements.findIndex(text => text.includes("FOR UPDATE")))
       .toBeLessThan(statements.findIndex(text => text.includes("DELETE FROM")));
     expect(sqlCalls.some(([template, ...values]) => (template as TemplateStringsArray).join(" ").includes("DELETE FROM")
       && values.some(value => String(value).includes("file_index_status")))).toBe(true);
+  });
+
+  it("purges a source that is already inactive: the delete does not depend on the active flag", async () => {
+    queryQueue.push([{ id: 21, source: "itikuyig" }]); // sourceRows — row exists, active=false is irrelevant
+    queryQueue.push([{ source: "itikuyig" }]);
+    queryQueue.push([{ cnt: 361 }]);
+    queryQueue.push([]);
+    queryQueue.push([{ cnt: 20 }]);
+    queryQueue.push([]);
+    queryQueue.push([{ documents: 0, file_index_status: 0, reindex_jobs: 0, user_sources: 0 }]);
+    const result = await purgeSource(ENV, "user-1", "itikuyig");
+    expect(result.status).toBe("purged");
+    expect(result.documents_deleted).toBe(361);
+    const allSql = sqlCalls.map(([template]) => (template as TemplateStringsArray).join(" ")).join("\n");
+    expect(allSql).not.toMatch(/active\s*=\s*true/i);
+  });
+
+  it("reports partial, never purged, when the re-count still finds rows", async () => {
+    queryQueue.push([{ id: 17, source: "DS-my-strategy" }]);
+    queryQueue.push([{ source: "DS-my-strategy" }]);
+    queryQueue.push([{ cnt: 7 }]);
+    queryQueue.push([]);
+    queryQueue.push([{ cnt: 2 }]);
+    queryQueue.push([]);
+    queryQueue.push([{ documents: 3, file_index_status: 0, reindex_jobs: 1, user_sources: 0 }]);
+    const result = await purgeSource(ENV, "user-1", "DS-my-strategy");
+    expect(result.status).toBe("partial");
+    expect(result.remaining).toEqual({ documents: 3, reindex_jobs: 1 });
+    expect(result.error).toContain("Удалено не полностью");
+  });
+
+  it("fails closed: an empty re-count result is not reported as purged", async () => {
+    queryQueue.push([{ id: 17, source: "DS-my-strategy" }]);
+    queryQueue.push([{ source: "DS-my-strategy" }]);
+    queryQueue.push([{ cnt: 7 }]);
+    queryQueue.push([]);
+    queryQueue.push([{ cnt: 2 }]);
+    queryQueue.push([]);
+    queryQueue.push([]); // the re-count returned no row at all
+    const result = await purgeSource(ENV, "user-1", "DS-my-strategy");
+    expect(result.status).toBe("partial");
+    expect(Object.keys(result.remaining ?? {}).sort()).toEqual(["documents", "file_index_status", "reindex_jobs", "user_sources"]);
+  });
+
+  it("a re-count that throws after the commit is partial with unknown counts, not a crash and not purged", async () => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    queryQueue.push([{ id: 17, source: "DS-my-strategy" }]);
+    queryQueue.push([{ source: "DS-my-strategy" }]);
+    queryQueue.push([{ cnt: 7 }]);
+    queryQueue.push([]);
+    queryQueue.push([{ cnt: 2 }]);
+    queryQueue.push([]);
+    queryQueue.push(new Error("connection reset")); // the re-count itself fails
+    const result = await purgeSource(ENV, "user-1", "DS-my-strategy");
+    logged.mockRestore();
+    expect(result.status).toBe("partial");
+    expect(result.documents_deleted).toBe(7);
+    expect(Object.values(result.remaining ?? {})).toEqual([-1, -1, -1, -1]);
+    expect(result.error).toContain("проверить результат не удалось");
+  });
+
+  it("deletes leftover index rows even when the source row is already gone (retry after a partial purge)", async () => {
+    queryQueue.push([]); // no user_sources row
+    queryQueue.push([{ n: 3 }]); // but 3 index rows still carry this source name
+    queryQueue.push([{ cnt: 3 }]); // documents DELETE...RETURNING count (no fence statement this time)
+    queryQueue.push([]); // file_index_status
+    queryQueue.push([{ cnt: 0 }]); // reindex_jobs
+    queryQueue.push([]); // user_sources DELETE (nothing to delete)
+    queryQueue.push([{ documents: 0, file_index_status: 0, reindex_jobs: 0, user_sources: 0 }]);
+    const result = await purgeSource(ENV, "user-1", "DS-my-strategy");
+    expect(result.status).toBe("purged");
+    expect(result.documents_deleted).toBe(3);
+    const statements = sqlCalls.map(([template]) => (template as TemplateStringsArray).join(" "));
+    expect(statements.some(text => text.includes("FOR UPDATE"))).toBe(false);
+    expect(statements.some(text => text.includes("DELETE FROM"))).toBe(true);
+  });
+
+  it("counts the team subscription row too for a team source", async () => {
+    queryQueue.push([{ id: 5, source: "org/repo" }]);
+    queryQueue.push([{ source: "org/repo" }]);
+    queryQueue.push([{ cnt: 1 }]);
+    queryQueue.push([]);
+    queryQueue.push([{ cnt: 0 }]);
+    queryQueue.push([]);
+    queryQueue.push([]); // team subscription DELETE
+    queryQueue.push([{ documents: 0, file_index_status: 0, reindex_jobs: 0, user_sources: 0 }]);
+    queryQueue.push([{ n: 1 }]); // a subscription row is still there
+    const result = await purgeSource({ ...ENV, GITHUB_TEAM_REPOS_ENABLED: true }, "user-1", "org/repo");
+    expect(result.status).toBe("partial");
+    expect(result.remaining).toEqual({ github_team_reindex_subscriptions: 1 });
+    expect(result.verified_tables).toContain("github_team_reindex_subscriptions");
+  });
+});
+
+describe("listOwnedSourceNames", () => {
+  it("returns every source name the user owns or still has index rows under, always bound to the user", async () => {
+    queryQueue.push([{ source: "DS-strategy" }, { source: "MIM" }, { source: "itikuyig" }]);
+    const names = await listOwnedSourceNames(ENV, "user-1");
+    expect(names).toEqual(["DS-strategy", "MIM", "itikuyig"]);
+    const [template, ...values] = sqlCalls[0];
+    const text = (template as TemplateStringsArray).join(" ");
+    expect(text).not.toMatch(/active/i);
+    expect(text.match(/WHERE user_id = /g)).toHaveLength(4); // user_sources + documents + status + jobs
+    expect(values.filter(value => value === "user-1")).toHaveLength(4);
   });
 });
 

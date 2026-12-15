@@ -2991,18 +2991,54 @@ export async function disconnectSource(
   return { source, status: "disconnected", documents_kept: (docRows[0].cnt as number) ?? 0 };
 }
 
+/** Index tables purgeSource deletes from and then re-counts to prove the deletion (WP-554). */
+export const PURGE_VERIFIED_TABLES = ["documents", "file_index_status", "reindex_jobs", "user_sources"] as const;
+const TEAM_SUBSCRIPTIONS_TABLE = "github_team_reindex_subscriptions";
+
 export interface PurgeResult {
   source: string;
-  status: "purged" | "not_found";
+  // "partial": the delete ran but the follow-up count still found rows (or could not run) — never
+  // reported as purged.
+  status: "purged" | "partial" | "not_found";
   documents_deleted: number;
   jobs_deleted: number;
+  /** Tables re-counted after the delete; present whenever the delete ran. */
+  verified_tables?: readonly string[];
+  /** Rows still found per table after the delete; -1 = the count could not be taken. Only for "partial". */
+  remaining?: Record<string, number>;
   error?: string;
 }
 
 /**
- * GDPR hard delete: removes documents, reindex_jobs, and the user_sources row for a
- * source. Irreversible — caller (dispatcher) must require an explicit confirm=true.
- * Faithful port of personal-knowledge-mcp/src/index.ts:2868 purgeSource.
+ * Every source name the user owns, active or not, plus names under which index rows are still
+ * stored for the user without a source row (what a partial purge leaves behind). Source-scoped
+ * admin operations on the user's own data (purge) must be authorized against this list: a source
+ * the user disconnected, or one the GitHub App lost access to, is inactive but still holds their
+ * data, and the active-only list from resolveUserContext made it impossible to delete
+ * (WP-554, 2026-12-15). Every branch is bound to user_id.
+ */
+export async function listOwnedSourceNames(env: PersonalEnv, userId: string): Promise<string[]> {
+  const sql = personalDb(env);
+  const schema = getKnowledgeSchema(env);
+  const rows = await sql`
+    SELECT source FROM ${sql.unsafe(KNOWLEDGE_TABLES.user_sources(schema))} WHERE user_id = ${userId}
+    UNION SELECT source FROM ${sql.unsafe(KNOWLEDGE_TABLES.documents(schema))} WHERE user_id = ${userId}
+    UNION SELECT source FROM ${sql.unsafe(KNOWLEDGE_TABLES.file_index_status(schema))} WHERE user_id = ${userId}
+    UNION SELECT source FROM ${sql.unsafe(KNOWLEDGE_TABLES.reindex_jobs(schema))} WHERE user_id = ${userId}
+    ORDER BY source
+  `;
+  return rows.map(row => row.source as string);
+}
+
+/**
+ * GDPR hard delete of the INDEX data of one source: documents (each row carries its embedding),
+ * file_index_status, reindex_jobs and the user_sources row (plus the team subscription row for a
+ * team source). Then re-counts those tables and reports "purged" only when nothing is left;
+ * otherwise "partial" with the per-table remainder (DP.SC.210: "deleted" is claimed only after a
+ * check). It does NOT touch other per-source records (notes inbox, intake destinations, agent
+ * scopes): that is tracked in WP-554 (Ф9). Irreversible — the dispatcher requires confirm=true.
+ * When the source row is already gone but index rows remain under its name (a partial purge),
+ * they are deleted too, so a retry always converges. Port of personal-knowledge-mcp purgeSource.
  */
 export async function purgeSource(
   env: PersonalEnv,
@@ -3021,15 +3057,28 @@ export async function purgeSource(
     WHERE user_id = ${userId} AND source = ${source}
     LIMIT 1
   `;
-  if (sourceRows.length === 0) {
-    return { source, status: "not_found", documents_deleted: 0, jobs_deleted: 0,
-      error: `Source '${source}' не найден. Проверь list_sources.` };
+  const hasSourceRow = sourceRows.length > 0;
+  if (!hasSourceRow) {
+    // No source row: either the source never existed, or an earlier purge deleted the row and left
+    // index rows behind (a late index write, a failed re-count). In the second case they must still
+    // be deletable, otherwise the leftovers could never be removed through this tool.
+    const orphans = await sql`
+      SELECT
+        (SELECT COUNT(*)::int FROM ${sql.unsafe(documentsTable)} WHERE user_id = ${userId} AND source = ${source})
+        + (SELECT COUNT(*)::int FROM ${sql.unsafe(statusTable)} WHERE user_id = ${userId} AND source = ${source})
+        + (SELECT COUNT(*)::int FROM ${sql.unsafe(reindexJobsTable)} WHERE user_id = ${userId} AND source = ${source})
+        AS n
+    `;
+    if (!(Number(orphans[0]?.n ?? 0) > 0)) {
+      return { source, status: "not_found", documents_deleted: 0, jobs_deleted: 0,
+        error: `Source '${source}' не найден. Проверь list_sources.` };
+    }
   }
 
   // Same lock order as the indexer/rebind: source, documents, status, jobs.
   // Holding the source row until commit prevents an old queue job from repopulating a purge.
-  const [, docResult, , jobResult] = await sql.transaction([
-    sql`
+  const sourceFence = hasSourceRow
+    ? [sql`
       SELECT 1 / (
         SELECT COUNT(*) FROM (
           SELECT id FROM ${sql.unsafe(userSourcesTable)}
@@ -3037,7 +3086,11 @@ export async function purgeSource(
           FOR UPDATE
         ) AS current_source
       )::int AS source_fence
-    `,
+    `]
+    : [];
+  const teamCleanup = source.includes("/") && teamReposEnabled(env);
+  const results = await sql.transaction([
+    ...sourceFence,
     sql`
       WITH deleted AS (
         DELETE FROM ${sql.unsafe(documentsTable)}
@@ -3056,16 +3109,65 @@ export async function purgeSource(
       SELECT COUNT(*)::int AS cnt FROM deleted
     `,
     sql`DELETE FROM ${sql.unsafe(userSourcesTable)} WHERE user_id = ${userId} AND source = ${source}`,
-    ...(source.includes("/") && teamReposEnabled(env)
+    ...(teamCleanup
       ? [sql`DELETE FROM knowledge.github_team_reindex_subscriptions
                WHERE user_id = ${userId} AND source = ${source}`]
       : []),
   ]);
+  // Results sit after the optional fence statement: [fence?, documents, status, jobs, ...].
+  const docResult = results[sourceFence.length];
+  const jobResult = results[sourceFence.length + 2];
 
-  return {
+  // Re-count after the commit. A count that throws or returns no row leaves every table "not proven
+  // empty" (-1), so the answer is "partial", never a silent "purged".
+  const verifiedTables: string[] = [...PURGE_VERIFIED_TABLES];
+  let counts: Record<string, unknown> | undefined;
+  let teamCount: unknown;
+  try {
+    counts = (await sql`
+      SELECT
+        (SELECT COUNT(*)::int FROM ${sql.unsafe(documentsTable)}
+          WHERE user_id = ${userId} AND source = ${source}) AS documents,
+        (SELECT COUNT(*)::int FROM ${sql.unsafe(statusTable)}
+          WHERE user_id = ${userId} AND source = ${source}) AS file_index_status,
+        (SELECT COUNT(*)::int FROM ${sql.unsafe(reindexJobsTable)}
+          WHERE user_id = ${userId} AND source = ${source}) AS reindex_jobs,
+        (SELECT COUNT(*)::int FROM ${sql.unsafe(userSourcesTable)}
+          WHERE user_id = ${userId} AND source = ${source}) AS user_sources
+    `)[0];
+    if (teamCleanup) {
+      teamCount = (await sql`
+        SELECT COUNT(*)::int AS n FROM knowledge.github_team_reindex_subscriptions
+        WHERE user_id = ${userId} AND source = ${source}
+      `)[0]?.n;
+    }
+  } catch (err) {
+    console.error(JSON.stringify({
+      event: "purge_recount_failed", severity: "error", user_id_prefix: userId.slice(0, 8), source,
+      error: err instanceof Error ? err.message : String(err),
+    }));
+  }
+  if (teamCleanup) verifiedTables.push(TEAM_SUBSCRIPTIONS_TABLE);
+  const remaining: Record<string, number> = {};
+  for (const table of verifiedTables) {
+    const raw = table === TEAM_SUBSCRIPTIONS_TABLE ? teamCount : counts?.[table];
+    const count = Number(raw ?? NaN);
+    if (!(count === 0)) remaining[table] = Number.isFinite(count) ? count : -1;
+  }
+  const result = {
     source,
-    status: "purged",
-    documents_deleted: (docResult[0].cnt as number) ?? 0,
-    jobs_deleted: (jobResult[0].cnt as number) ?? 0,
+    documents_deleted: (docResult?.[0]?.cnt as number) ?? 0,
+    jobs_deleted: (jobResult?.[0]?.cnt as number) ?? 0,
+    verified_tables: verifiedTables,
+  };
+  if (Object.keys(remaining).length === 0) return { ...result, status: "purged" };
+  const unknown = Object.values(remaining).some(count => count < 0);
+  return {
+    ...result,
+    status: "partial",
+    remaining,
+    error: unknown
+      ? "Удаление выполнено, но проверить результат не удалось. Вызови list_sources, затем повтори purge_source: он дочистит остаток."
+      : `Удалено не полностью: после удаления осталось ${JSON.stringify(remaining)}. Если источник не подключали заново, повтори purge_source: он дочистит остаток.`,
   };
 }
