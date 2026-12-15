@@ -127,7 +127,7 @@
   {
     "source": "exocortex-template-docs",
     "source_type": "guides",
-    "path": "~/IWE/FMT-exocortex-template-index/docs",
+    "path": "~/IWE/IWE-index/docs",
     "exclude": [],
     "source_class": "methodology",
     "source_owner": "platform"
@@ -135,7 +135,7 @@
   {
     "source": "FMT-exocortex-template",
     "source_type": "guides",
-    "path": "~/IWE/FMT-exocortex-template-index",
+    "path": "~/IWE/IWE-index",
     "exclude": [
       "node_modules/",
       ".git/",
