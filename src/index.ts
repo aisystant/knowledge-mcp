@@ -63,6 +63,7 @@ import { resolveMode, type McpMode } from "./mode.js";
 import { isToolAllowedInMode, JwtScopeGuard, ScopeDeniedError, PRIVATE_TOOL_NAMES, DUAL_MODE_TOOL_NAMES } from "./layers/private.js";
 import { provisionBridgeScopes } from "./scope.js";
 import { verifyJwtLocally, secretsEqual, extractBearerToken } from "./auth.js";
+import { verifyMcpGatewayAssertion } from "./gateway-assertion.js";
 import { fetchGitHubApi } from "./github-api.js";
 import { planPrune, PRUNE_MAX_RATIO } from "./full-ingest-prune.js";
 import {
@@ -123,6 +124,7 @@ export interface Env extends ObservationEnv, VectorScanEnv {
   /** Neon `health` БД (DB #8) для observability writes (graph_usage_events). Required. */
   HEALTH_DATABASE_URL: string;
   OPENROUTER_API_KEY: string;
+  GATEWAY_JWKS_URL?: string;
   ORY_URL?: string; // e.g. https://auth.system-school.ru/hydra — optional, JWT verification disabled if absent
   REINDEX_SECRET?: string; // Shared secret for /reindex endpoint (set via wrangler secret)
   // WP-7 Ф95: secret github-integration-service sends on every push for the personal
@@ -5320,9 +5322,18 @@ export default {
       // If no Authorization header → fall back to x-user-id for internal/platform requests
       // (e.g. reindexer calls that don't carry a user token).
       let userId: string | undefined;
-      let jwtSubject: string | undefined; // set only by a verified JWT, never by x-user-id
+      let jwtSubject: string | undefined; // Direct Ory proof, required separately by learner tools.
+      const assertion = request.headers.get("X-Gateway-Assertion");
       const authHeader = request.headers.get("Authorization");
-      if (authHeader?.startsWith("Bearer ") && env.ORY_URL) {
+      if (assertion !== null) {
+        const subject = await verifyMcpGatewayAssertion(env.GATEWAY_JWKS_URL, assertion);
+        if (!subject) {
+          return new Response(JSON.stringify({ error: "Unauthorized" }), {
+            status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" },
+          });
+        }
+        userId = subject;
+      } else if (authHeader?.startsWith("Bearer ") && env.ORY_URL) {
         const token = authHeader.slice(7);
         let sub: string | null;
         try {
@@ -5340,7 +5351,7 @@ export default {
         userId = request.headers.get("x-user-id") || undefined;
       }
 
-      const jwtChecked = !!(authHeader?.startsWith("Bearer ") && env.ORY_URL);
+      const jwtChecked = assertion === null && !!(authHeader?.startsWith("Bearer ") && env.ORY_URL);
       let body: McpRequest;
       try {
         body = (await request.json()) as McpRequest;
