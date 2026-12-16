@@ -32,8 +32,9 @@ export const INTAKE_TOOL = {
     "action:'enable' / 'disable' — kind, source, path: only when the person asks to switch a destination on or off; enabling checks " +
     "the platform can write there (the inbox follows the quick-notes inbox, note_inbox: enable that one first). action:'write' — operation_id, " +
     "kind, source, path (exactly as listed), text; the platform checks the destination and screens the text for secrets and personal data " +
-    "before anything is stored (outcome quarantine: nothing saved, tell the person why). An inbox write happens at once; any other destination " +
-    "answers confirmation_required: show the person the text and the destination, and only if they agree repeat the same call with " +
+    "before anything is stored (outcome quarantine: nothing saved, tell the person why). A write usually answers confirmation_required " +
+    "(an inbox write the platform knows was typed by hand in full goes through at once): show the person the text and the destination, " +
+    "and only if they agree repeat the same call with " +
     "action:'confirm'. Never confirm on your own. A repeat with the same operation_id never writes twice; outcome unknown means the write may " +
     "or may not have landed — tell the person to check, do not resend. action:'status' / 'undo' — by operation_id. memory_note is not " +
     "available yet.",
@@ -71,6 +72,17 @@ export function intakeWriteEnabled(env: IntakeToolEnv, accountId: string | null 
 export const GATEWAY_AUTH_HEADER = "X-IWE-Service-Auth";
 /** Header the gateway sets to the client the text came from: window | bot | voice | siri. */
 export const CLIENT_ROUTE_HEADER = "X-IWE-Client-Route";
+/**
+ * Header the gateway sets to "1" when the assistant window's program attested that the text is,
+ * unchanged, everything the person typed by hand after an explicit "входящие:" label (pilot 15.12).
+ * The gateway drops any incoming copy and sets it itself, only for the verified window client.
+ */
+export const TYPED_VERBATIM_HEADER = "X-IWE-Typed-Verbatim";
+
+function presentsGatewaySecret(env: IntakeToolEnv, headers: Headers): boolean {
+  const presented = headers.get(GATEWAY_AUTH_HEADER);
+  return Boolean(presented && env.LEARNER_TOOLS_GATEWAY_SECRET && secretsEqual(presented, env.LEARNER_TOOLS_GATEWAY_SECRET));
+}
 
 /**
  * The entry route, or null when unknown. A window agent must not be able to claim "siri", so the
@@ -78,10 +90,14 @@ export const CLIENT_ROUTE_HEADER = "X-IWE-Client-Route";
  * request presents the gateway's OWN credential (not another platform service's); otherwise null.
  */
 export function gatewayClientRoute(env: IntakeToolEnv, headers: Headers): IntakeRoute | null {
-  const presented = headers.get(GATEWAY_AUTH_HEADER);
-  if (!presented || !env.LEARNER_TOOLS_GATEWAY_SECRET || !secretsEqual(presented, env.LEARNER_TOOLS_GATEWAY_SECRET)) return null;
+  if (!presentsGatewaySecret(env, headers)) return null;
   const route = headers.get(CLIENT_ROUTE_HEADER);
   return isIntakeRoute(route) ? route : null;
+}
+
+/** True only for exactly "1" on a request presenting the gateway's own credential; anything else is false. */
+export function gatewayTypedVerbatim(env: IntakeToolEnv, headers: Headers): boolean {
+  return presentsGatewaySecret(env, headers) && headers.get(TYPED_VERBATIM_HEADER) === "1";
 }
 
 export type IntakeToolResponse =
@@ -109,6 +125,8 @@ export interface IntakeToolContext {
   gatewayRequestId: string | null;
   /** From gatewayClientRoute: null unless the gateway, with its own credential, named it. */
   clientRoute: IntakeRoute | null;
+  /** From gatewayTypedVerbatim: false unless the gateway, with its own credential, attested it. */
+  typedVerbatim: boolean;
   now(): Date;
   newLeaseToken(): string;
 }
@@ -165,6 +183,10 @@ function writeArgumentsError(args: Record<string, unknown>): string | null {
   if ((args.text as string).length > INTAKE_MAX_TEXT_CHARS) return `Текст длиннее ${INTAKE_MAX_TEXT_CHARS} знаков.`;
   // The route is the gateway's statement, never the caller's (a window could claim "siri").
   if (args.route !== undefined) return "route не передаётся: маршрут ставит шлюз платформы.";
+  // Same for the hand-typed attestation: a model must not be able to claim it.
+  if (args.typed_verbatim !== undefined || args.typedVerbatim !== undefined) {
+    return "typed_verbatim не передаётся: признак ручного набора ставит шлюз платформы.";
+  }
   if (args.client_request_id !== undefined && !isRequestId(args.client_request_id)) {
     return "client_request_id: 1–128 знаков из букв, цифр и : . _ -";
   }
@@ -286,6 +308,7 @@ async function write(args: Record<string, unknown>, tool: IntakeToolContext, own
     owner,
     operationId,
     route: tool.clientRoute,
+    typedVerbatim: tool.typedVerbatim,
     confirming,
     clientRequestId: (args.client_request_id as string | undefined) ?? null,
     gatewayRequestId: tool.gatewayRequestId,

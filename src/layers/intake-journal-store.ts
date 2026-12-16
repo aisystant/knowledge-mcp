@@ -13,7 +13,7 @@ import { NOTE_LEASE_MS, NOTE_RETRY_WINDOW_MS } from "./notes.js";
 import { createPgNoteStore, noteTables, notesRoleRunner, toNoteOperation, type NoteStoreEnv } from "./notes-store.js";
 import { destinationTables } from "./intake-destinations-store.js";
 import { inboxDestinationFromNoteInbox, isVerifiedOwner, type DestinationKind, type VerifiedOwner } from "./intake-destinations.js";
-import type { IntakeJournal, IntakeOperationInput, IntakeOperationRow, IntakeRoute } from "./intake-write.js";
+import type { IntakeAdmission, IntakeJournal, IntakeOperationInput, IntakeOperationRow, IntakeRoute } from "./intake-write.js";
 
 type Row = Record<string, unknown>;
 
@@ -23,6 +23,8 @@ function toIntakeOperation(row: Row): IntakeOperationRow {
     destinationKind: String(row.destination_kind ?? "inbox") as DestinationKind,
     snapshotRevision: row.snapshot_revision === null || row.snapshot_revision === undefined ? null : String(row.snapshot_revision),
     route: (row.route as IntakeRoute | null) ?? null,
+    // Read as-is: an unexpected value is refused by continueExisting, never treated as direct.
+    admission: (row.admission as IntakeAdmission | null) ?? null,
   };
 }
 
@@ -56,10 +58,10 @@ export function createPgIntakeJournal(env: NoteStoreEnv, owner: VerifiedOwner, p
       const created = await run(sql => sql<Row>`
         INSERT INTO ${sql.unsafe(operations)}
           (user_id, marker_id, fingerprint, status, target_source, target_path, started_at, updated_at,
-           destination_kind, snapshot_revision, route, client_request_id, gateway_request_id, screen_rules_version)
+           destination_kind, snapshot_revision, route, client_request_id, gateway_request_id, screen_rules_version, admission)
         VALUES (${userId}, ${input.markerId}, ${input.fingerprint}, 'awaiting_confirmation', ${input.target.source},
           ${input.target.path}, ${input.now}, NOW(), ${input.kind}, ${input.snapshotRevision}, ${input.route},
-          ${input.clientRequestId}, ${input.gatewayRequestId}, ${input.screenRulesVersion})
+          ${input.clientRequestId}, ${input.gatewayRequestId}, ${input.screenRulesVersion}, 'confirm')
         ON CONFLICT (user_id, marker_id) DO NOTHING
         RETURNING *`);
       if (created[0]) return { created: true, row: toIntakeOperation(created[0]) };
@@ -76,17 +78,20 @@ export function createPgIntakeJournal(env: NoteStoreEnv, owner: VerifiedOwner, p
         const claimed = await sql<Row>`
           INSERT INTO ${sql.unsafe(operations)} AS o
             (user_id, marker_id, fingerprint, status, target_source, target_path, started_at, lease_token, lease_until, updated_at,
-             destination_kind, snapshot_revision, route, client_request_id, gateway_request_id, screen_rules_version)
+             destination_kind, snapshot_revision, route, client_request_id, gateway_request_id, screen_rules_version, admission)
           VALUES (${userId}, ${input.markerId}, ${input.fingerprint}, 'processing', ${input.target.source}, ${input.target.path},
             ${input.now}, ${input.leaseToken}, ${leaseUntil}, NOW(), ${input.kind}, ${input.snapshotRevision}, ${input.route},
-            ${input.clientRequestId}, ${input.gatewayRequestId}, ${input.screenRulesVersion})
+            ${input.clientRequestId}, ${input.gatewayRequestId}, ${input.screenRulesVersion}, ${input.admission})
           ON CONFLICT (user_id, marker_id) DO UPDATE
             SET status = 'processing', lease_token = EXCLUDED.lease_token, lease_until = EXCLUDED.lease_until,
                 started_at = CASE WHEN o.status = 'awaiting_confirmation' THEN EXCLUDED.started_at ELSE o.started_at END,
+                -- Admission never changes; a pre-038 row promoted by the person's confirmation becomes "confirm".
+                admission = CASE WHEN o.status = 'awaiting_confirmation' THEN COALESCE(o.admission, 'confirm') ELSE o.admission END,
                 snapshot_revision = EXCLUDED.snapshot_revision, screen_rules_version = EXCLUDED.screen_rules_version,
                 gateway_request_id = COALESCE(o.gateway_request_id, EXCLUDED.gateway_request_id), updated_at = NOW()
             WHERE o.fingerprint = EXCLUDED.fingerprint AND (
-              (o.status = 'processing' AND o.sent_at IS NULL AND (o.lease_until IS NULL OR o.lease_until < ${input.now}))
+              (o.status = 'processing' AND o.sent_at IS NULL AND (o.lease_until IS NULL OR o.lease_until < ${input.now})
+                AND o.admission IN ('direct_typed', 'confirm'))
               OR (${input.confirming}::boolean AND o.status = 'awaiting_confirmation' AND o.started_at >= ${windowStart}))
           RETURNING *`;
         if (claimed[0]) return { claimed: true, row: toIntakeOperation(claimed[0]) };

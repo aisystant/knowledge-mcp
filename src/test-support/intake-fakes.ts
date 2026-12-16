@@ -26,7 +26,7 @@ export class MemoryJournal implements IntakeJournal {
       markerId: input.markerId, fingerprint: input.fingerprint, status, target: input.target, startedAt: input.now,
       leaseToken: lease?.token ?? null, leaseUntil: lease?.until ?? null, sentAt: null, blockHash: null, fileSha: null,
       url: null, failure: null, removedAfterWrite: false, destinationKind: input.kind, snapshotRevision: input.snapshotRevision,
-      route: input.route,
+      route: input.route, admission: input.admission,
     };
     this.rows.set(input.markerId, row);
     return row;
@@ -35,19 +35,21 @@ export class MemoryJournal implements IntakeJournal {
   async requestConfirmation(input: IntakeOperationInput) {
     const existing = this.rows.get(input.markerId);
     if (existing) return { created: false, row: { ...existing } };
-    return { created: true, row: { ...this.insert(input, "awaiting_confirmation", null) } };
+    // The SQL stores the constant 'confirm' here, whatever the caller passed.
+    return { created: true, row: { ...this.insert({ ...input, admission: "confirm" }, "awaiting_confirmation", null) } };
   }
 
   async claim(input: IntakeOperationInput & { leaseToken: string; confirming: boolean }) {
     const until = new Date(input.now.getTime() + NOTE_LEASE_MS);
     const row = this.rows.get(input.markerId);
     if (!row) return { claimed: true, row: { ...this.insert(input, "processing", { token: input.leaseToken, until }) } };
-    const takeOver = row.status === "processing" && !row.sentAt && (!row.leaseUntil || row.leaseUntil < input.now);
+    const takeOver = row.status === "processing" && !row.sentAt && (!row.leaseUntil || row.leaseUntil < input.now)
+      && (row.admission === "direct_typed" || row.admission === "confirm");
     const promote = input.confirming && row.status === "awaiting_confirmation"
       && input.now.getTime() - row.startedAt.getTime() <= NOTE_RETRY_WINDOW_MS;
     if (row.fingerprint === input.fingerprint && (takeOver || promote)) {
       Object.assign(row, { status: "processing", leaseToken: input.leaseToken, leaseUntil: until, snapshotRevision: input.snapshotRevision });
-      if (promote) row.startedAt = input.now;
+      if (promote) Object.assign(row, { startedAt: input.now, admission: row.admission ?? "confirm" });
       return { claimed: true, row: { ...row } };
     }
     return { claimed: false, row: { ...row } };

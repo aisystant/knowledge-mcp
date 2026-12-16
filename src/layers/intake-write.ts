@@ -10,9 +10,14 @@
 //   account must be the same account. Nothing about who wrote comes from the arguments.
 // - The "sent" mark is stamped in the same statement that re-checks that THIS destination is
 //   still enabled (decision 2); the list revision is only recorded for audit.
-// - A destination other than the inbox needs the person's confirmation in two steps
-//   (decision 1): the first call stores a row awaiting confirmation (fingerprint only), the
-//   confirming call sends the same text and destination again and must match it.
+// - Every write needs the person's confirmation in two steps (decision 1): the first call stores
+//   a row awaiting confirmation (fingerprint only), the confirming call sends the same text and
+//   destination again and must match it. The one exception (pilot 15.12, "hybrid", WP-630 I-36):
+//   an inbox write from the assistant window whose program attested that the person typed the
+//   whole text by hand (typedVerbatim, set only from the gateway's header) is written at once.
+// - The admission chosen when the row is created (direct_typed | confirm, migration 038) never
+//   changes: a later attested retry does not turn a confirm row into a direct write, and an
+//   unsent row created before 038 (admission NULL) is never started again.
 // - One text limit for every kind: 8000 characters (decision 4).
 // - The fingerprint covers the destination (formula 2); a quick-note row of formula 1 is
 //   still matched by formula 1, so its retry is not a conflict.
@@ -36,6 +41,8 @@ export const INTAKE_MAX_TEXT_CHARS = NOTE_MAX_TEXT_CHARS;
 export const INTAKE_FINGERPRINT_VERSION = "intake-fingerprint-2";
 export const INTAKE_ROUTES = ["window", "bot", "voice", "siri"] as const;
 export type IntakeRoute = typeof INTAKE_ROUTES[number];
+/** How a row was admitted when it was created (migration 038); NULL in rows from before it. */
+export type IntakeAdmission = "direct_typed" | "confirm";
 
 const REQUEST_ID = /^[A-Za-z0-9:._-]{1,128}$/;
 /** Kinds this step stores; memory_note waits for WP-73. */
@@ -46,6 +53,7 @@ export interface IntakeOperationRow extends NoteOperationRow {
   destinationKind: DestinationKind;
   snapshotRevision: string | null;
   route: IntakeRoute | null;
+  admission: IntakeAdmission | null;
 }
 
 /** A journal row as the store inserts it; for a repeat, kind and target are the pinned ones. */
@@ -57,6 +65,8 @@ export interface IntakeOperationInput {
   snapshotRevision: string;
   /** null = not known: only the gateway may name the route (see intake-tool.ts). */
   route: IntakeRoute | null;
+  /** Fixed at creation; the stores never update it on an existing row. */
+  admission: IntakeAdmission;
   clientRequestId: string | null;
   gatewayRequestId: string | null;
   screenRulesVersion: string;
@@ -92,7 +102,9 @@ export interface StoreIntakeRequest {
   operationId: string;
   /** Set only from the gateway's own header; null when the request did not come through it. */
   route: IntakeRoute | null;
-  /** True on the second step of a write outside the inbox. */
+  /** The window's program attested a hand-typed text; set only from the gateway's own header. */
+  typedVerbatim: boolean;
+  /** True on the second step of a write that needs the person's confirmation. */
   confirming: boolean;
   clientRequestId?: string | null;
   gatewayRequestId?: string | null;
@@ -102,7 +114,7 @@ export interface StoreIntakeRequest {
 export type IntakeOutcome =
   | Exclude<NoteOutcome, "consent_revoked" | "not_configured" | "inbox_too_large">
   | "destination_off" | "file_too_large" | "confirmation_required" | "confirmation_missing"
-  | "kind_not_available" | "not_admitted" | "owner_mismatch";
+  | "kind_not_available" | "not_admitted" | "owner_mismatch" | "legacy_unadmitted";
 
 export interface IntakeDestinationRef {
   kind: DestinationKind;
@@ -146,6 +158,7 @@ const MESSAGES: Record<IntakeOutcome, string> = {
   kind_not_available: "Запись в заметки памяти пока не включена (ждёт решения о праве записи в репозиторий памяти).",
   not_admitted: "Запись не допущена проверкой — сохранение не выполнялось.",
   owner_mismatch: "Запись допущена для другого входа — сохранение не выполнялось.",
+  legacy_unadmitted: "Эта запись начата до смены правила подтверждения и не завершилась — не повторяю её. Начните запись заново с новым operation_id.",
 };
 
 const FROM_NOTE: Partial<Record<NoteOutcome, IntakeOutcome>> = {
@@ -250,6 +263,9 @@ export function isRequestId(value: unknown): value is string {
 
 function validationError(request: StoreIntakeRequest): string | null {
   if (request.route !== null && !isIntakeRoute(request.route)) return "route: window, bot, voice, siri или неизвестен.";
+  if (request.typedVerbatim && (request.route === "voice" || request.route === "siri")) {
+    return "Признак ручного набора несовместим с голосом и Siri.";
+  }
   for (const id of [request.clientRequestId, request.gatewayRequestId]) {
     if (id !== undefined && id !== null && !isRequestId(id)) return "Номер запроса: 1–128 знаков из букв, цифр и : . _ -";
   }
@@ -301,6 +317,7 @@ export async function storeAdmittedIntake(deps: IntakeDependencies, request: Sto
       target,
       snapshotRevision: intake.snapshotRevision,
       route: request.route,
+      admission: directTyped(intake.kind, request) ? "direct_typed" : "confirm",
       clientRequestId: request.clientRequestId ?? null,
       gatewayRequestId: request.gatewayRequestId ?? null,
       screenRulesVersion: INTAKE_SCREEN_RULES_VERSION,
@@ -310,13 +327,14 @@ export async function storeAdmittedIntake(deps: IntakeDependencies, request: Sto
 
   const existing = await deps.journal.getOperation(call.input.markerId);
   if (existing) return continueExisting(call, existing);
-  if (intake.kind !== "inbox" && request.confirming) return intakeResult("confirmation_missing", operationId, { destination });
+  const direct = call.input.admission === "direct_typed";
+  if (!direct && request.confirming) return intakeResult("confirmation_missing", operationId, { destination });
 
   // Scope first: never ask a person to confirm a write the platform would refuse anyway.
   const denied = await deps.authorize(target);
   if (denied) return intakeResult("scope_denied", operationId, { deny: denied, destination });
 
-  if (intake.kind !== "inbox") {
+  if (!direct) {
     const requested = await deps.journal.requestConfirmation(call.input);
     if (!requested.created) return continueExisting(call, requested.row);
     return intakeResult("confirmation_required", operationId, { destination });
@@ -325,6 +343,11 @@ export async function storeAdmittedIntake(deps: IntakeDependencies, request: Sto
   const claim = await deps.journal.claim({ ...call.input, leaseToken, confirming: false });
   if (!claim.claimed) return continueExisting(call, claim.row);
   return fromNote(await attemptNoteWrite(call.steps, call.content, claim.row, leaseToken, call.timeZone, entryFormat(call, claim.row)), destination);
+}
+
+/** The pilot's hybrid rule (15.12): the only write that skips the person's confirmation. */
+function directTyped(kind: DestinationKind, request: StoreIntakeRequest): boolean {
+  return kind === "inbox" && request.route === "window" && request.typedVerbatim === true;
 }
 
 /** A repeat (or the confirming call) of an operation the journal already has; kind and target stay pinned. */
@@ -351,6 +374,11 @@ async function continueExisting(call: IntakeCall, row: IntakeOperationRow): Prom
   }
   if (!withinNoteRetryWindow(row, now)) return intakeResult("retry_window_expired", operationId, { destination });
   if (row.leaseUntil && row.leaseUntil > now) return intakeResult("in_progress", operationId, { destination });
+  // A new physical write only for a row whose admission is known: direct_typed, or confirm, which
+  // reached "processing" only through the confirming claim. A row from before 038 has none.
+  if (row.admission !== "direct_typed" && row.admission !== "confirm") {
+    return intakeResult("legacy_unadmitted", operationId, { destination });
+  }
   // Lease expired before anything was sent: nothing can land, a new attempt is safe.
   return claimAndWrite(call, row, destination, false);
 }
@@ -363,7 +391,7 @@ async function claimAndWrite(
   if (denied) return intakeResult("scope_denied", operationId, { deny: denied, destination });
   const leaseToken = deps.newLeaseToken();
   const claim = await deps.journal.claim({
-    ...call.input, fingerprint: row.fingerprint, kind: row.destinationKind, target: row.target,
+    ...call.input, fingerprint: row.fingerprint, kind: row.destinationKind, target: row.target, admission: row.admission ?? "confirm",
     now: deps.now(), leaseToken, confirming,
   });
   if (!claim.claimed) return intakeResult("in_progress", operationId, { destination });

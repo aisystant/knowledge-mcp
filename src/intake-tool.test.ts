@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  CLIENT_ROUTE_HEADER, GATEWAY_AUTH_HEADER, gatewayClientRoute, handleIntakeToolCall, INTAKE_TOOL, intakeWriteEnabled,
+  CLIENT_ROUTE_HEADER, GATEWAY_AUTH_HEADER, gatewayClientRoute, gatewayTypedVerbatim, TYPED_VERBATIM_HEADER, handleIntakeToolCall, INTAKE_TOOL, intakeWriteEnabled,
   type IntakeToolContext,
 } from "./intake-tool.js";
 import { createDestinationSnapshot, verifyOwner, type EnabledDestination, type VerifiedOwner } from "./layers/intake-destinations.js";
@@ -56,6 +56,7 @@ function context(token = "token-1", principalAccountId = "account-1") {
     authorizeWrite: async () => null,
     gatewayRequestId: "gw-1",
     clientRoute: null,
+    typedVerbatim: false,
     now: () => new Date("2026-12-13T10:00:00Z"),
     newLeaseToken: () => crypto.randomUUID(),
   };
@@ -124,14 +125,16 @@ describe("handleIntakeToolCall", () => {
     expect(opened).toEqual([]);
   });
 
-  it("writes to the inbox at once and records the gateway's route and request id", async () => {
+  it("asks to confirm a Siri inbox write, then writes it with the gateway's route and request id", async () => {
     const info = vi.spyOn(console, "info").mockImplementation(() => {});
     const { tool, journal, repo } = context();
     tool.clientRoute = "siri";
-    expect(await handleIntakeToolCall(write(), tool)).toMatchObject({ kind: "ok", payload: { outcome: "done" } });
+    expect(await handleIntakeToolCall(write(), tool)).toMatchObject({ kind: "ok", payload: { outcome: "confirmation_required" } });
+    expect(repo.puts).toBe(0);
+    expect(await handleIntakeToolCall(write({ action: "confirm" }), tool)).toMatchObject({ kind: "ok", payload: { outcome: "done" } });
     expect(repo.puts).toBe(1);
     expect(repo.files.get(INBOX)).toContain("· Siri</sub>");
-    expect([...journal()!.rows.values()][0]).toMatchObject({ route: "siri", snapshotRevision: "4" });
+    expect([...journal()!.rows.values()][0]).toMatchObject({ route: "siri", snapshotRevision: "4", admission: "confirm" });
     expect(info.mock.calls.flat().join(" ")).not.toContain(TEXT);
     expect(await handleIntakeToolCall({ action: "status", operation_id: "op-1" }, tool))
       .toMatchObject({ kind: "ok", payload: { outcome: "ok", state: "done" } });
@@ -289,7 +292,8 @@ describe("the entry route comes only from the gateway", () => {
   it("stores no route when it is unknown and labels the entry generically", async () => {
     const { tool, repo, journal } = context();
     repo.files.set("inbox/WP-589/WP-589.md", "# Карточка\n");
-    expect(await handleIntakeToolCall(write(), tool)).toMatchObject({ payload: { outcome: "done" } });
+    expect(await handleIntakeToolCall(write(), tool)).toMatchObject({ payload: { outcome: "confirmation_required" } });
+    expect(await handleIntakeToolCall(write({ action: "confirm" }), tool)).toMatchObject({ payload: { outcome: "done" } });
     expect(repo.files.get(INBOX)).not.toMatch(/· (голос|Siri)<\/sub>/);
     expect(await handleIntakeToolCall(write({ operation_id: "op-wp", kind: "wp_inbox", path: WP_INBOX }), tool))
       .toMatchObject({ payload: { outcome: "confirmation_required" } });
@@ -297,5 +301,60 @@ describe("the entry route comes only from the gateway", () => {
       .toMatchObject({ payload: { outcome: "done" } });
     expect(repo.files.get(WP_INBOX)).toContain("· из окна, платформа · новое");
     expect([...journal()!.rows.values()].map(row => row.route)).toEqual([null, null]);
+  });
+});
+
+describe("the hand-typed attestation comes only from the gateway (pilot 15.12, hybrid)", () => {
+  const SECRET = ["gateway", "test", "credential"].join("-");
+  const env = { LEARNER_TOOLS_GATEWAY_SECRET: SECRET };
+  const headers = (values: Record<string, string>) => new Headers(values);
+
+  it("is true only for exactly '1' with the gateway's own credential", () => {
+    expect(gatewayTypedVerbatim(env, headers({ [GATEWAY_AUTH_HEADER]: SECRET, [TYPED_VERBATIM_HEADER]: "1" }))).toBe(true);
+    for (const value of ["true", "yes", "0", "11", ""]) {
+      expect(gatewayTypedVerbatim(env, headers({ [GATEWAY_AUTH_HEADER]: SECRET, [TYPED_VERBATIM_HEADER]: value }))).toBe(false);
+    }
+    expect(gatewayTypedVerbatim(env, headers({ [TYPED_VERBATIM_HEADER]: "1" }))).toBe(false);
+    expect(gatewayTypedVerbatim(env, headers({ [GATEWAY_AUTH_HEADER]: `${SECRET}x`, [TYPED_VERBATIM_HEADER]: "1" }))).toBe(false);
+    expect(gatewayTypedVerbatim({}, headers({ [GATEWAY_AUTH_HEADER]: SECRET, [TYPED_VERBATIM_HEADER]: "1" }))).toBe(false);
+    expect(gatewayTypedVerbatim(env, headers({ [GATEWAY_AUTH_HEADER]: SECRET }))).toBe(false);
+  });
+
+  it("has no attestation argument and refuses one in either spelling, so a model cannot claim it", async () => {
+    expect(Object.keys(INTAKE_TOOL.inputSchema.properties)).not.toContain("typed_verbatim");
+    expect(Object.keys(INTAKE_TOOL.inputSchema.properties)).not.toContain("typedVerbatim");
+    const { tool, repo, journal } = context();
+    tool.clientRoute = "window";
+    for (const over of [{ typed_verbatim: true }, { typedVerbatim: true }, { typed_verbatim: "1" }]) {
+      expect(await handleIntakeToolCall(write(over), tool)).toMatchObject({ kind: "invalid", message: expect.stringContaining("шлюз") });
+    }
+    expect(repo.puts).toBe(0);
+    expect(journal()).toBeUndefined();
+  });
+
+  it("writes an attested window inbox text at once; the same text without the attestation asks first", async () => {
+    const { tool, repo, journal } = context();
+    tool.clientRoute = "window";
+    expect(await handleIntakeToolCall(write({ operation_id: "op-plain" }), tool)).toMatchObject({ payload: { outcome: "confirmation_required" } });
+    expect(repo.puts).toBe(0);
+    tool.typedVerbatim = true;
+    expect(await handleIntakeToolCall(write({ operation_id: "op-typed" }), tool)).toMatchObject({ payload: { outcome: "done" } });
+    expect(repo.puts).toBe(1);
+    const rows = [...journal()!.rows.values()];
+    expect(rows.map(row => [row.route, row.admission, row.status])).toEqual([
+      ["window", "confirm", "awaiting_confirmation"], ["window", "direct_typed", "done"],
+    ]);
+    expect(JSON.stringify(rows)).not.toContain(TEXT);
+  });
+
+  it("refuses an attested Siri or voice request before any journal row or write", async () => {
+    for (const route of ["voice", "siri"] as const) {
+      const { tool, repo, journal } = context();
+      tool.clientRoute = route;
+      tool.typedVerbatim = true;
+      expect(await handleIntakeToolCall(write(), tool)).toMatchObject({ payload: { outcome: "invalid_request" } });
+      expect(repo.puts).toBe(0);
+      expect(journal()?.rows.size ?? 0).toBe(0);
+    }
   });
 });

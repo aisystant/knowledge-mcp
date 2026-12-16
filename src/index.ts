@@ -40,7 +40,7 @@ import { withUserContext, createRequestPool } from "./rls.js";
 import { checkTarget as checkNoteTarget, handleNoteToolCall, isNoteToolCall } from "./notes-tool.js";
 import { createPgNoteStore } from "./layers/notes-store.js";
 import { createNoteFileAccessFactory } from "./layers/notes-github.js";
-import { gatewayClientRoute, handleIntakeToolCall, INTAKE_TOOL, INTAKE_TOOL_NAME, intakeWriteEnabled } from "./intake-tool.js";
+import { gatewayClientRoute, gatewayTypedVerbatim, handleIntakeToolCall, INTAKE_TOOL, INTAKE_TOOL_NAME, intakeWriteEnabled } from "./intake-tool.js";
 import { verifyOwner } from "./layers/intake-destinations.js";
 import {
   createPgDestinationStore, createSyncedNoteInboxSetter, loadDestinationSnapshot, withRevokeFallback,
@@ -3851,6 +3851,7 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
                 gatewayRequestId: isRequestId(gatewayRequestId) ? gatewayRequestId : null,
                 // Only the gateway, presenting its own credential, may say which client the text came from.
                 clientRoute: gatewayClientRoute(env, rawRequest.headers),
+                typedVerbatim: gatewayTypedVerbatim(env, rawRequest.headers),
                 now: () => new Date(),
                 newLeaseToken: () => crypto.randomUUID(),
               });
