@@ -1,4 +1,5 @@
 import { createRemoteJWKSet, jwtVerify } from "jose";
+import type { McpMode } from "./mode.js";
 
 const keySets = new Map<string, ReturnType<typeof createRemoteJWKSet>>();
 
@@ -14,18 +15,19 @@ function getSigningKeys(url: string) {
 }
 
 /** An MCP assertion never accepts an end-user access token or an assertion for another service. */
-export async function verifyMcpGatewayAssertion(jwksUrl: string | undefined, token: string): Promise<string | null> {
+export async function verifyMcpGatewayAssertion(jwksUrl: string | undefined, token: string, mode: McpMode): Promise<string | null> {
   if (!jwksUrl || !token) return null;
+  const audience = mode === "private" ? "personal-knowledge-mcp" : "knowledge-mcp";
   try {
     const { payload } = await jwtVerify(token, getSigningKeys(jwksUrl), {
       issuer: "iwe-gateway",
-      audience: "knowledge-mcp",
+      audience,
       algorithms: ["RS256"],
       requiredClaims: ["sub", "iat", "exp", "jti"],
       maxTokenAge: "60s",
     });
     const subject = payload.sub;
-    if (payload.aud !== "knowledge-mcp" || payload.purpose !== "registry" || !(subject && subject === subject.trim())) return null;
+    if (payload.aud !== audience || payload.purpose !== "registry" || !(subject && subject === subject.trim())) return null;
     if (subject === "SYSTEM" || subject.startsWith("service:")) return null;
     return subject;
   } catch {

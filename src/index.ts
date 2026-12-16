@@ -3712,19 +3712,20 @@ async function intakeToolListed(env: Env, rawRequest: Request | undefined): Prom
   return token !== null && intakeWriteEnabled(env, await verifyJwtLocally(env.ORY_URL, token));
 }
 
-export async function handleMcpRequest(request: McpRequest, env: Env, userId?: string, mode: McpMode = "public", rawRequest?: Request, jwtSubject?: string, observationRuntime?: ObservationRuntime): Promise<McpResponse> {
+export async function handleMcpRequest(request: McpRequest, env: Env, userId?: string, mode: McpMode = "public", rawRequest?: Request, jwtSubject?: string, observationRuntime?: ObservationRuntime, gatewaySubject?: string): Promise<McpResponse> {
   const boundedRead = mode === "private" && request.method === "tools/call"
     && ["search", "get_document", "wp_list", "wp_card", "day_plan", "week_plan"].includes(request.params?.name as string);
   if (boundedRead) {
     const idError = privateReadIdError(request.id);
     if (idError) return idError;
   }
-  const response = await handleMcpRequestImpl(request, env, userId, mode, rawRequest, jwtSubject, observationRuntime);
+  const response = await handleMcpRequestImpl(request, env, userId, mode, rawRequest, jwtSubject, observationRuntime, gatewaySubject);
   return boundedRead ? enforcePrivateReadBudget(response) : response;
 }
 
-async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: string | undefined, mode: McpMode, rawRequest?: Request, jwtSubject?: string, observationRuntime?: ObservationRuntime): Promise<McpResponse> {
+async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: string | undefined, mode: McpMode, rawRequest?: Request, jwtSubject?: string, observationRuntime?: ObservationRuntime, gatewaySubject?: string): Promise<McpResponse> {
   const { id, method, params } = request;
+  const gatewayPrincipal = mode === "private" && gatewaySubject ? { userId: gatewaySubject } : null;
 
   try {
     switch (method) {
@@ -3790,11 +3791,16 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
             return { jsonrpc: "2.0", id, error: { code: -32001, message: "Private tool requires request context" } };
           }
           const guard = new JwtScopeGuard(env.ORY_URL);
-          const principal = await guard.authenticate(rawRequest);
+          const principal = gatewayPrincipal ?? await guard.authenticate(rawRequest);
           if (!principal) {
             return toolError(id, {
               error: { code: -32001, message: "unauthenticated", data: { reason: "unauthenticated", attempted_tool: toolName } },
             }, "auth");
+          }
+
+          // Intake revalidates the live Ory token. An assertion cannot stand in for it.
+          if (toolName === INTAKE_TOOL_NAME && gatewayPrincipal) {
+            return toolError(id, "Приём записей требует действующего входа Ory.", "auth");
           }
 
           // WP-589 D19: off unless the flag is on AND this account is allowed; then the tool does not exist for the caller.
@@ -3978,7 +3984,7 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
                 activeSources: authorizedSources,
                 indicatorsDatabaseUrl: env.INDICATORS_DATABASE_URL,
                 scopeGuardMode: env.SCOPE_GUARD_MODE,
-                policy: toolName === "delete" ? "required" : "configured",
+                policy: gatewayPrincipal || toolName === "delete" ? "required" : "configured",
                 requiresPath: !PATH_NOT_REQUIRED_TOOLS.has(toolName),
               });
             } catch (err) {
@@ -4296,7 +4302,7 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
             return { jsonrpc: "2.0", id, error: { code: -32001, message: "Private tool requires request context" } };
           }
           const guard = new JwtScopeGuard(env.ORY_URL);
-          const principal = await guard.authenticate(rawRequest);
+          const principal = gatewayPrincipal ?? await guard.authenticate(rawRequest);
           if (!principal) {
             return toolError(id, {
               error: { code: -32001, message: "unauthenticated", data: { reason: "unauthenticated", attempted_tool: toolName } },
@@ -5323,16 +5329,17 @@ export default {
       // (e.g. reindexer calls that don't carry a user token).
       let userId: string | undefined;
       let jwtSubject: string | undefined; // Direct Ory proof, required separately by learner tools.
+      let gatewaySubject: string | undefined;
       const assertion = request.headers.get("X-Gateway-Assertion");
       const authHeader = request.headers.get("Authorization");
       if (assertion !== null) {
-        const subject = await verifyMcpGatewayAssertion(env.GATEWAY_JWKS_URL, assertion);
+        const subject = authHeader === null ? await verifyMcpGatewayAssertion(env.GATEWAY_JWKS_URL, assertion, mode) : null;
         if (!subject) {
           return new Response(JSON.stringify({ error: "Unauthorized" }), {
             status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" },
           });
         }
-        userId = subject;
+        gatewaySubject = userId = subject;
       } else if (authHeader?.startsWith("Bearer ") && env.ORY_URL) {
         const token = authHeader.slice(7);
         let sub: string | null;
@@ -5363,7 +5370,7 @@ export default {
       }
       logIngress(request, env, { jwtSubject, jwtChecked, body });
       const response = await handleMcpRequest(body, env, userId, mode, request, jwtSubject,
-        ctx ? { verifiedAccountId: jwtSubject, waitUntil: task => ctx.waitUntil(task) } : undefined);
+        ctx ? { verifiedAccountId: jwtSubject, waitUntil: task => ctx.waitUntil(task) } : undefined, gatewaySubject);
       const responseHeaders: Record<string, string> = {
         ...corsHeaders,
         "Content-Type": "application/json",
