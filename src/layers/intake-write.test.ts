@@ -52,8 +52,16 @@ async function setup(accountToken = "token-1") {
     if (review.kind !== "admitted") throw new Error(`expected admission, got ${review.kind}`);
     return consumeAdmittedIntake(review.intake);
   };
-  const store = (intake: AdmittedIntake, operationId = "op-1", extra: { confirming?: boolean; route?: IntakeRoute } = {}) =>
-    storeAdmittedIntake(deps, { intake, owner: person, operationId, route: extra.route ?? "window", confirming: extra.confirming ?? false });
+  // Default: the assistant window attested a hand-typed text, the one case written without asking.
+  const store = (
+    intake: AdmittedIntake, operationId = "op-1",
+    extra: { confirming?: boolean; route?: IntakeRoute | null; typedVerbatim?: boolean } = {},
+  ) => {
+    const route = extra.route === undefined ? "window" : extra.route;
+    return storeAdmittedIntake(deps, {
+      intake, owner: person, operationId, route, typedVerbatim: extra.typedVerbatim ?? route === "window", confirming: extra.confirming ?? false,
+    });
+  };
   return { person, journal, repo, deps, admit, store, advance: (ms: number) => { clock = new Date(clock.getTime() + ms); } };
 }
 
@@ -61,14 +69,16 @@ const blocksIn = (content: string | undefined) => (content?.match(/<!-- iwe-note
 const entriesIn = (content: string | undefined) => content?.split("\n").filter(line => line.startsWith("## И-")) ?? [];
 
 describe("storeAdmittedIntake: admission and owner", () => {
-  it("writes an inbox intake at once and keeps no text in the journal", async () => {
+  it("asks to confirm a voice inbox write, writes it on confirm and keeps no text in the journal", async () => {
     const { journal, repo, admit, store } = await setup();
-    const result = await store(admit("inbox", INBOX), "op-1", { route: "voice" });
+    expect(await store(admit("inbox", INBOX), "op-1", { route: "voice" })).toMatchObject({ outcome: "confirmation_required" });
+    expect(repo.puts).toBe(0);
+    const result = await store(admit("inbox", INBOX), "op-1", { route: "voice", confirming: true });
     expect(result).toMatchObject({ success: true, outcome: "done", destination: { kind: "inbox", source: SOURCE, path: INBOX } });
     expect(blocksIn(repo.files.get(INBOX))).toBe(1);
     expect(repo.files.get(INBOX)).toContain("· голос</sub>");
     const [row] = [...journal.rows.values()];
-    expect(row).toMatchObject({ status: "done", destinationKind: "inbox", route: "voice", snapshotRevision: "3" });
+    expect(row).toMatchObject({ status: "done", destinationKind: "inbox", route: "voice", snapshotRevision: "3", admission: "confirm" });
     expect(JSON.stringify(row)).not.toContain("Позвонить");
   });
 
@@ -90,14 +100,14 @@ describe("storeAdmittedIntake: admission and owner", () => {
     const { deps, admit } = await setup();
     const stranger = await owner("token-2");
     const asStranger = await storeAdmittedIntake(deps, {
-      intake: admit("inbox", INBOX), owner: stranger, operationId: "op-1", route: "window", confirming: false,
+      intake: admit("inbox", INBOX), owner: stranger, operationId: "op-1", route: "window", typedVerbatim: true, confirming: false,
     });
     expect(asStranger.outcome).toBe("owner_mismatch");
 
     const other = await setup("token-2");
     const pilot = await owner("token-1");
     const wrongJournal = await storeAdmittedIntake(other.deps, {
-      intake: admit("inbox", INBOX), owner: pilot, operationId: "op-1", route: "window", confirming: false,
+      intake: admit("inbox", INBOX), owner: pilot, operationId: "op-1", route: "window", typedVerbatim: true, confirming: false,
     });
     expect(wrongJournal.outcome).toBe("owner_mismatch");
     expect(other.journal.rows.size).toBe(0);
@@ -200,18 +210,19 @@ describe("storeAdmittedIntake: repeats", () => {
     expect(blocksIn(repo.files.get(INBOX))).toBe(1);
   });
 
-  it("matches a quick-note row of formula 1 inside the retry window: the retry writes once, no conflict", async () => {
+  it("matches a quick-note row of formula 1 (no conflict) but never starts an unsent row without admission again", async () => {
     const { person, journal, repo, admit, store, deps } = await setup();
     const markerId = await noteMarkerId(person.accountId, "tg:1:2:3");
     const started = new Date(deps.now().getTime() - NOTE_LEASE_MS * 2);
     journal.rows.set(markerId, {
       markerId, fingerprint: await noteFingerprintV1(TEXT, null), status: "processing", target: { source: SOURCE, path: INBOX },
       startedAt: started, leaseToken: null, leaseUntil: null, sentAt: null, blockHash: null, fileSha: null, url: null,
-      failure: null, removedAfterWrite: false, destinationKind: "inbox", snapshotRevision: null, route: null,
+      failure: null, removedAfterWrite: false, destinationKind: "inbox", snapshotRevision: null, route: null, admission: null,
     });
-    expect(await store(admit("inbox", INBOX), "tg:1:2:3", { route: "bot" })).toMatchObject({ outcome: "done" });
-    expect(repo.puts).toBe(1);
-    expect(await store(admit("inbox", INBOX), "tg:1:2:3", { route: "bot" })).toMatchObject({ outcome: "done", idempotent_replay: true });
+    // Even an attested retry from the window does not lift a row created before 038 to a direct write.
+    expect(await store(admit("inbox", INBOX), "tg:1:2:3")).toMatchObject({ success: false, outcome: "legacy_unadmitted" });
+    expect(repo.puts).toBe(0);
+    expect(journal.rows.get(markerId)).toMatchObject({ status: "processing", admission: null, leaseToken: null });
   });
 });
 
@@ -259,7 +270,7 @@ describe("fingerprints", () => {
     const row = (over: Partial<IntakeOperationRow>): IntakeOperationRow => ({
       markerId: "a".repeat(32), fingerprint: v1, status: "processing", target, startedAt: new Date(now.getTime() - 1000),
       leaseToken: null, leaseUntil: null, sentAt: null, blockHash: null, fileSha: null, url: null, failure: null,
-      removedAfterWrite: false, destinationKind: "inbox", snapshotRevision: null, route: null, ...over,
+      removedAfterWrite: false, destinationKind: "inbox", snapshotRevision: null, route: null, admission: null, ...over,
     });
     const request = { kind: "inbox" as const, text: TEXT, sourceLabel: null };
     expect(await matchesOperation(row({}), v2, request, now)).toBe(true);
@@ -396,5 +407,93 @@ describe("storeAdmittedIntake: the quick-notes consent wins for the inbox", () =
     const { journal, admit, store } = await setup();
     journal.noteInbox = { source: SOURCE, path: `./${INBOX.replace("/", "//")}`, enabled: true };
     expect(await store(admit("inbox", INBOX))).toMatchObject({ outcome: "done" });
+  });
+});
+
+describe("storeAdmittedIntake: the pilot's hybrid rule (15.12) and a fixed admission", () => {
+  it("writes without asking only an inbox text the window attested; every other combination asks first", async () => {
+    const cases: Array<{ route: IntakeRoute | null; typedVerbatim: boolean; kind: "inbox" | "wp_inbox"; direct: boolean }> = [
+      { route: "window", typedVerbatim: true, kind: "inbox", direct: true },
+      { route: "window", typedVerbatim: false, kind: "inbox", direct: false },
+      { route: "bot", typedVerbatim: true, kind: "inbox", direct: false },
+      { route: null, typedVerbatim: true, kind: "inbox", direct: false },
+      { route: "window", typedVerbatim: true, kind: "wp_inbox", direct: false },
+    ];
+    for (const c of cases) {
+      const { journal, repo, admit, store } = await setup();
+      const path = c.kind === "inbox" ? INBOX : WP_INBOX;
+      const result = await store(admit(c.kind, path), "op-1", { route: c.route, typedVerbatim: c.typedVerbatim });
+      expect(result.outcome, JSON.stringify(c)).toBe(c.direct ? "done" : "confirmation_required");
+      expect(repo.puts, JSON.stringify(c)).toBe(c.direct ? 1 : 0);
+      expect(journal.rows.get(await noteMarkerId(journal.accountId, "op-1"))?.admission).toBe(c.direct ? "direct_typed" : "confirm");
+    }
+  });
+
+  it("refuses an attested voice or Siri request before the scope check and the journal", async () => {
+    for (const route of ["voice", "siri"] as const) {
+      const { journal, repo, admit, deps } = await setup();
+      const authorize = vi.fn(async () => null);
+      deps.authorize = authorize;
+      const person = await owner("token-1");
+      const result = await storeAdmittedIntake(deps, {
+        intake: admit("inbox", INBOX), owner: person, operationId: "op-1", route, typedVerbatim: true, confirming: false,
+      });
+      expect(result.outcome).toBe("invalid_request");
+      expect(authorize).not.toHaveBeenCalled();
+      expect(journal.rows.size).toBe(0);
+      expect(repo.puts).toBe(0);
+    }
+  });
+
+  it("a later attested retry never turns a row awaiting confirmation into a direct write", async () => {
+    const { journal, repo, admit, store } = await setup();
+    expect(await store(admit("inbox", INBOX), "op-1", { typedVerbatim: false })).toMatchObject({ outcome: "confirmation_required" });
+    expect(await store(admit("inbox", INBOX), "op-1", { typedVerbatim: true })).toMatchObject({ outcome: "confirmation_required" });
+    expect(repo.puts).toBe(0);
+    const [row] = [...journal.rows.values()];
+    expect(row).toMatchObject({ status: "awaiting_confirmation", admission: "confirm" });
+  });
+
+  it("a confirm with no row is refused unless the write is the attested direct case, which writes once", async () => {
+    const { repo, admit, store } = await setup();
+    expect(await store(admit("inbox", INBOX), "op-x", { typedVerbatim: false, confirming: true })).toMatchObject({ outcome: "confirmation_missing" });
+    expect(repo.puts).toBe(0);
+    expect(await store(admit("inbox", INBOX), "op-y", { typedVerbatim: true, confirming: true })).toMatchObject({ outcome: "done" });
+    expect(repo.puts).toBe(1);
+  });
+
+  it("resumes an unsent row after its lease only with a known admission; unknown or missing admission is refused", async () => {
+    for (const admission of ["direct_typed", "confirm", null, "other"] as const) {
+      const { person, journal, repo, admit, store, deps } = await setup();
+      const markerId = await noteMarkerId(person.accountId, "op-r");
+      const text = TEXT;
+      journal.rows.set(markerId, {
+        markerId, fingerprint: await intakeFingerprint("inbox", { source: SOURCE, path: INBOX }, text, null), status: "processing",
+        target: { source: SOURCE, path: INBOX }, startedAt: new Date(deps.now().getTime() - NOTE_LEASE_MS * 2),
+        leaseToken: null, leaseUntil: null, sentAt: null, blockHash: null, fileSha: null, url: null, failure: null,
+        removedAfterWrite: false, destinationKind: "inbox", snapshotRevision: "3", route: "window",
+        admission: admission as IntakeOperationRow["admission"],
+      });
+      const result = await store(admit("inbox", INBOX, text), "op-r");
+      const known = admission === "direct_typed" || admission === "confirm";
+      expect(result.outcome, String(admission)).toBe(known ? "done" : "legacy_unadmitted");
+      expect(repo.puts, String(admission)).toBe(known ? 1 : 0);
+      expect(journal.rows.get(markerId)?.admission).toBe(admission);
+    }
+  });
+
+  it("a row from before 038 awaiting confirmation is still confirmed in two steps and then becomes 'confirm'", async () => {
+    const { person, journal, repo, admit, store, deps } = await setup();
+    const markerId = await noteMarkerId(person.accountId, "op-old");
+    journal.rows.set(markerId, {
+      markerId, fingerprint: await intakeFingerprint("wp_inbox", { source: SOURCE, path: WP_INBOX }, TEXT, null),
+      status: "awaiting_confirmation", target: { source: SOURCE, path: WP_INBOX }, startedAt: deps.now(),
+      leaseToken: null, leaseUntil: null, sentAt: null, blockHash: null, fileSha: null, url: null, failure: null,
+      removedAfterWrite: false, destinationKind: "wp_inbox", snapshotRevision: "3", route: "window", admission: null,
+    });
+    repo.files.set(WP_CARD, "---\nwp: WP-589\n---\n# Карточка\n");
+    expect(await store(admit("wp_inbox", WP_INBOX), "op-old", { confirming: true })).toMatchObject({ outcome: "done" });
+    expect(repo.puts).toBe(1);
+    expect(journal.rows.get(markerId)?.admission).toBe("confirm");
   });
 });

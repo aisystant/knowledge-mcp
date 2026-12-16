@@ -1,6 +1,6 @@
--- Local PostgreSQL probe on fictional data for migration 037 (WP-589 D18 stage 2).
+-- Local PostgreSQL probe on fictional data for migrations 037 and 038 (WP-589 D18 stage 2, F29).
 -- Order: apply 034, 036 (see scripts/check-intake-destinations.sql), insert the fictional quick note below
--- as the owner BEFORE 037, apply 037, run this file:
+-- as the owner BEFORE 037, apply 037 and 038, run this file:
 --   INSERT INTO knowledge.note_operations (user_id, marker_id, fingerprint, status, target_source, target_path, started_at)
 --   VALUES ('test-account-a', repeat('a', 32), repeat('0', 64), 'done', 'example/strategy', 'inbox/fleeting-notes.md', NOW());
 \set ON_ERROR_STOP on
@@ -16,7 +16,7 @@ BEGIN
     AND column_name NOT IN ('user_id', 'marker_id', 'fingerprint', 'status', 'target_source', 'target_path',
       'started_at', 'lease_token', 'lease_until', 'sent_at', 'block_hash', 'file_sha', 'url', 'failure',
       'removed_after_write', 'updated_at', 'destination_kind', 'snapshot_revision', 'route',
-      'client_request_id', 'gateway_request_id', 'screen_rules_version');
+      'client_request_id', 'gateway_request_id', 'screen_rules_version', 'admission');
   ASSERT unexpected IS NULL, 'unexpected note_operations column(s): ' || unexpected;
 END $$;
 
@@ -84,6 +84,15 @@ BEGIN
   EXCEPTION WHEN check_violation THEN rejected := true;
   END;
   ASSERT rejected, 'an unknown status must be refused';
+
+  -- 038: admission is direct_typed | confirm | NULL (rows before 038), nothing else.
+  BEGIN
+    INSERT INTO knowledge.note_operations (user_id, marker_id, fingerprint, status, target_source, target_path, started_at, admission)
+    VALUES (user_a, repeat('f', 32), repeat('5', 64), 'processing', 'example/strategy', 'inbox/fleeting-notes.md', NOW(), 'other');
+    rejected := false;
+  EXCEPTION WHEN check_violation THEN rejected := true;
+  END;
+  ASSERT rejected, 'an unknown admission must be refused';
 
   -- Row level security still holds for the new rows.
   PERFORM set_config('app.user_id', user_b, true);

@@ -1,15 +1,15 @@
 /**
- * The intake journal store against a REAL PostgreSQL (WP-589 D18 stage 2, migrations 034 + 036 + 037).
+ * The intake journal store against a REAL PostgreSQL (WP-589 D18 stage 2, migrations 034 + 036 + 037 + 038).
  * The SQL (promotion of a confirmation row, the "sent" mark that re-checks only this destination and,
  * for the inbox, the quick-notes consent; the note_inbox sync; row level security under the notes
  * role) is invisible to the in-memory fakes of intake-write.test.ts.
  *
- * Skipped unless INTAKE_PG_URL is set. It must point at a LOOPBACK database with migrations 034, 036
- * and 037 applied in schema knowledge; rows of random fictional accounts are left behind (the notes
+ * Skipped unless INTAKE_PG_URL is set. It must point at a LOOPBACK database with migrations 034, 036,
+ * 037 and 038 applied in schema knowledge; rows of random fictional accounts are left behind (the notes
  * role has no DELETE right), so use a throwaway database:
  *   initdb -D <dir> -U postgres -A trust && pg_ctl -D <dir> -o "-p 55440" start
  *   psql -p 55440 -U postgres -c 'CREATE DATABASE probe' && psql ... -d probe -c 'CREATE SCHEMA knowledge'
- *   psql ... -d probe -f migrations/034-note-inbox-operations.sql (then 036, 037)
+ *   psql ... -d probe -f migrations/034-note-inbox-operations.sql (then 036, 037, 038)
  *   npm i --no-save pg
  *   INTAKE_PG_URL=postgres://postgres@127.0.0.1:55440/probe npx vitest run src/layers/intake-journal-store.pg.test.ts
  * INTAKE_PG_NOTES_ONLY_URL (optional): another loopback database with ONLY migration 034 applied, for the
@@ -93,7 +93,7 @@ describe.skipIf(!PG_URL)("intake journal store on PostgreSQL", () => {
   function input(over: Partial<IntakeOperationInput> = {}): IntakeOperationInput {
     return {
       markerId: crypto.randomUUID().replace(/-/g, ""), fingerprint: "a".repeat(64), kind: "wp_inbox",
-      target: { source: SOURCE, path: WP_INBOX }, snapshotRevision: "2", route: "window", clientRequestId: "client-1",
+      target: { source: SOURCE, path: WP_INBOX }, snapshotRevision: "2", route: "window", admission: "confirm", clientRequestId: "client-1",
       gatewayRequestId: "gw-1", screenRulesVersion: "2026-12-13.6", now: new Date(), ...over,
     };
   }
@@ -179,6 +179,43 @@ describe.skipIf(!PG_URL)("intake journal store on PostgreSQL", () => {
     expect(await journal.markSent(row.markerId, "other-lease", "c".repeat(12), new Date())).toBe("lease_lost");
   });
 
+  it("never changes a row's admission: a takeover or promotion keeps it, a pre-038 row becomes 'confirm' only by confirming", async () => {
+    const owner = await person();
+    const journal = createPgIntakeJournal(env, owner, pool);
+    const past = new Date(Date.now() - 60 * 60 * 1000);
+
+    // A confirm row promoted, its lease run out unsent, then taken over by a call carrying direct_typed: still confirm.
+    const confirmRow = input();
+    await journal.requestConfirmation({ ...confirmRow, admission: "direct_typed" });
+    expect((await journal.getOperation(confirmRow.markerId))?.admission).toBe("confirm");
+    expect((await journal.claim({ ...confirmRow, admission: "direct_typed", leaseToken: "l-1", confirming: true, now: past })).claimed).toBe(true);
+    const takenOver = await journal.claim({ ...confirmRow, admission: "direct_typed", leaseToken: "l-2", confirming: false });
+    expect(takenOver).toMatchObject({ claimed: true, row: { admission: "confirm", leaseToken: "l-2" } });
+
+    const client = await (pool as unknown as { connect(): Promise<{ query(t: string, p: unknown[]): Promise<{ rows: Record<string, unknown>[] }>; release(): void }> }).connect();
+    try {
+      await client.query("SELECT set_config('app.user_id', $1, false)", [owner.accountId]);
+      // Rows as written before 038: admission NULL.
+      const legacyAwaiting = input();
+      const legacyUnsent = input({ kind: "inbox", target: { source: SOURCE, path: INBOX } });
+      await client.query(
+        `INSERT INTO knowledge.note_operations (user_id, marker_id, fingerprint, status, target_source, target_path, started_at, destination_kind)
+         VALUES ($1, $2, $3, 'awaiting_confirmation', $4, $5, NOW(), 'wp_inbox'), ($1, $6, $3, 'processing', $4, $7, $8, 'inbox')`,
+        [owner.accountId, legacyAwaiting.markerId, legacyAwaiting.fingerprint, SOURCE, WP_INBOX, legacyUnsent.markerId, INBOX, past]);
+      const promoted = await journal.claim({ ...legacyAwaiting, admission: "direct_typed", leaseToken: "l-3", confirming: true });
+      expect(promoted).toMatchObject({ claimed: true, row: { status: "processing", admission: "confirm" } });
+      // An unsent pre-038 row is never taken over, whatever the caller claims.
+      const refused = await journal.claim({ ...legacyUnsent, kind: "inbox", target: { source: SOURCE, path: INBOX }, admission: "direct_typed", leaseToken: "l-4", confirming: false });
+      expect(refused).toMatchObject({ claimed: false, row: { admission: null, leaseToken: null } });
+      // The column refuses any other value.
+      await expect(client.query("UPDATE knowledge.note_operations SET admission = 'other' WHERE marker_id = $1", [legacyUnsent.markerId]))
+        .rejects.toThrow(/admission_check/);
+    } finally {
+      await client.query("SELECT set_config('app.user_id', '', false)", []);
+      client.release();
+    }
+  });
+
   it("keeps each person's journal invisible to the others", async () => {
     const a = await person();
     const b = await person();
@@ -205,7 +242,7 @@ describe.skipIf(!PG_URL)("intake journal store on PostgreSQL", () => {
     const journal = createPgIntakeJournal(env, owner, pool);
     const result = await storeAdmittedIntake(
       { journal, openFile: async () => file, authorize: async () => null, now: () => new Date(), newLeaseToken: () => crypto.randomUUID() },
-      { intake: consumeAdmittedIntake(review.intake), owner, operationId: "pg-op-1", route: "siri", confirming: false, gatewayRequestId: "gw-42" },
+      { intake: consumeAdmittedIntake(review.intake), owner, operationId: "pg-op-1", route: "window", typedVerbatim: true, confirming: false, gatewayRequestId: "gw-42" },
     );
     expect(result).toMatchObject({ outcome: "done" });
     expect(content).toContain("Купить бумагу");
@@ -214,9 +251,9 @@ describe.skipIf(!PG_URL)("intake journal store on PostgreSQL", () => {
       // As the table owner, outside row level security, to see the stored columns exactly.
       await client.query("SELECT set_config('app.user_id', $1, false)", [owner.accountId]);
       const { rows } = await client.query(
-        "SELECT status, destination_kind, route, gateway_request_id, screen_rules_version, snapshot_revision FROM knowledge.note_operations WHERE user_id = $1",
+        "SELECT status, destination_kind, route, admission, gateway_request_id, screen_rules_version, snapshot_revision FROM knowledge.note_operations WHERE user_id = $1",
         [owner.accountId]);
-      expect(rows).toEqual([{ status: "done", destination_kind: "inbox", route: "siri", gateway_request_id: "gw-42", screen_rules_version: expect.any(String), snapshot_revision: "1" }]);
+      expect(rows).toEqual([{ status: "done", destination_kind: "inbox", route: "window", admission: "direct_typed", gateway_request_id: "gw-42", screen_rules_version: expect.any(String), snapshot_revision: "1" }]);
     } finally {
       await client.query("SELECT set_config('app.user_id', '', false)", []);
       client.release();
