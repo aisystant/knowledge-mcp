@@ -685,6 +685,16 @@ describe("dual-mode routing: private mode reaches the personal layer, never the 
     expect(res.result.content[0].text).toContain("ref");
     expect(personalGetDocumentWithSha).not.toHaveBeenCalled();
   });
+
+  it("get_document: refuses pattern_id, which reads the platform FPF source (WP-608 F35)", async () => {
+    const res = await callTool("get_document", { pattern_id: "A.1" }, "private") as
+      { result: { content: [{ text: string }]; isError?: boolean } };
+    expect(res.result.isError).toBe(true);
+    expect(JSON.parse(res.result.content[0].text)).toEqual(expect.objectContaining({ error: "invalid_arguments" }));
+    expect(res.result.content[0].text).toContain("knowledge_get_document");
+    expect(personalGetDocument).not.toHaveBeenCalled();
+    expect(personalGetDocumentWithSha).not.toHaveBeenCalled();
+  });
 });
 
 describe("WP-560 Ф22: wp_list / wp_card read the live governance repository", () => {
@@ -1177,7 +1187,9 @@ describe("private read contract", () => {
     const response = await handleMcpRequest({ jsonrpc: "2.0", id: 1, method: "tools/list" }, ENV, undefined, "private");
     const tools = (response.result as { tools: { name: string; inputSchema: { properties: Record<string, unknown> } }[] }).tools;
     expect(tools.find(tool => tool.name === "get_document")?.inputSchema.properties.cursor).toMatchObject({ type: "string", maxLength: 512 });
-    expect(TOOLS.find(tool => tool.name === "get_document")?.inputSchema.properties).not.toHaveProperty("cursor");
+    // WP-608 F35: the public definition has its own cursor, for pattern_id pages only.
+    expect((TOOLS.find(tool => tool.name === "get_document")?.inputSchema.properties as Record<string, { description: string; maxLength: number }>).cursor)
+      .toMatchObject({ maxLength: 1024, description: expect.stringContaining("pattern_id") });
     expect(JSON.stringify(TOOLS)).toBe(before);
   });
 
