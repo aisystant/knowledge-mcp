@@ -17,6 +17,8 @@ import {
 
 export interface Principal {
   userId: string;
+  /** Present only after gateway verification. Writes also require a signed agent. */
+  gateway?: { agentId?: string };
 }
 
 /**
@@ -167,7 +169,9 @@ export class JwtScopeGuard implements PrivateGuard {
   }
 
   async authorize(principal: Principal, opts: AuthorizeOpts): Promise<void> {
-    const required = opts.policy === "required";
+    // Delegation is a property of the authenticated caller, including every
+    // resolved note destination and every file generated during post creation.
+    const required = !!principal.gateway || opts.policy === "required";
     const mode = required ? "enforce" : opts.scopeGuardMode ?? "off";
     if (!opts.indicatorsDatabaseUrl && required) {
       throw new ScopeDeniedError({
@@ -175,7 +179,7 @@ export class JwtScopeGuard implements PrivateGuard {
         reason: "indicators_db_unavailable",
         denyResponse: {
           code: -32001,
-          message: "scope denied: deletion authorization is unavailable",
+          message: "scope denied: write authorization is unavailable",
           data: { reason: "indicators_db_unavailable", attempted_tool: opts.toolName },
         },
       });
@@ -197,6 +201,7 @@ export class JwtScopeGuard implements PrivateGuard {
         hasConflict,
         userId: principal.userId,
         agentId: declaredAgentId,
+        gateway: principal.gateway,
         requestId: opts.requestId,
         requireDeclaredAgentId: true,
         activeSources: opts.activeSources,
@@ -229,7 +234,7 @@ export class JwtScopeGuard implements PrivateGuard {
       tool: opts.toolName,
       source: source ?? null,
       path: path ?? null,
-      declared_agent_id: declaredAgentId ?? null,
+      declared_agent_id: principal.gateway ? principal.gateway.agentId ?? null : declaredAgentId ?? null,
       verdict: result.allow ? "allow" : "deny",
       reason: result.reason,
     }));

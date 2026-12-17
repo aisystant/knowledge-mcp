@@ -14,8 +14,13 @@ function getSigningKeys(url: string) {
   return keys;
 }
 
+export interface GatewayIdentity {
+  userId: string;
+  writeHash?: string;
+}
+
 /** An MCP assertion never accepts an end-user access token or an assertion for another service. */
-export async function verifyMcpGatewayAssertion(jwksUrl: string | undefined, token: string, mode: McpMode): Promise<string | null> {
+export async function verifyMcpGatewayAssertion(jwksUrl: string | undefined, token: string, mode: McpMode): Promise<GatewayIdentity | null> {
   if (!jwksUrl || !token) return null;
   const audience = mode === "private" ? "personal-knowledge-mcp" : "knowledge-mcp";
   try {
@@ -27,9 +32,12 @@ export async function verifyMcpGatewayAssertion(jwksUrl: string | undefined, tok
       maxTokenAge: "60s",
     });
     const subject = payload.sub;
-    if (payload.aud !== audience || payload.purpose !== "registry" || !(subject && subject === subject.trim())) return null;
+    if (payload.aud !== audience || !(subject && subject === subject.trim())) return null;
     if (subject === "SYSTEM" || subject.startsWith("service:")) return null;
-    return subject;
+    if (payload.purpose === "registry") return { userId: subject };
+    if (mode !== "private" || payload.purpose !== "secretary_write") return null;
+    if (typeof payload.request_hash !== "string" || !/^[0-9a-f]{64}$/.test(payload.request_hash)) return null;
+    return { userId: subject, writeHash: payload.request_hash };
   } catch {
     return null;
   }
