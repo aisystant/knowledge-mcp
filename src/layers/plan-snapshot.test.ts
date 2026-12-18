@@ -3,17 +3,26 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { ReadFailure } from "../read-failure.js";
-import { personalPlanSnapshot, type PlanSnapshotDependencies } from "./plan-snapshot.js";
-import type { UserContext, UserSource } from "./personal.js";
+import { defaultPlanSnapshotDependencies, personalPlanSnapshot, type PlanSnapshotDependencies } from "./plan-snapshot.js";
+import { getInstallationToken, resolveUserContext, type PersonalEnv, type UserContext, type UserSource } from "./personal.js";
+
+// Only the default wiring test uses these; every other test injects its own dependencies.
+vi.mock("./personal.js", () => ({
+  getInstallationToken: vi.fn(async () => "ghs_from_app"),
+  resolveUserContext: vi.fn(async () => ({ userId: null, sources: [], sourceNames: [] })),
+}));
 
 const USER_ID = "11111111-1111-1111-1111-111111111111";
 const OWNER = "TserenTserenov";
 const REPO = "DS-my-strategy";
 const API = `https://api.github.com/repos/${OWNER}/${REPO}`;
 const PATH = "current/WeekPlan W52 2026.md";
-const ENCODED_PATH = "current/WeekPlan%20W52%202026.md";
+const FILE_NAME = "WeekPlan W52 2026.md";
 const COMMIT = "1".repeat(40);
 const HEAD = "2".repeat(40);
+// Tree SHAs of current/ at the commit and at the head.
+const DIR_AT_COMMIT = "a".repeat(40);
+const DIR_AT_HEAD = "b".repeat(40);
 const TOKEN = "ghs_installation_token_value";
 
 // UTF-8 BOM + CRLF line endings: the proof must hash these bytes, not a decoded/normalized text.
@@ -42,14 +51,31 @@ function base64(bytes: Uint8Array): string {
 
 type Route = Response | (() => Response | Promise<Response>);
 
+const PLAN_ENTRY = { path: FILE_NAME, mode: "100644", type: "blob", sha: PLAN_BLOB_SHA, size: PLAN_BYTES.length };
+
+function tree(entries: unknown[], truncated = false): Response {
+  return json({ tree: entries, truncated });
+}
+
+function planDirectory(): Response {
+  return tree([PLAN_ENTRY, { path: "notes.md", mode: "100644", type: "blob", sha: "c".repeat(40), size: 3 }]);
+}
+
+function rootTree(directorySha: string): Response {
+  return tree([{ path: "README.md", mode: "100644", type: "blob", sha: "d".repeat(40), size: 9 },
+    { path: "current", mode: "040000", type: "tree", sha: directorySha }]);
+}
+
 /** Routes for a plan that is unchanged from COMMIT to HEAD on the default branch. */
 function currentPlanRoutes(): Record<string, Route> {
   return {
     [API]: json({ id: 501, full_name: `${OWNER}/${REPO}`, default_branch: "main" }),
     [`${API}/branches/main`]: json({ name: "main", commit: { sha: HEAD } }),
     [`${API}/compare/${COMMIT}...${HEAD}?per_page=1`]: json({ status: "ahead", ahead_by: 1, behind_by: 0 }),
-    [`${API}/contents/${ENCODED_PATH}?ref=${COMMIT}`]: json({ type: "file", sha: PLAN_BLOB_SHA, size: PLAN_BYTES.length }),
-    [`${API}/contents/${ENCODED_PATH}?ref=${HEAD}`]: json({ type: "file", sha: PLAN_BLOB_SHA, size: PLAN_BYTES.length }),
+    [`${API}/git/trees/${COMMIT}`]: rootTree(DIR_AT_COMMIT),
+    [`${API}/git/trees/${DIR_AT_COMMIT}`]: planDirectory(),
+    [`${API}/git/trees/${HEAD}`]: rootTree(DIR_AT_HEAD),
+    [`${API}/git/trees/${DIR_AT_HEAD}`]: planDirectory(),
     [`${API}/git/blobs/${PLAN_BLOB_SHA}`]: json({ sha: PLAN_BLOB_SHA, encoding: "base64", size: PLAN_BYTES.length,
       // GitHub wraps base64 at 60 columns; the decoder must ignore the newlines.
       content: base64(PLAN_BYTES).replace(/(.{20})/g, "$1\n") }),
@@ -137,7 +163,9 @@ describe("personalPlanSnapshot (WP-602 F18)", () => {
     const result = await personalPlanSnapshot(USER_ID, ARGS, deps());
     expect(result).toMatchObject({ ok: true, commit: COMMIT, head: COMMIT, snapshot_sha256: PLAN_SHA256 });
     expect(calls.some(call => call.url.includes("/compare/"))).toBe(false);
-    expect(calls.filter(call => call.url.includes("/contents/"))).toHaveLength(1);
+    // One walk (root, then current/), not one per ref.
+    expect(calls.filter(call => call.url.includes("/git/trees/")).map(call => call.url))
+      .toEqual([`${API}/git/trees/${COMMIT}`, `${API}/git/trees/${DIR_AT_COMMIT}`]);
   });
 
   it("matches the repository name case-insensitively and answers with the stored name", async () => {
@@ -198,40 +226,64 @@ describe("personalPlanSnapshot (WP-602 F18)", () => {
   it.each(["behind", "diverged"])("not_on_default_branch when the commit is %s the head", async status => {
     stubGitHub({ ...currentPlanRoutes(), [`${API}/compare/${COMMIT}...${HEAD}?per_page=1`]: json({ status }) });
     expect(await personalPlanSnapshot(USER_ID, ARGS, deps())).toEqual({ ok: false, reason: "not_on_default_branch" });
-    expect(calls.some(call => call.url.includes("/contents/"))).toBe(false);
+    expect(calls.some(call => call.url.includes("/git/trees/"))).toBe(false);
   });
 
-  it("commit_not_found when the compare answers 404", async () => {
-    const routes = currentPlanRoutes();
-    delete routes[`${API}/compare/${COMMIT}...${HEAD}?per_page=1`];
-    stubGitHub(routes);
-    expect(await personalPlanSnapshot(USER_ID, ARGS, deps())).toEqual({ ok: false, reason: "commit_not_found" });
+  describe("compare 404", () => {
+    const withoutCompare = () => {
+      const routes = currentPlanRoutes();
+      delete routes[`${API}/compare/${COMMIT}...${HEAD}?per_page=1`];
+      return routes;
+    };
+
+    it("commit_not_found when the commit itself does not exist", async () => {
+      stubGitHub(withoutCompare());
+      expect(await personalPlanSnapshot(USER_ID, ARGS, deps())).toEqual({ ok: false, reason: "commit_not_found" });
+      expect(calls.map(call => call.url)).toContain(`${API}/git/commits/${COMMIT}`);
+    });
+
+    it("not_on_default_branch when the commit exists but shares no ancestor with the head", async () => {
+      stubGitHub({ ...withoutCompare(), [`${API}/git/commits/${COMMIT}`]: json({ sha: COMMIT }) });
+      expect(await personalPlanSnapshot(USER_ID, ARGS, deps())).toEqual({ ok: false, reason: "not_on_default_branch" });
+    });
   });
 
-  it("path_not_found when the file is missing at the commit", async () => {
-    const routes = currentPlanRoutes();
-    delete routes[`${API}/contents/${ENCODED_PATH}?ref=${COMMIT}`];
-    stubGitHub(routes);
-    expect(await personalPlanSnapshot(USER_ID, ARGS, deps())).toEqual({ ok: false, reason: "path_not_found" });
-    expect(calls.some(call => call.url.includes("/git/blobs/"))).toBe(false);
+  describe("path_not_found at the commit", () => {
+    it.each<[string, unknown[]]>([
+      ["the file is missing", [{ path: "notes.md", mode: "100644", type: "blob", sha: "c".repeat(40) }]],
+      ["the path is a directory", [{ path: FILE_NAME, mode: "040000", type: "tree", sha: "e".repeat(40) }]],
+      ["the path is a symlink", [{ path: FILE_NAME, mode: "120000", type: "blob", sha: "e".repeat(40), size: 12 }]],
+      ["the path is a submodule", [{ path: FILE_NAME, mode: "160000", type: "commit", sha: "e".repeat(40) }]],
+    ])("when %s", async (_case, entries) => {
+      stubGitHub({ ...currentPlanRoutes(), [`${API}/git/trees/${DIR_AT_COMMIT}`]: tree(entries) });
+      expect(await personalPlanSnapshot(USER_ID, ARGS, deps())).toEqual({ ok: false, reason: "path_not_found" });
+      expect(calls.some(call => call.url.includes("/git/blobs/"))).toBe(false);
+    });
+
+    it("when a parent directory is a file", async () => {
+      stubGitHub({ ...currentPlanRoutes(), [`${API}/git/trees/${COMMIT}`]: tree([{ path: "current", mode: "100644", type: "blob", sha: "e".repeat(40) }]) });
+      expect(await personalPlanSnapshot(USER_ID, ARGS, deps())).toEqual({ ok: false, reason: "path_not_found" });
+      expect(calls.some(call => call.url.includes(DIR_AT_COMMIT))).toBe(false);
+    });
+
+    it("accepts an executable regular file", async () => {
+      stubGitHub({ ...currentPlanRoutes(),
+        [`${API}/git/trees/${DIR_AT_COMMIT}`]: tree([{ ...PLAN_ENTRY, mode: "100755" }]),
+        [`${API}/git/trees/${DIR_AT_HEAD}`]: tree([{ ...PLAN_ENTRY, mode: "100755" }]) });
+      expect(await personalPlanSnapshot(USER_ID, ARGS, deps())).toMatchObject({ ok: true, snapshot_sha256: PLAN_SHA256 });
+    });
   });
 
-  it("path_not_found when the path is a directory at the commit", async () => {
-    stubGitHub({ ...currentPlanRoutes(), [`${API}/contents/${ENCODED_PATH}?ref=${COMMIT}`]: json([{ type: "file", name: "x.md" }]) });
-    expect(await personalPlanSnapshot(USER_ID, ARGS, deps())).toEqual({ ok: false, reason: "path_not_found" });
-  });
-
-  it("snapshot_not_current when the head has another blob of the file", async () => {
-    stubGitHub({ ...currentPlanRoutes(), [`${API}/contents/${ENCODED_PATH}?ref=${HEAD}`]: json({ type: "file", sha: "f".repeat(40), size: 10 }) });
-    expect(await personalPlanSnapshot(USER_ID, ARGS, deps())).toEqual({ ok: false, reason: "snapshot_not_current" });
-    expect(calls.some(call => call.url.includes("/git/blobs/"))).toBe(false);
-  });
-
-  it("snapshot_not_current when the file was deleted by the head", async () => {
-    const routes = currentPlanRoutes();
-    delete routes[`${API}/contents/${ENCODED_PATH}?ref=${HEAD}`];
-    stubGitHub(routes);
-    expect(await personalPlanSnapshot(USER_ID, ARGS, deps())).toEqual({ ok: false, reason: "snapshot_not_current" });
+  describe("snapshot_not_current", () => {
+    it.each<[string, unknown[]]>([
+      ["the head has another blob of the file", [{ ...PLAN_ENTRY, sha: "f".repeat(40) }]],
+      ["the file was deleted by the head", []],
+      ["the file became a symlink at the head", [{ ...PLAN_ENTRY, mode: "120000" }]],
+    ])("when %s", async (_case, entries) => {
+      stubGitHub({ ...currentPlanRoutes(), [`${API}/git/trees/${DIR_AT_HEAD}`]: tree(entries) });
+      expect(await personalPlanSnapshot(USER_ID, ARGS, deps())).toEqual({ ok: false, reason: "snapshot_not_current" });
+      expect(calls.some(call => call.url.includes("/git/blobs/"))).toBe(false);
+    });
   });
 
   describe("unavailable", () => {
@@ -239,7 +291,8 @@ describe("personalPlanSnapshot (WP-602 F18)", () => {
       ["repository", API],
       ["branch head", `${API}/branches/main`],
       ["compare", `${API}/compare/${COMMIT}...${HEAD}?per_page=1`],
-      ["contents", `${API}/contents/${ENCODED_PATH}?ref=${COMMIT}`],
+      ["root tree", `${API}/git/trees/${COMMIT}`],
+      ["directory tree at the head", `${API}/git/trees/${DIR_AT_HEAD}`],
       ["blob", `${API}/git/blobs/${PLAN_BLOB_SHA}`],
     ])("on a GitHub 5xx from the %s read", async (_stage, url) => {
       stubGitHub({ ...currentPlanRoutes(), [url]: json({ message: "Server Error" }, 503) });
@@ -279,6 +332,18 @@ describe("personalPlanSnapshot (WP-602 F18)", () => {
       expect(await personalPlanSnapshot(USER_ID, ARGS, deps())).toEqual({ ok: false, reason: "unavailable" });
     });
 
+    it("when a walked tree answers 404 mid-run (access lost, not absence)", async () => {
+      const routes = currentPlanRoutes();
+      delete routes[`${API}/git/trees/${DIR_AT_COMMIT}`];
+      stubGitHub(routes);
+      expect(await personalPlanSnapshot(USER_ID, ARGS, deps())).toEqual({ ok: false, reason: "unavailable" });
+    });
+
+    it("when a truncated tree listing lacks the entry", async () => {
+      stubGitHub({ ...currentPlanRoutes(), [`${API}/git/trees/${DIR_AT_COMMIT}`]: tree([], true) });
+      expect(await personalPlanSnapshot(USER_ID, ARGS, deps())).toEqual({ ok: false, reason: "unavailable" });
+    });
+
     it("on an unknown compare status", async () => {
       stubGitHub({ ...currentPlanRoutes(), [`${API}/compare/${COMMIT}...${HEAD}?per_page=1`]: json({ status: "weird" }) });
       expect(await personalPlanSnapshot(USER_ID, ARGS, deps())).toEqual({ ok: false, reason: "unavailable" });
@@ -306,6 +371,7 @@ describe("personalPlanSnapshot (WP-602 F18)", () => {
       ["a missing commit", { repo: REPO, path: PATH }],
       ["a non-string path", { ...ARGS, path: 42 }],
       ["an extra property", { ...ARGS, owner: OWNER }],
+      ["a 'meta' key that is not _meta", { ...ARGS, meta: {} }],
       ["an account in arguments", { ...ARGS, user_id: "someone-else" }],
       ["not an object", "repo=DS-my-strategy"],
       ["an array", [REPO, PATH, COMMIT]],
@@ -317,6 +383,12 @@ describe("personalPlanSnapshot (WP-602 F18)", () => {
       expect(calls).toHaveLength(0);
     });
 
+    it("accepts and ignores _meta", async () => {
+      stubGitHub(currentPlanRoutes());
+      const result = await personalPlanSnapshot(USER_ID, { ...ARGS, _meta: { agent_id: "claude-code" } }, deps());
+      expect(result).toMatchObject({ ok: true, snapshot_sha256: PLAN_SHA256 });
+    });
+
     it("accepts a path of exactly 300 chars with spaces", async () => {
       const path = `current/${"x ".repeat(144)}x.md`;
       expect(path).toHaveLength(300);
@@ -326,5 +398,20 @@ describe("personalPlanSnapshot (WP-602 F18)", () => {
       expect(result).toEqual({ ok: false, reason: "unavailable" });
       expect(calls.length).toBeGreaterThan(0);
     });
+  });
+});
+
+describe("defaultPlanSnapshotDependencies (WP-602 F18)", () => {
+  const env: PersonalEnv = { GITHUB_APP_ID: "app-1" };
+
+  it("mints a read-only token narrowed to the source's repository", async () => {
+    const lease = await defaultPlanSnapshotDependencies(env).lease(context(), source(), new AbortController().signal);
+    expect(lease?.token).toBe("ghs_from_app");
+    expect(getInstallationToken).toHaveBeenCalledWith(env, USER_ID, REPO, expect.any(Function), "read");
+  });
+
+  it("resolves sources including those whose index is being rebuilt", async () => {
+    await defaultPlanSnapshotDependencies(env).resolveContext(USER_ID);
+    expect(resolveUserContext).toHaveBeenCalledWith(env, USER_ID, { includeReindexing: true });
   });
 });

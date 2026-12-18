@@ -1,11 +1,16 @@
-// WP-602 F18: proof that a participant's plan file is a real, current snapshot in a repository
-// they connected, so the gateway can record "weekly plan revised" (event week_plan_revised).
+// WP-602 F18: proof used by the gateway before it records "weekly plan revised" (week_plan_revised).
+//
+// What it proves, and only that: `path` is a current regular file (not a symlink) on the default
+// branch of a repository the caller has connected, `commit` is that branch head or its ancestor,
+// the file's blob is the same at `commit` and at the head, and the SHA-256 of its raw bytes.
+// It proves neither authorship nor that the file is a plan: the gateway owns those semantics.
+//
 // Read-only: no writes to GitHub or the database. The participant is only the verified caller;
 // no account is ever taken from arguments. Results never carry file contents, owner logins or
 // tokens, and logs carry only reason codes.
 
 import { ReadFailure, fetchReadResponse, readJson, withReadDeadline } from "../read-failure.js";
-import { githubBranchApiUrl, encodeGitHubContentsPath, normalizeRepositoryPath } from "../repository-path.js";
+import { githubBranchApiUrl, normalizeRepositoryPath } from "../repository-path.js";
 import { getInstallationToken, resolveUserContext, type PersonalEnv, type UserContext, type UserSource } from "./personal.js";
 import { repositoryToken } from "./team-github.js";
 
@@ -41,13 +46,16 @@ const COMMIT_SHA = /^[0-9a-f]{40}$/;
 const GIT_OBJECT_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 const PATH_MAX_LENGTH = 300;
-const ARGUMENT_NAMES = new Set(["repo", "path", "commit"]);
+// _meta (agent_id and the like) reaches every private tool's arguments; it is accepted and ignored.
+const ARGUMENT_NAMES = new Set(["repo", "path", "commit", "_meta"]);
+// Git tree entry modes of a regular file; 120000 is a symlink, 160000 a submodule.
+const REGULAR_FILE_MODES = new Set(["100644", "100755"]);
 // A plan is a few KB; the cap only keeps a hostile blob from exhausting the worker's memory.
 const BLOB_MAX_BYTES = 10 * 1024 * 1024;
 
 export const PLAN_SNAPSHOT_TOOL = {
   name: PLAN_SNAPSHOT_TOOL_NAME,
-  description: "Prove that a file in one of your connected repositories is a current snapshot on the default branch: given repo (name only), path and a full commit SHA, returns the commit, the default branch head, the Git blob SHA and the SHA-256 of the file's raw bytes. Read-only; returns no file contents. Used by the gateway before it records a weekly plan revision.",
+  description: "Prove that a regular file in one of your connected repositories is a current snapshot on the default branch: given repo (name only), path and a full commit SHA, returns the commit, the default branch head, the Git blob SHA and the SHA-256 of the file's raw bytes. Proves neither authorship nor what the file is. Read-only; returns no file contents. Used by the gateway before it records a weekly plan revision.",
   inputSchema: {
     type: "object",
     additionalProperties: false,
@@ -123,6 +131,10 @@ function decodeBase64(encoded: string): Uint8Array<ArrayBuffer> | null {
 }
 
 const invalidResponse = () => new ReadFailure("dependency_invalid_response", "github_content");
+// A 404 on an object this run already saw (the commit, a walked tree, a named blob) is lost access, not absence.
+const lostAccess = () => new ReadFailure("dependency_unavailable", "github_content", 404);
+
+interface TreeEntry { path?: unknown; mode?: unknown; type?: unknown; sha?: unknown; size?: unknown }
 
 /** GitHub reads for one repository under one lease. A 404 is returned as null; any other failure throws ReadFailure. */
 function githubReader(owner: string, repo: string, token: string, signal: AbortSignal) {
@@ -153,23 +165,44 @@ function githubReader(owner: string, repo: string, token: string, signal: AbortS
       if (typeof sha !== "string" || !COMMIT_SHA.test(sha)) throw invalidResponse();
       return sha;
     },
-    /** Compare status of base...head ("ahead", "identical", "behind", "diverged"); null when GitHub does not know base. */
+    /** Compare status of base...head ("ahead", "identical", "behind", "diverged"); null on 404 (unknown base or no common ancestor). */
     compare: async (baseSha: string, headSha: string): Promise<string | null> => {
       const body = await object(`${base}/compare/${baseSha}...${headSha}?per_page=1`);
       if (body === null) return null;
       if (typeof body.status !== "string") throw invalidResponse();
       return body.status;
     },
-    /** Blob SHA and size of a regular file at ref; null when the path is missing or is not a file. */
+    commitExists: async (sha: string): Promise<boolean> => (await object(`${base}/git/commits/${sha}`)) !== null,
+    /**
+     * Blob SHA and size of a regular file at `path` in commit `ref`; null when the path is absent or
+     * is anything else (symlink, submodule, directory). Walks the trees one directory per request:
+     * the contents API follows symlinks and would answer with the target's blob.
+     */
     fileAt: async (path: string, ref: string): Promise<{ sha: string; size: number | null } | null> => {
-      const body = await get(`${base}/contents/${encodeGitHubContentsPath(path)}?ref=${ref}`);
-      if (body === null || Array.isArray(body) || body.type !== "file") return null;
-      if (typeof body.sha !== "string" || !GIT_OBJECT_SHA.test(body.sha)) throw invalidResponse();
-      return { sha: body.sha, size: typeof body.size === "number" ? body.size : null };
+      const segments = path.split("/");
+      let tree = ref;
+      for (const [index, name] of segments.entries()) {
+        const body = await object(`${base}/git/trees/${tree}`);
+        if (body === null) throw lostAccess();
+        if (!Array.isArray(body.tree)) throw invalidResponse();
+        const entry = (body.tree as TreeEntry[]).find(candidate => candidate?.path === name);
+        // A truncated listing cannot prove the entry is absent.
+        if (!entry) { if (body.truncated === true) throw invalidResponse(); return null; }
+        if (typeof entry.sha !== "string" || !GIT_OBJECT_SHA.test(entry.sha)) throw invalidResponse();
+        if (index < segments.length - 1) {
+          if (entry.type !== "tree") return null;
+          tree = entry.sha;
+          continue;
+        }
+        if (entry.type !== "blob" || typeof entry.mode !== "string" || !REGULAR_FILE_MODES.has(entry.mode)) return null;
+        return { sha: entry.sha, size: typeof entry.size === "number" ? entry.size : null };
+      }
+      return null;
     },
     blobBytes: async (sha: string): Promise<Uint8Array<ArrayBuffer>> => {
       const body = await object(`${base}/git/blobs/${sha}`);
-      if (!body || body.encoding !== "base64" || typeof body.content !== "string") throw invalidResponse();
+      if (!body) throw lostAccess();
+      if (body.encoding !== "base64" || typeof body.content !== "string") throw invalidResponse();
       const bytes = decodeBase64(body.content);
       if (!bytes || (typeof body.size === "number" && body.size !== bytes.length)) throw invalidResponse();
       return bytes;
@@ -191,7 +224,8 @@ async function proveSnapshot(
   const head = await github.branchHead(repository.default_branch);
   if (request.commit !== head) {
     const status = await github.compare(request.commit, head);
-    if (status === null) return { ok: false, reason: "commit_not_found" };
+    // 404 is both "no such commit" and "no common ancestor"; only the first is commit_not_found.
+    if (status === null) return { ok: false, reason: await github.commitExists(request.commit) ? "not_on_default_branch" : "commit_not_found" };
     if (status === "behind" || status === "diverged") return { ok: false, reason: "not_on_default_branch" };
     if (status !== "ahead" && status !== "identical") throw invalidResponse();
   }
@@ -216,7 +250,9 @@ async function proveSnapshot(
 
 export function defaultPlanSnapshotDependencies(env: PersonalEnv): PlanSnapshotDependencies {
   return {
-    resolveContext: userId => resolveUserContext(env, userId),
+    // The proof reads GitHub live and never the index, so a source whose index is being rebuilt
+    // (a full reindex, a fresh connect) is still connected for it.
+    resolveContext: userId => resolveUserContext(env, userId, { includeReindexing: true }),
     lease: (ctx, source, signal) => repositoryToken(env, ctx, source.source, "read", () => getInstallationToken(
       env, ctx.userId, source.githubRepo,
       (input, init) => fetchReadResponse(input, init ?? {}, "github_token", signal), "read")),
