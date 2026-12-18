@@ -4,7 +4,9 @@ import {
   type IntakeToolContext,
 } from "./intake-tool.js";
 import { createDestinationSnapshot, verifyOwner, type EnabledDestination, type VerifiedOwner } from "./layers/intake-destinations.js";
-import { INBOX, MemoryJournal, MemoryRepo, SOURCE, WP_INBOX } from "./test-support/intake-fakes.js";
+import { INBOX, key, MemoryJournal, MemoryRepo, SOURCE, WP_INBOX } from "./test-support/intake-fakes.js";
+import type { MemoryNoteTestTarget } from "./layers/memory-note-intake.js";
+import { NOTE_ID, proposalText } from "./layers/memory-note-intake.test.js";
 
 vi.mock("./auth.js", async importOriginal => ({
   ...(await importOriginal<typeof import("./auth.js")>()),
@@ -30,6 +32,7 @@ function context(token = "token-1", principalAccountId = "account-1") {
     saved: [] as Array<{ account: string; entry: EnabledDestination }>,
     writable: true,
     checked: [] as Array<{ source: string; path: string }>,
+    expected: [] as Array<{ repository: string; branch: string } | undefined>,
     noteInbox: { source: SOURCE, path: INBOX, enabled: true } as { source: string; path: string; enabled: boolean } | null,
   };
   const tool: IntakeToolContext = {
@@ -42,8 +45,9 @@ function context(token = "token-1", principalAccountId = "account-1") {
       list.entries = [...list.entries.filter(other => !same(other)), entry];
       return String(++list.revision);
     },
-    checkWritable: async target => {
+    checkWritable: async (target, expected) => {
       settings.checked.push(target);
+      settings.expected.push(expected);
       return { ready: settings.writable, checks: { source_connected: true, write_access: settings.writable } };
     },
     readNoteInbox: async () => settings.noteInbox,
@@ -54,6 +58,7 @@ function context(token = "token-1", principalAccountId = "account-1") {
     },
     openFile: async target => repo.access(target.path),
     authorizeWrite: async () => null,
+    memoryNoteTargets: [] as MemoryNoteTestTarget[],
     gatewayRequestId: "gw-1",
     clientRoute: null,
     typedVerbatim: false,
@@ -207,7 +212,7 @@ describe("handleIntakeToolCall: enable and disable destinations", () => {
     expect((wpOff as { payload: { message: string } }).payload.message).not.toContain("note_inbox");
   });
 
-  it("refuses to enable memory notes until WP-73 answers, without any check", async () => {
+  it("refuses to enable memory notes outside the test path, without any check", async () => {
     const { tool, settings } = context();
     expect(await handleIntakeToolCall(change("enable", { kind: "memory_note", source: "example/memory", path: undefined }), tool))
       .toMatchObject({ kind: "ok", payload: { success: false, outcome: "kind_not_available" } });
@@ -356,5 +361,127 @@ describe("the hand-typed attestation comes only from the gateway (pilot 15.12, h
       expect(repo.puts).toBe(0);
       expect(journal()?.rows.size ?? 0).toBe(0);
     }
+  });
+});
+
+describe("handleIntakeToolCall: memory_note test path (WP-589 F29, I-48)", () => {
+  const MEMORY = "tester/PD-memory-test";
+  const PATH = `notes/proverka-zapisi-iz-okna--${NOTE_ID}.md`;
+  const TARGET: MemoryNoteTestTarget = { accountId: "account-1", source: MEMORY, repository: MEMORY, branch: "main" };
+  const memory = (over: Record<string, unknown> = {}) =>
+    ({ action: "write", operation_id: "mem-op-1", kind: "memory_note", source: MEMORY, text: proposalText(), ...over });
+  const change = (action: string, over: Record<string, unknown> = {}) => ({ action, ...over });
+
+  async function enabled(targets: MemoryNoteTestTarget[] = [TARGET]) {
+    const setup = context();
+    setup.tool.memoryNoteTargets = targets;
+    const openJournal = setup.tool.openJournal;
+    setup.tool.openJournal = owner => {
+      const journal = openJournal(owner) as MemoryJournal;
+      journal.enabled.add(key("memory_note", MEMORY, ""));
+      return journal;
+    };
+    const on = await handleIntakeToolCall(change("enable", { kind: "memory_note", source: MEMORY, path: undefined }), setup.tool);
+    return { ...setup, on };
+  }
+
+  it("stays refused for an account or source not in INTAKE_MEMORY_NOTE_TEST, before the journal", async () => {
+    const { tool, repo, opened, settings } = context();
+    expect(await handleIntakeToolCall(memory(), tool)).toMatchObject({ kind: "ok", payload: { outcome: "kind_not_available" } });
+    tool.memoryNoteTargets = [{ ...TARGET, accountId: "account-2" }];
+    expect(await handleIntakeToolCall(memory(), tool)).toMatchObject({ payload: { outcome: "kind_not_available" } });
+    tool.memoryNoteTargets = [{ ...TARGET, source: "tester/PD-memory" }];
+    expect(await handleIntakeToolCall(change("enable", { kind: "memory_note", source: MEMORY, path: undefined }), tool))
+      .toMatchObject({ payload: { outcome: "kind_not_available" } });
+    expect(opened).toEqual([]);
+    expect(settings.checked).toEqual([]);
+    expect(repo.puts).toBe(0);
+  });
+
+  it("enables the test destination only after checking that exact repository and branch", async () => {
+    const { on, settings } = await enabled();
+    expect(on).toMatchObject({ kind: "ok", payload: { success: true, enabled: true } });
+    expect(settings.checked).toEqual([{ source: MEMORY, path: "notes" }]);
+    expect(settings.expected).toEqual([{ repository: MEMORY, branch: "main" }]);
+  });
+
+  it("asks for confirmation, writes one note v2 at the path the platform built, and never twice", async () => {
+    const { tool, repo, journal } = await enabled();
+    expect(await handleIntakeToolCall(memory(), tool)).toMatchObject({
+      payload: { outcome: "confirmation_required", destination: { kind: "memory_note", source: MEMORY, path: PATH }, provenance_codes: [] },
+    });
+    expect(repo.puts).toBe(0);
+    const done = await handleIntakeToolCall(memory({ action: "confirm" }), tool);
+    expect(done).toMatchObject({ payload: { success: true, outcome: "done", destination: { path: PATH } } });
+    const note = repo.files.get(PATH) ?? "";
+    expect(note).toContain(`id: ${NOTE_ID}\n`);
+    expect(note).toContain("version: 1\n");
+    expect(note).toMatch(/source: \{ channel: "platform-intake:unknown", ref: "intake-operation:[0-9a-f]{32}", kind: "note"/);
+    expect(repo.commits).toEqual([expect.stringMatching(/^memory: note saved /)]);
+    expect(await handleIntakeToolCall(memory({ action: "confirm" }), tool)).toMatchObject({ payload: { outcome: "done", idempotent_replay: true } });
+    expect(repo.puts).toBe(1);
+    expect(JSON.stringify([...journal()!.rows.values()])).not.toContain("Выдуманный");
+  });
+
+  it("resolves a lost GitHub answer by reading the note, never by a second write", async () => {
+    const { tool, repo } = await enabled();
+    repo.putModes = ["unknown_after_apply"];
+    await handleIntakeToolCall(memory(), tool);
+    expect(await handleIntakeToolCall(memory({ action: "confirm" }), tool)).toMatchObject({ payload: { outcome: "unknown" } });
+    const later = { ...tool, now: () => new Date("2026-12-13T10:05:00Z") };
+    expect(await handleIntakeToolCall(memory({ action: "confirm" }), later)).toMatchObject({ payload: { outcome: "done", idempotent_replay: true } });
+    expect(repo.puts).toBe(1);
+  });
+
+  it("refuses a path from the window and a confirm with another text", async () => {
+    const { tool, repo } = await enabled();
+    expect(await handleIntakeToolCall(memory({ path: "notes/other.md" }), tool)).toMatchObject({ kind: "invalid" });
+    await handleIntakeToolCall(memory(), tool);
+    const other = proposalText({ body: "Другой выдуманный факт." });
+    expect(await handleIntakeToolCall(memory({ action: "confirm", text: other }), tool)).toMatchObject({ payload: { outcome: "operation_conflict" } });
+    expect(repo.puts).toBe(0);
+  });
+
+  it("does not overwrite an existing note on create, and edits only the version shown to the person", async () => {
+    const { tool, repo } = await enabled();
+    repo.files.set(PATH, "---\nschema_version: 2\nid: " + NOTE_ID + "\n---\nправка владельца\n");
+    await handleIntakeToolCall(memory(), tool);
+    expect(await handleIntakeToolCall(memory({ action: "confirm" }), tool)).toMatchObject({ payload: { outcome: "failed", message: expect.stringContaining("уже есть") } });
+    expect(repo.files.get(PATH)).toContain("правка владельца");
+
+    repo.files.delete(PATH);
+    await handleIntakeToolCall(memory({ operation_id: "mem-op-2" }), tool);
+    await handleIntakeToolCall(memory({ operation_id: "mem-op-2", action: "confirm" }), tool);
+    const created = repo.files.get(PATH)!;
+    const shown = (await repo.access(PATH).read() as { sha: string }).sha;
+    const edited = proposalText({ body: "Уточнённый выдуманный факт." });
+
+    const stale = memory({ operation_id: "mem-op-3", text: edited, expected_version: "0".repeat(40) });
+    await handleIntakeToolCall(stale, tool);
+    expect(await handleIntakeToolCall({ ...stale, action: "confirm" }, tool)).toMatchObject({ payload: { outcome: "failed", message: expect.stringContaining("версия владельца") } });
+    expect(repo.files.get(PATH)).toBe(created);
+
+    const edit = memory({ operation_id: "mem-op-4", text: edited, expected_version: shown });
+    await handleIntakeToolCall(edit, tool);
+    expect(await handleIntakeToolCall({ ...edit, action: "confirm" }, tool)).toMatchObject({ payload: { outcome: "done" } });
+    const after = repo.files.get(PATH)!;
+    expect(after).toContain("version: 2\n");
+    const sourceLine = (text: string) => text.split("\n").find(line => line.startsWith("source: "));
+    expect(sourceLine(after)).toBe(sourceLine(created));
+    expect(after.endsWith("Уточнённый выдуманный факт.\n")).toBe(true);
+  });
+
+  it("re-checks the repository on every call, quarantines secrets, refuses hot and offers no undo", async () => {
+    const { tool, repo, settings } = await enabled();
+    settings.writable = false;
+    expect(await handleIntakeToolCall(memory(), tool)).toMatchObject({ payload: { outcome: "no_access" } });
+    settings.writable = true;
+    expect(await handleIntakeToolCall(memory({ text: proposalText({ body: SECRET_TEXT }) }), tool)).toMatchObject({ payload: { outcome: "quarantine" } });
+    expect(await handleIntakeToolCall(memory({ text: proposalText().replace("horizon: warm", "horizon: hot") }), tool)).toMatchObject({ kind: "invalid" });
+    await handleIntakeToolCall(memory(), tool);
+    await handleIntakeToolCall(memory({ action: "confirm" }), tool);
+    expect(await handleIntakeToolCall({ action: "undo", operation_id: "mem-op-1" }, tool))
+      .toMatchObject({ payload: { outcome: "invalid_request", message: expect.stringContaining("Отмены у заметки памяти нет") } });
+    expect(repo.files.has(PATH)).toBe(true);
   });
 });
