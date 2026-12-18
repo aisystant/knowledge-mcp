@@ -6,7 +6,7 @@ import {
 import { createDestinationSnapshot, verifyOwner, type EnabledDestination, type VerifiedOwner } from "./layers/intake-destinations.js";
 import { INBOX, key, MemoryJournal, MemoryRepo, SOURCE, WP_INBOX } from "./test-support/intake-fakes.js";
 import type { MemoryNoteTestTarget } from "./layers/memory-note-intake.js";
-import { NOTE_ID, proposalText } from "./layers/memory-note-intake.test.js";
+import { NOTE_ID, proposalText } from "./test-support/memory-note-fixtures.js";
 
 vi.mock("./auth.js", async importOriginal => ({
   ...(await importOriginal<typeof import("./auth.js")>()),
@@ -402,7 +402,7 @@ describe("handleIntakeToolCall: memory_note test path (WP-589 F29, I-48)", () =>
     const { on, settings } = await enabled();
     expect(on).toMatchObject({ kind: "ok", payload: { success: true, enabled: true } });
     expect(settings.checked).toEqual([{ source: MEMORY, path: "notes" }]);
-    expect(settings.expected).toEqual([{ repository: MEMORY, branch: "main" }]);
+    expect(settings.expected).toEqual([{ repository: MEMORY, branch: "main", path: "notes" }]);
   });
 
   it("asks for confirmation, writes one note v2 at the path the platform built, and never twice", async () => {
@@ -423,6 +423,23 @@ describe("handleIntakeToolCall: memory_note test path (WP-589 F29, I-48)", () =>
     expect(JSON.stringify([...journal()!.rows.values()])).not.toContain("Выдуманный");
   });
 
+  it("resolves a lost answer on an edit by reading the edited note, not as removed", async () => {
+    const { tool, repo } = await enabled();
+    await handleIntakeToolCall(memory(), tool);
+    await handleIntakeToolCall(memory({ action: "confirm" }), tool);
+    const shown = (await repo.access(PATH).read() as { sha: string }).sha;
+    const edit = memory({ operation_id: "mem-op-5", text: proposalText({ body: "Правка с потерянным ответом." }), expected_version: shown });
+    const editing = { ...tool, now: () => new Date("2026-12-13T11:00:00Z") };
+    await handleIntakeToolCall(edit, editing);
+    repo.putModes = ["unknown_after_apply"];
+    expect(await handleIntakeToolCall({ ...edit, action: "confirm" }, editing)).toMatchObject({ payload: { outcome: "unknown" } });
+    const later = { ...tool, now: () => new Date("2026-12-13T11:05:00Z") };
+    const resolved = await handleIntakeToolCall({ ...edit, action: "confirm" }, later);
+    expect(resolved).toMatchObject({ payload: { outcome: "done", idempotent_replay: true } });
+    expect((resolved as { payload: { removed_after_write?: boolean } }).payload.removed_after_write).toBeUndefined();
+    expect(repo.puts).toBe(2);
+  });
+
   it("resolves a lost GitHub answer by reading the note, never by a second write", async () => {
     const { tool, repo } = await enabled();
     repo.putModes = ["unknown_after_apply"];
@@ -431,6 +448,32 @@ describe("handleIntakeToolCall: memory_note test path (WP-589 F29, I-48)", () =>
     const later = { ...tool, now: () => new Date("2026-12-13T10:05:00Z") };
     expect(await handleIntakeToolCall(memory({ action: "confirm" }), later)).toMatchObject({ payload: { outcome: "done", idempotent_replay: true } });
     expect(repo.puts).toBe(1);
+  });
+
+  it("checks the exact repository, branch and notes path on write and on confirm, not only on enable", async () => {
+    const { tool, settings } = await enabled();
+    settings.expected.length = 0;
+    await handleIntakeToolCall(memory(), tool);
+    await handleIntakeToolCall(memory({ action: "confirm" }), tool);
+    expect(settings.expected).toEqual([
+      { repository: MEMORY, branch: "main", path: "notes" }, { repository: MEMORY, branch: "main", path: "notes" },
+    ]);
+  });
+
+  it("refuses a write to a source outside the list even for the listed account", async () => {
+    const { tool, repo } = await enabled();
+    expect(await handleIntakeToolCall(memory({ source: "tester/PD-memory" }), tool)).toMatchObject({ payload: { outcome: "kind_not_available" } });
+    expect(repo.puts).toBe(0);
+  });
+
+  it("writes the route of the first call into the note's provenance, not the confirming call's", async () => {
+    const { tool, repo } = await enabled();
+    tool.clientRoute = "bot";
+    await handleIntakeToolCall(memory(), tool);
+    tool.clientRoute = "window";
+    await handleIntakeToolCall(memory({ action: "confirm" }), tool);
+    expect(repo.files.get(PATH)).toContain('channel: "platform-intake:bot"');
+    expect(repo.files.get(PATH)).toContain('author: { agent: "bot-window", host: "platform" }');
   });
 
   it("refuses a path from the window and a confirm with another text", async () => {
@@ -463,6 +506,9 @@ describe("handleIntakeToolCall: memory_note test path (WP-589 F29, I-48)", () =>
 
     const edit = memory({ operation_id: "mem-op-4", text: edited, expected_version: shown });
     await handleIntakeToolCall(edit, tool);
+    // The confirmation binds the version shown at the first step.
+    expect(await handleIntakeToolCall({ ...edit, action: "confirm", expected_version: "1".repeat(40) }, tool))
+      .toMatchObject({ payload: { outcome: "operation_conflict" } });
     expect(await handleIntakeToolCall({ ...edit, action: "confirm" }, tool)).toMatchObject({ payload: { outcome: "done" } });
     const after = repo.files.get(PATH)!;
     expect(after).toContain("version: 2\n");

@@ -14,7 +14,10 @@
 // - An edit names the version the person saw (the file's blob sha). Any other current version is
 //   a conflict and the owner's file stays; the edit keeps id, created_at, author and the source
 //   line of the previous version, and raises the version by one.
-// - A note from a window starts no higher than "warm"; "hot" needs the owner's own rule.
+// - A note from a window starts no higher than "warm"; "hot" needs the owner's own rule, and an
+//   edit from a window keeps "hot". An edit of a header with fields this path does not write is refused.
+// - Known limit of the test path: create checks only its own file name, so the same id under another
+//   name (another slug) is not detected; the contents API has no lookup by id.
 
 import { isMap, isScalar, isSeq, parseDocument, type Document } from "yaml";
 import { parseMemorySource, InvalidMemorySource, checkMemorySource, type MemorySource } from "./memory-provenance.js";
@@ -28,6 +31,9 @@ const WINDOW_HORIZONS = new Set(["warm", "cold", "archive"]);
 const STATUSES = new Set(["active", "dormant", "superseded", "archived"]);
 const SENSITIVITIES = new Set(["public", "internal"]);
 const OBSERVATION_FIELDS = ["executor", "role", "method"] as const;
+/** Control characters (tab, CR, LF, NEL included) and line/paragraph separators: never inside a header value. */
+const UNSAFE_IN_HEADER = /[\p{Cc}\p{Zl}\p{Zp}]/u;
+const ISO_STAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
 /** Header keys the window may propose. */
 const PROPOSED_KEYS = new Set([
   "schema_version", "id", "name", "description", "type", "horizon", "domains", "status",
@@ -112,7 +118,8 @@ export interface MemoryNoteProposal {
   validFrom: string | null;
   validUntil: string | null;
   supersededBy: string | null;
-  sensitivity: string;
+  /** null: not given (a new note gets "internal", an edit keeps the previous value). */
+  sensitivity: string | null;
   refs: { type: string; target: string }[];
   kind: "note" | "derived";
   observation: Observation | null;
@@ -134,14 +141,14 @@ function splitHeader(markdown: string): { header: string; body: string } | null 
 }
 
 function stringField(value: unknown): string | null {
-  return typeof value === "string" && value.trim().length > 0 && !/[\r\n]/.test(value) ? value : null;
+  return typeof value === "string" && value.trim().length > 0 && !UNSAFE_IN_HEADER.test(value) ? value : null;
 }
 
 /** Plain values of a parsed header; null when it is not one YAML map with unique keys. */
 function headerValues(header: string): Record<string, unknown> | null {
   const document: Document = parseDocument(header, { uniqueKeys: true });
   if (document.errors.length || document.warnings.length || !isMap(document.contents)) return null;
-  const values: Record<string, unknown> = {};
+  const values: Record<string, unknown> = Object.create(null);
   for (const pair of document.contents.items) {
     if (!isScalar(pair.key) || typeof pair.key.value !== "string") return null;
     const value = pair.value;
@@ -192,8 +199,8 @@ export function parseMemoryNoteProposal(markdown: string): ProposalResult {
   if (supersededBy !== undefined && (typeof supersededBy !== "string" || !NOTE_ID.test(supersededBy))) {
     return invalid("Заметка памяти: superseded_by — id другой заметки.");
   }
-  const sensitivity = values.sensitivity ?? "internal";
-  if (typeof sensitivity !== "string" || !SENSITIVITIES.has(sensitivity)) return invalid("Заметка памяти: sensitivity — public или internal.");
+  const sensitivity = values.sensitivity ?? null;
+  if (sensitivity !== null && (typeof sensitivity !== "string" || !SENSITIVITIES.has(sensitivity))) return invalid("Заметка памяти: sensitivity — public или internal.");
   const refs = values.refs ?? [];
   if (!Array.isArray(refs) || !refs.every(ref => typeof ref === "object" && ref !== null &&
       stringField((ref as Record<string, unknown>).type) && stringField((ref as Record<string, unknown>).target) &&
@@ -217,13 +224,14 @@ export function parseMemoryNoteProposal(markdown: string): ProposalResult {
   return { kind: "ok", proposal: {
     id, name, description, type, horizon, status, domains: domains as string[],
     validFrom: (values.valid_from as string | undefined) ?? null, validUntil: (values.valid_until as string | undefined) ?? null,
-    supersededBy: (supersededBy as string | undefined) ?? null, sensitivity, refs: refs as { type: string; target: string }[],
+    supersededBy: (supersededBy as string | undefined) ?? null, sensitivity: sensitivity as string | null, refs: refs as { type: string; target: string }[],
     kind, observation, body,
   } };
 }
 
+/** Second line of defence after stringField: no character a reader could take for a line end. */
 function quote(value: string): string {
-  return '"' + value.replace(/[\r\n]+/g, " ").replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+  return '"' + value.replace(new RegExp(UNSAFE_IN_HEADER.source, "gu"), " ").replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
 }
 
 function inline(value: unknown): string {
@@ -263,7 +271,7 @@ function renderNote(proposal: MemoryNoteProposal, owned: OwnedFields, today: str
     ...(proposal.validUntil ? [`valid_until: ${proposal.validUntil}`] : []),
     `version: ${owned.version}`, `created_at: ${owned.createdAt}`, `updated_at: ${owned.updatedAt}`,
     `author: ${owned.authorLine}`, `source: ${owned.sourceLine}`,
-    `sensitivity: ${proposal.sensitivity}`, `refs: [${proposal.refs.map(ref => inline({ type: ref.type, target: ref.target })).join(", ")}]`,
+    `sensitivity: ${proposal.sensitivity ?? "internal"}`, `refs: [${proposal.refs.map(ref => inline({ type: ref.type, target: ref.target })).join(", ")}]`,
     "owner: user", "---", "",
   ];
   return lines.join("\n") + proposal.body.replace(/\s*$/, "") + "\n";
@@ -276,6 +284,12 @@ interface PreviousNote {
   createdAt: string;
   authorLine: string;
   sourceLine: string;
+  /** Owner-held values an edit from a window does not change on its own. */
+  horizon: string;
+  validFrom: string | null;
+  sensitivity: string | null;
+  /** True when the header has keys the renderer would not write back (they would be lost). */
+  hasUnknownKeys: boolean;
 }
 
 function rawHeaderLine(header: string, key: string): string | null {
@@ -292,14 +306,20 @@ export function readPreviousNote(markdown: string): PreviousNote | null {
   const createdAt = values.created_at;
   const authorLine = rawHeaderLine(parts.header, "author");
   const sourceLine = rawHeaderLine(parts.header, "source");
-  if (!Number.isSafeInteger(version) || (version as number) < 1 || typeof createdAt !== "string" || !authorLine || !sourceLine) return null;
+  if (!Number.isSafeInteger(version) || (version as number) < 1 || typeof createdAt !== "string" || !ISO_STAMP.test(createdAt) ||
+      !authorLine || !sourceLine || typeof values.horizon !== "string") return null;
   try {
     parseMemorySource(sourceLine);
   } catch (error) {
     if (error instanceof InvalidMemorySource) return null;
     throw error;
   }
-  return { id: values.id, version: version as number, createdAt, authorLine, sourceLine };
+  return {
+    id: values.id, version: version as number, createdAt, authorLine, sourceLine, horizon: values.horizon,
+    validFrom: typeof values.valid_from === "string" && DATE.test(values.valid_from) ? values.valid_from : null,
+    sensitivity: typeof values.sensitivity === "string" && SENSITIVITIES.has(values.sensitivity) ? values.sensitivity : null,
+    hasUnknownKeys: Object.keys(values).some(key => !PROPOSED_KEYS.has(key) && !PLATFORM_KEYS.has(key)),
+  };
 }
 
 export interface MemoryNoteWrite {
@@ -325,6 +345,7 @@ export function memoryNoteProvenanceCodes(write: MemoryNoteWrite): string[] {
 const CONFLICT_EXISTS = "Заметка с этим именем и id уже есть в репозитории — не перезаписываю. Для правки передайте expected_version.";
 const CONFLICT_VERSION = "Заметка изменилась после того, как её показали человеку — правка не отправлена, версия владельца сохранена.";
 const CONFLICT_MISSING = "Правка: заметки по этому пути нет — нечего править.";
+const CONFLICT_OWNER_FIELDS = "Правка: в шапке заметки есть поля владельца, которые испытательный путь не сохраняет — не трогаю её.";
 const CONFLICT_UNREADABLE = "Правка: текущая версия заметки не читается как заметка v2 с происхождением — не трогаю её.";
 
 /**
@@ -345,7 +366,14 @@ export function memoryNoteFormat(write: MemoryNoteWrite, startedAt: Date, commit
     }
     const previous = readPreviousNote(current);
     if (!previous) throw new Error("memory note edit without a readable previous version");
-    return renderNote(write.proposal, {
+    // A window never sets "hot", but it does not take it away either; omitted fields stay as the owner left them.
+    const proposal: MemoryNoteProposal = {
+      ...write.proposal,
+      horizon: previous.horizon === "hot" ? "hot" : write.proposal.horizon,
+      validFrom: write.proposal.validFrom ?? previous.validFrom,
+      sensitivity: write.proposal.sensitivity ?? previous.sensitivity,
+    };
+    return renderNote(proposal, {
       version: previous.version + 1, createdAt: previous.createdAt, updatedAt: stamp,
       authorLine: previous.authorLine, sourceLine: previous.sourceLine,
     }, today);
@@ -353,13 +381,11 @@ export function memoryNoteFormat(write: MemoryNoteWrite, startedAt: Date, commit
   // This operation's note: our id and start time, and our name, description and body. Anything
   // else in the file (another version, even one started in the same millisecond) is not ours.
   const isOurs = (lines: string[]): boolean => {
-    const text = lines.join("\n");
-    const parts = splitHeader(text);
+    const parts = splitHeader(lines.join("\n"));
     const header = parts ? headerValues(parts.header) : null;
-    if (header?.id !== write.proposal.id || header?.updated_at !== stamp) return false;
-    const parsed = parseMemoryNoteProposal(text);
-    return parsed.kind === "ok" && parsed.proposal.body.trimEnd() === write.proposal.body.trimEnd() &&
-      parsed.proposal.name === write.proposal.name && parsed.proposal.description === write.proposal.description;
+    return parts !== null && header !== null && header.id === write.proposal.id && header.updated_at === stamp &&
+      header.name === write.proposal.name && header.description === write.proposal.description &&
+      parts.body.trimEnd() === write.proposal.body.trimEnd();
   };
   const refused = (message: string): NoteCreateCheck => ({ kind: "refused", failure: "конфликт версии заметки памяти", message });
   return {
@@ -376,6 +402,7 @@ export function memoryNoteFormat(write: MemoryNoteWrite, startedAt: Date, commit
       if (current.sha !== write.expectedVersion) return refused(CONFLICT_VERSION);
       const previous = readPreviousNote(current.content);
       if (!previous || previous.id !== write.proposal.id) return refused(CONFLICT_UNREADABLE);
+      if (previous.hasUnknownKeys) return refused(CONFLICT_OWNER_FIELDS);
       return { kind: "ok" };
     },
   };

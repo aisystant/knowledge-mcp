@@ -126,9 +126,10 @@ export interface IntakeToolContext {
   setDestination(owner: VerifiedOwner, entry: EnabledDestination): Promise<string>;
   /**
    * Whether the platform can really write to the target (the check note_inbox runs before enabling);
-   * with `expected`, the source must also be that repository with that default branch.
+   * with `expected`, the source must also be that repository with that default branch, and the target
+   * must resolve to exactly that path in it (no source path prefix).
    */
-  checkWritable(target: NoteTargetRef, expected?: { repository: string; branch: string }):
+  checkWritable(target: NoteTargetRef, expected?: { repository: string; branch: string; path: string }):
     Promise<{ ready: boolean; checks: Record<string, unknown> }>;
   /** Parsed INTAKE_MEMORY_NOTE_TEST; empty = memory_note refused for everyone. */
   memoryNoteTargets: readonly MemoryNoteTestTarget[];
@@ -262,7 +263,7 @@ async function memoryNoteTarget(
 ): Promise<{ kind: "ok" } | { kind: "off" } | { kind: "not_ready"; checks: Record<string, unknown> }> {
   const allowed = memoryNoteTestTarget(tool.memoryNoteTargets, owner.accountId, source);
   if (!allowed) return { kind: "off" };
-  const readiness = await tool.checkWritable({ source, path: "notes" }, { repository: allowed.repository, branch: allowed.branch });
+  const readiness = await tool.checkWritable({ source, path: "notes" }, { repository: allowed.repository, branch: allowed.branch, path: "notes" });
   return readiness.ready ? { kind: "ok" } : { kind: "not_ready", checks: readiness.checks };
 }
 

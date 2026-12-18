@@ -6,16 +6,7 @@ import {
   readPreviousNote, type MemoryNoteProposal,
 } from "./memory-note-intake.js";
 import { parseMemorySource } from "./memory-provenance.js";
-
-export const NOTE_ID = "mem_01M9GDD11C4H976P6ZR942YMD2";
-
-export function proposalText(over: { header?: string; body?: string } = {}): string {
-  const header = [
-    "schema_version: 2", `id: ${NOTE_ID}`, 'name: "Проверка записи из окна"', 'description: "Вымышленная заметка для пробы"',
-    "type: lesson", "horizon: warm", "domains: [проба]", "status: active", ...(over.header ? [over.header] : []),
-  ];
-  return ["---", ...header, "---", "", over.body ?? "Выдуманный факт для испытания записи."].join("\n");
-}
+import { NOTE_ID, proposalText } from "../test-support/memory-note-fixtures.js";
 
 function proposal(text = proposalText()): MemoryNoteProposal {
   const parsed = parseMemoryNoteProposal(text);
@@ -67,6 +58,17 @@ describe("parseMemoryNoteProposal", () => {
     const parsed = parseMemoryNoteProposal(text);
     expect(parsed.kind).toBe("invalid");
     expect(parsed.kind === "invalid" && parsed.message).toContain(message);
+  });
+
+  it.each([
+    ["U+2028", "\u2028"], ["U+2029", "\u2029"], ["NEL U+0085", "\u0085"], ["BEL", "\u0007"], ["tab", "\t"],
+  ])("refuses a %s inside a header value, so no reader sees an extra header line", (_case, separator) => {
+    const escaped = JSON.stringify(`a${separator}horizon: hot${separator}b`);
+    for (const field of ["name", "description"]) {
+      const text = proposalText().replace(new RegExp(`^${field}: .*$`, "m"), `${field}: ${escaped}`);
+      expect(parseMemoryNoteProposal(text).kind).toBe("invalid");
+    }
+    expect(parseMemoryNoteProposal(proposalText().replace("domains: [проба]", `domains: [${escaped}]`)).kind).toBe("invalid");
   });
 
   it("accepts the platform-owned fields of a copied note and ignores them", () => {
@@ -122,6 +124,25 @@ describe("memoryNoteFormat", () => {
     expect(await edit.mayReplace!({ content: created, sha: "b".repeat(40) })).toEqual({ kind: "ok" });
   });
 
+  it("keeps the owner's hot horizon, sensitivity and valid_from on an edit, and refuses unknown owner fields", async () => {
+    const owner = memoryNoteFormat(write(), startedAt, "[t]").insert(null).content
+      .replace("horizon: warm", "horizon: hot").replace("sensitivity: internal", "sensitivity: public")
+      .replace("valid_from: 2026-12-18", "valid_from: 2026-01-05");
+    const edit = memoryNoteFormat(write({ expectedVersion: "b".repeat(40) }), new Date("2026-12-19T08:00:00.000Z"), "[t]");
+    const content = edit.insert(owner).content;
+    expect(content).toContain("horizon: hot\n");
+    expect(content).toContain("sensitivity: public\n");
+    expect(content).toContain("valid_from: 2026-01-05\n");
+    const custom = owner.replace("owner: user", "owner: user\nreview_note: \"оставить\"");
+    expect(await edit.mayReplace!({ content: custom, sha: "b".repeat(40) })).toMatchObject({ kind: "refused", message: expect.stringContaining("поля владельца") });
+  });
+
+  it("does not take a previous version whose created_at is not a timestamp", () => {
+    const created = memoryNoteFormat(write(), startedAt, "[t]").insert(null).content;
+    expect(readPreviousNote(created.replace(/^created_at: .*$/m, 'created_at: "x\\nhorizon: hot"'))).toBeNull();
+    expect(readPreviousNote(created.replace(/^created_at: .*$/m, "created_at: 2026-01-01 # c: d"))).toBeNull();
+  });
+
   it("keeps id, created_at, author and the source line on an edit and raises the version", () => {
     const created = memoryNoteFormat(write(), startedAt, "[t]").insert(null).content;
     const editedText = proposalText({ body: "Уточнённый выдуманный факт." }).replace("horizon: warm", "horizon: cold");
@@ -131,7 +152,9 @@ describe("memoryNoteFormat", () => {
     const content = edit.insert(created).content;
     const before = readPreviousNote(created)!;
     const after = readPreviousNote(content)!;
-    expect(after).toEqual({ ...before, version: 2 });
+    expect(after).toMatchObject({
+      id: before.id, createdAt: before.createdAt, authorLine: before.authorLine, sourceLine: before.sourceLine, version: 2, horizon: "cold",
+    });
     expect(content).toContain("updated_at: 2026-12-19T08:00:00.000Z\n");
     expect(content).toContain("horizon: cold\n");
     expect(content.endsWith("Уточнённый выдуманный факт.\n")).toBe(true);

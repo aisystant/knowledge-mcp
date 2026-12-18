@@ -225,7 +225,8 @@ export const WP_CARD_MISSING_MESSAGE = "Не записано: у этого Р�
 function entryFormat(call: IntakeCall, row: IntakeOperationRow): NoteEntryFormat {
   if (row.destinationKind === "memory_note") {
     if (!call.memoryNote) throw new Error("memory_note operation without its proposal");
-    return memoryNoteFormat(call.memoryNote, row.startedAt, noteCommitTag(row.markerId));
+    // Provenance from the route pinned at the first step, never a later call's (as for wp_inbox).
+    return memoryNoteFormat(memoryNoteWriteOf(call.memoryNote, row.route, row.markerId), row.startedAt, noteCommitTag(row.markerId));
   }
   if (row.destinationKind === "wp_inbox") {
     return wpInboxFormat(row.target.path, {
@@ -300,22 +301,23 @@ interface IntakeCall {
   content: NoteContent;
   timeZone: string;
   input: IntakeOperationInput;
-  /** memory_note only: what the note's file is built from. */
-  memoryNote: MemoryNoteWrite | null;
+  /** memory_note only: the checked proposal the note's file is built from. */
+  memoryNote: StoreIntakeRequest["memoryNote"] | null;
 }
 
-/** The memory note a call writes: provenance from the verified entry and the operation, never from the window. */
-function memoryNoteWriteOf(request: StoreIntakeRequest, markerId: string): MemoryNoteWrite {
-  const { proposal, expectedVersion } = request.memoryNote as NonNullable<StoreIntakeRequest["memoryNote"]>;
-  const route = request.route ?? "unknown";
-  return { proposal, expectedVersion, channel: `platform-intake:${route}`, ref: `intake-operation:${markerId}`, authorAgent: `${route}-window` };
+/** The memory note an operation writes: provenance from the verified entry and the operation, never from the window. */
+function memoryNoteWriteOf(
+  memoryNote: NonNullable<StoreIntakeRequest["memoryNote"]>, route: IntakeRoute | null, markerId: string,
+): MemoryNoteWrite {
+  const via = route ?? "unknown";
+  return { ...memoryNote, channel: `platform-intake:${via}`, ref: `intake-operation:${markerId}`, authorAgent: `${via}-window` };
 }
 
 /** The single storing entry for an admitted intake: inbox, wp_inbox and the memory_note test path. */
 export async function storeAdmittedIntake(deps: IntakeDependencies, request: StoreIntakeRequest): Promise<IntakeResult> {
   const result = await storeIntake(deps, request);
   if (result.destination?.kind !== "memory_note" || !request.memoryNote) return result;
-  const codes = memoryNoteProvenanceCodes(memoryNoteWriteOf(request, await noteMarkerId(request.owner.accountId, String(request.operationId))));
+  const codes = memoryNoteProvenanceCodes(memoryNoteWriteOf(request.memoryNote, request.route, await noteMarkerId(request.owner.accountId, String(request.operationId))));
   // Only known codes reach the log: no text, ids or paths.
   if (codes.length) console.info(JSON.stringify({ event: "intake_memory_provenance", outcome: result.outcome, codes }));
   return { ...result, provenance_codes: codes };
@@ -339,7 +341,7 @@ async function storeIntake(deps: IntakeDependencies, request: StoreIntakeRequest
   const sourceLabel = request.route ? SOURCE_LABELS[request.route] : null;
   const now = deps.now();
   const markerId = await noteMarkerId(owner.accountId, operationId);
-  const memoryNote = memoryRequested ? memoryNoteWriteOf(request, markerId) : null;
+  const memoryNote = memoryRequested ? request.memoryNote ?? null : null;
   const call: IntakeCall = {
     deps,
     steps: { store: deps.journal, openFile: deps.openFile, now: deps.now },
