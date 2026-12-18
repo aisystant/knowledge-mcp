@@ -2045,6 +2045,21 @@ describe("getInstallationToken call contract (WP-7 2026-08-31 pagination fix)", 
     expect(calls[0].url).toContain("/app/installations/42");
   });
 
+  it.each([
+    [undefined, "write"],
+    ["read", "read"],
+  ] as const)("narrows the token to one repository with contents access %s (WP-602 F18)", async (access, expected) => {
+    queryQueue.push([{ installation_id: 42 }]);
+    const calls = queuedFetch([responseJson({ token: "installation-token" })]);
+    const token = await getInstallationToken(ENV_WITH_APP, ctx().userId, "DS-my-strategy", fetch, access);
+    expect(token).toBe("installation-token");
+    expect(calls[0].url).toBe("https://api.github.com/app/installations/42/access_tokens");
+    expect(JSON.parse(calls[0].body ?? "{}")).toEqual({
+      repositories: ["DS-my-strategy"],
+      permissions: { contents: expected, metadata: "read" },
+    });
+  });
+
   it("writeToGitHub calls getInstallationToken with (env, userId, repo) — not owner", async () => {
     const getInstallationToken = vi.fn().mockResolvedValue("ghs_test_token");
     const request = vi.fn()

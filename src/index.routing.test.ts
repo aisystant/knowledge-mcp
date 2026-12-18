@@ -131,7 +131,15 @@ vi.mock("./layers/private.js", async (importOriginal) => {
   return { ...actual, JwtScopeGuard: FakeJwtScopeGuard };
 });
 
+// WP-602 F18: the snapshot proof itself is unit-tested in layers/plan-snapshot.test.ts;
+// here only its dispatch (verified caller, result shape, mode gate) is checked.
+vi.mock("./layers/plan-snapshot.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./layers/plan-snapshot.js")>();
+  return { ...actual, personalPlanSnapshot: vi.fn() };
+});
+
 const { handleMcpRequest, TOOLS, default: worker } = await import("./index.js");
+const { personalPlanSnapshot } = await import("./layers/plan-snapshot.js");
 const { AmbiguousSourceError, resolveUserContext, personalSearchDocuments, personalGetDocument, personalGetDocumentWithSha, personalGetDocumentHistory, personalGetDocumentLive, personalListDirectoryLive, personalListSources, personalListDocuments, personalListPath, writeToGitHub, appendToGitHub, strReplaceInGitHub, deleteFromGitHub, disconnectSource, purgeSource, listOwnedSourceNames } = await import("./layers/personal.js");
 
 const ENV = {
@@ -1535,5 +1543,42 @@ describe("intake tool switch", () => {
     const result = response.result as { isError?: boolean; content: [{ text: string }] };
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain("action: destinations, enable, disable, write, confirm, status, undo");
+  });
+});
+
+describe("WP-602 F18: plan_snapshot dispatch (personal_plan_snapshot at the gateway)", () => {
+  const args = { repo: "DS-my-strategy", path: "current/WeekPlan W52 2026.md", commit: "1".repeat(40) };
+
+  it("passes only the verified caller and the arguments, and returns the proof as JSON", async () => {
+    const proof = { ok: true as const, repo: "DS-my-strategy", path: args.path, commit: args.commit, head: "2".repeat(40),
+      blob_sha: "3".repeat(40), snapshot_sha256: "4".repeat(64) };
+    vi.mocked(personalPlanSnapshot).mockResolvedValueOnce(proof);
+    const response = await callTool("plan_snapshot", args, "private");
+    const result = response.result as { isError?: boolean; content: [{ type: string; text: string }] };
+    expect(personalPlanSnapshot).toHaveBeenCalledWith("user-private-1", args, expect.objectContaining({ timeoutMs: 15_000 }));
+    expect(result.isError).toBeUndefined();
+    expect(result.content).toHaveLength(1);
+    expect(JSON.parse(result.content[0].text)).toEqual(proof);
+    // The layer resolves its own sources, so a lookup outage stays one of its reason codes.
+    expect(resolveUserContext).not.toHaveBeenCalled();
+  });
+
+  it("marks a refusal as a tool error carrying only the reason", async () => {
+    vi.mocked(personalPlanSnapshot).mockResolvedValueOnce({ ok: false, reason: "snapshot_not_current" });
+    const response = await callTool("plan_snapshot", args, "private");
+    const result = response.result as { isError?: boolean; content: [{ text: string }] };
+    expect(result.isError).toBe(true);
+    expect(JSON.parse(result.content[0].text)).toEqual({ ok: false, reason: "snapshot_not_current" });
+  });
+
+  it("is refused in public mode and listed only in private mode", async () => {
+    const refused = await callTool("plan_snapshot", args, "public");
+    expect(refused.error?.code).toBe(-32601);
+    expect(personalPlanSnapshot).not.toHaveBeenCalled();
+    const names = async (mode: "public" | "private") =>
+      ((await handleMcpRequest({ jsonrpc: "2.0", id: 2, method: "tools/list" } as never, ENV, undefined, mode)).result as
+        { tools: Array<{ name: string }> }).tools.map(tool => tool.name);
+    expect(await names("private")).toContain("plan_snapshot");
+    expect(await names("public")).not.toContain("plan_snapshot");
   });
 });

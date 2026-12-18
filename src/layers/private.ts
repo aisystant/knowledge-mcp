@@ -78,6 +78,9 @@ export const PRIVATE_TOOL_NAMES: ReadonlySet<string> = new Set([
   "day_plan",
   // WP-262 Ф4: the latest week plan or week report, read live (personal_week_plan). Read-only.
   "week_plan",
+  // WP-602 F18: proof that a plan file is a current snapshot on the default branch
+  // (personal_plan_snapshot), checked by the gateway before it records week_plan_revised. Read-only.
+  "plan_snapshot",
 ]);
 
 /**

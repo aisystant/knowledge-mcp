@@ -424,6 +424,8 @@ export async function getInstallationToken(
   userId: string | null,
   repository: string,
   request: typeof fetch = fetch,
+  // Callers that only read may ask for a read-only token (WP-602 F18: plan snapshot proof).
+  contentsAccess: "read" | "write" = "write",
 ): Promise<string | null> {
   if (!env.GITHUB_APP_ID || !env.GITHUB_APP_PRIVATE_KEY) return null;
   if (!userId) return null;
@@ -476,7 +478,7 @@ export async function getInstallationToken(
     },
     body: JSON.stringify({
       repositories: [repository],
-      permissions: { contents: "write", metadata: "read" },
+      permissions: { contents: contentsAccess, metadata: "read" },
     }),
   });
 

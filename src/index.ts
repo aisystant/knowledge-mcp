@@ -62,6 +62,7 @@ import {
 import { reindexConceptsForFiles } from "./concept-indexer.js";
 import { resolveMode, type McpMode } from "./mode.js";
 import { isToolAllowedInMode, JwtScopeGuard, ScopeDeniedError, PRIVATE_TOOL_NAMES, DUAL_MODE_TOOL_NAMES } from "./layers/private.js";
+import { defaultPlanSnapshotDependencies, personalPlanSnapshot, PLAN_SNAPSHOT_TOOL, PLAN_SNAPSHOT_TOOL_NAME } from "./layers/plan-snapshot.js";
 import { provisionBridgeScopes } from "./scope.js";
 import { verifyJwtLocally, secretsEqual, extractBearerToken } from "./auth.js";
 import { fetchGitHubApi } from "./github-api.js";
@@ -3632,6 +3633,7 @@ export const PRIVATE_TOOLS = [
     },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
+  PLAN_SNAPSHOT_TOOL,
   {
     name: "propose_capture",
     description: "Propose capturing knowledge to a personal repo. Returns a preview of what would be written. Call 'write' to confirm.",
@@ -3972,6 +3974,14 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
           // WP-589 D19: off unless the flag is on AND this account is allowed; then the tool does not exist for the caller.
           if (toolName === INTAKE_TOOL_NAME && !intakeWriteEnabled(env, principal.userId)) {
             return { jsonrpc: "2.0", id, error: { code: -32601, message: `Tool "${INTAKE_TOOL_NAME}" is not available` } };
+          }
+
+          // WP-602 F18: resolves its own context so every failure, a source lookup outage
+          // included, stays one of the tool's reason codes instead of a generic error.
+          if (toolName === PLAN_SNAPSHOT_TOOL_NAME) {
+            const snapshot = await personalPlanSnapshot(principal.userId, args, defaultPlanSnapshotDependencies(env));
+            return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(snapshot) }],
+              ...(snapshot.ok ? {} : { isError: true }) } };
           }
 
           const ctx = await resolveUserContext(env, principal.userId, {
