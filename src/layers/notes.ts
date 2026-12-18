@@ -190,6 +190,8 @@ export interface NoteEntryFormat extends NoteEntryMatcher {
   commitMessage: string;
   /** Optional: whether a missing file may be created (a mailbox only for an existing work product). */
   mayCreate?(): Promise<NoteCreateCheck>;
+  /** Optional: whether an existing file without this entry may be rewritten (a memory note edit of one version). */
+  mayReplace?(current: { content: string; sha: string }): Promise<NoteCreateCheck>;
 }
 
 export type NoteCreateCheck =
@@ -416,13 +418,12 @@ async function writeAttempts(
         return { ...result("failed", operationId), message: "Не записано: в ящике есть изменённый блок этой заметки." };
       }
     }
-    if (current.state === "missing" && format.mayCreate) {
-      const check = await format.mayCreate();
-      if (check.kind === "unavailable") return giveBack("github_unavailable");
-      if (check.kind === "refused") {
-        await deps.store.finishHeld(row.markerId, leaseToken, { status: "failed", failure: check.failure });
-        return { ...result("failed", operationId), message: check.message };
-      }
+    const check = current.state === "missing" ? await format.mayCreate?.()
+      : current.state === "exists" ? await format.mayReplace?.(current) : undefined;
+    if (check?.kind === "unavailable") return giveBack("github_unavailable");
+    if (check?.kind === "refused") {
+      await deps.store.finishHeld(row.markerId, leaseToken, { status: "failed", failure: check.failure });
+      return { ...result("failed", operationId), message: check.message };
     }
     // Built from the content just read: a format may number its entry after the ones already there.
     const { content, entry } = format.insert(current.state === "exists" ? current.content : null);

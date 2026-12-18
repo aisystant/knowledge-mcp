@@ -58,7 +58,9 @@ export class MemoryJournal implements IntakeJournal {
   async markSent(markerId: string, leaseToken: string, blockHash: string, now: Date) {
     const row = this.rows.get(markerId)!;
     if (row.leaseToken !== leaseToken || row.status !== "processing" || !(row.leaseUntil! > now)) return "lease_lost" as const;
-    if (!this.enabled.has(key(row.destinationKind, row.target.source, row.target.path))) return "consent_revoked" as const;
+    // As the Postgres store: a memory_note destination is listed without a path.
+    const listedPath = row.destinationKind === "memory_note" ? "" : row.target.path;
+    if (!this.enabled.has(key(row.destinationKind, row.target.source, listedPath))) return "consent_revoked" as const;
     if (row.destinationKind === "inbox") {
       const quick = this.noteInbox ? inboxDestinationFromNoteInbox(this.noteInbox) : null;
       if (!quick?.enabled || quick.source !== row.target.source || quick.path !== row.target.path) return "consent_revoked" as const;

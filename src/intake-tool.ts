@@ -5,6 +5,8 @@
 // OFF by default: it is
 // listed and served only when INTAKE_WRITE_ENABLED is "1" AND the signed-in account is in
 // INTAKE_WRITE_ACCOUNTS (the DRR allows nobody but the pilot on fictional data until review).
+// memory_note has its own narrower switch, INTAKE_MEMORY_NOTE_TEST (layers/memory-note-intake.ts):
+// one account, source, repository and branch per entry; for anything else it stays refused.
 // Quick notes (write mode note/note_undo) do not go through here yet. Kept out of index.ts so it
 // can be tested with fakes.
 
@@ -18,6 +20,9 @@ import {
   type IntakeDependencies, type IntakeJournal, type IntakeResult, type IntakeRoute,
 } from "./layers/intake-write.js";
 import { validateOperationId, type NoteFileAccess, type NoteTargetRef } from "./layers/notes.js";
+import {
+  isBlobSha, memoryNotePath, memoryNoteTestTarget, parseMemoryNoteProposal, type MemoryNoteProposal, type MemoryNoteTestTarget,
+} from "./layers/memory-note-intake.js";
 import { secretsEqual } from "./auth.js";
 
 export const INTAKE_TOOL_NAME = "intake";
@@ -36,8 +41,11 @@ export const INTAKE_TOOL = {
     "(an inbox write the platform knows was typed by hand in full goes through at once): show the person the text and the destination, " +
     "and only if they agree repeat the same call with " +
     "action:'confirm'. Never confirm on your own. A repeat with the same operation_id never writes twice; outcome unknown means the write may " +
-    "or may not have landed — tell the person to check, do not resend. action:'status' / 'undo' — by operation_id. memory_note is not " +
-    "available yet.",
+    "or may not have landed — tell the person to check, do not resend. action:'status' / 'undo' — by operation_id. memory_note (test " +
+    "path, one test account and repository only): text is a whole note v2 (header with schema_version 2, id mem_<ULID>, name, " +
+    "description, type, horizon warm|cold|archive, optional domains, status, refs, source.kind note|derived with source.observation; " +
+    "then the body); no path — the platform builds notes/<slug>--<id>.md and sets version, dates, author and provenance itself; " +
+    "for an edit pass expected_version, the sha of the version shown to the person. No undo for memory notes.",
   inputSchema: {
     type: "object",
     properties: {
@@ -46,6 +54,7 @@ export const INTAKE_TOOL = {
       kind: { type: "string", enum: ["inbox", "wp_inbox", "memory_note"], description: "write/confirm/enable/disable. Destination kind." },
       source: { type: "string", description: "write/confirm/enable/disable. Destination source (a connected source)." },
       path: { type: "string", description: "write/confirm/enable/disable. Destination path: the inbox file, or inbox/WP-<N>/INBOX.md; not used for memory_note." },
+      expected_version: { type: "string", description: "memory_note write/confirm, edit only: the file sha of the version shown to the person; omit to create." },
       text: { type: "string", description: `write/confirm. The text as the person said it (up to ${INTAKE_MAX_TEXT_CHARS} characters); the confirming call sends the same text.` },
       client_request_id: { type: "string", description: "write/confirm. Optional id of the calling client's own request (letters, digits, : . _ -)." },
       time_zone: { type: "string", description: "write/confirm. IANA zone for the time shown in the file; default Europe/Moscow." },
@@ -60,6 +69,8 @@ export interface IntakeToolEnv {
   LEARNER_TOOLS_GATEWAY_SECRET?: string;
   /** Comma-separated sign-in account ids allowed to use the tool while it is tested. */
   INTAKE_WRITE_ACCOUNTS?: string;
+  /** Comma-separated `account|source|owner/repo|branch`: the only memory_note test destinations. */
+  INTAKE_MEMORY_NOTE_TEST?: string;
 }
 
 /** Both switches: the flag is exactly "1" and the account is listed. */
@@ -113,8 +124,15 @@ export interface IntakeToolContext {
   loadSnapshot(owner: VerifiedOwner): Promise<DestinationSnapshot>;
   /** Saves one entry of the person's list (enable or switch off); returns the new revision. */
   setDestination(owner: VerifiedOwner, entry: EnabledDestination): Promise<string>;
-  /** Whether the platform can really write to the target (the check note_inbox runs before enabling). */
-  checkWritable(target: NoteTargetRef): Promise<{ ready: boolean; checks: Record<string, unknown> }>;
+  /**
+   * Whether the platform can really write to the target (the check note_inbox runs before enabling);
+   * with `expected`, the source must also be that repository with that default branch, and the target
+   * must resolve to exactly that path in it (no source path prefix).
+   */
+  checkWritable(target: NoteTargetRef, expected?: { repository: string; branch: string; path: string }):
+    Promise<{ ready: boolean; checks: Record<string, unknown> }>;
+  /** Parsed INTAKE_MEMORY_NOTE_TEST; empty = memory_note refused for everyone. */
+  memoryNoteTargets: readonly MemoryNoteTestTarget[];
   /** The signed-in person's quick-notes consent (note_inbox), or null. */
   readNoteInbox(): Promise<{ source: string; path: string; enabled: boolean } | null>;
   openJournal(owner: VerifiedOwner): IntakeJournal;
@@ -177,8 +195,14 @@ async function dispatch(action: IntakeAction | "other", args: Record<string, unk
 }
 
 function writeArgumentsError(args: Record<string, unknown>): string | null {
-  for (const name of ["kind", "source", "path", "text"] as const) {
+  for (const name of ["kind", "source", "text"] as const) {
     if (typeof args[name] !== "string") return `${name} обязателен (строка).`;
+  }
+  const memory = args.kind === "memory_note";
+  if (!memory && typeof args.path !== "string") return "path обязателен (строка).";
+  if (memory && args.path !== undefined) return "path для memory_note не передаётся: путь строит платформа по name и id заметки.";
+  if (args.expected_version !== undefined && (!memory || !isBlobSha(args.expected_version))) {
+    return "expected_version — только для правки memory_note: sha версии файла (40 знаков 0-9a-f).";
   }
   if ((args.text as string).length > INTAKE_MAX_TEXT_CHARS) return `Текст длиннее ${INTAKE_MAX_TEXT_CHARS} знаков.`;
   // The route is the gateway's statement, never the caller's (a window could claim "siri").
@@ -221,7 +245,7 @@ async function listDestinations(tool: IntakeToolContext, owner: VerifiedOwner): 
 }
 
 const SETTING_MESSAGES = {
-  kind_not_available: "Заметки памяти пока нельзя включить: ждёт решения о праве записи в репозиторий памяти (РП-73).",
+  kind_not_available: "Заметки памяти здесь нельзя включить: открыт только испытательный путь РП-589 для одной учётки и одного репозитория.",
   note_inbox_mismatch: "Входящие следуют ящику быстрых заметок: сначала включите этот файл через note_inbox (action: 'set').",
   not_ready: "Платформа не может писать в это место (источник не подключён или нет права записи) — не включено.",
   wp_card_missing: "У этого РП нет карточки (inbox/WP-N/WP-N.md) в этом источнике — входящие закрытого или незаведённого РП не включаются.",
@@ -233,10 +257,28 @@ function refusal(outcome: keyof typeof SETTING_MESSAGES, destination: object, ex
   return { kind: "ok", payload: { success: false, outcome, destination, ...extra, message: SETTING_MESSAGES[outcome] } };
 }
 
+/** The memory_note test target of this account and source, checked writable right now; or why not. */
+async function memoryNoteTarget(
+  tool: IntakeToolContext, owner: VerifiedOwner, source: string,
+): Promise<{ kind: "ok" } | { kind: "off" } | { kind: "not_ready"; checks: Record<string, unknown> }> {
+  const allowed = memoryNoteTestTarget(tool.memoryNoteTargets, owner.accountId, source);
+  if (!allowed) return { kind: "off" };
+  const readiness = await tool.checkWritable({ source, path: "notes" }, { repository: allowed.repository, branch: allowed.branch, path: "notes" });
+  return readiness.ready ? { kind: "ok" } : { kind: "not_ready", checks: readiness.checks };
+}
+
 /** Why enabling this entry is refused, or null; switching off never comes here. */
-async function enableRefusal(entry: EnabledDestination, tool: IntakeToolContext): Promise<IntakeToolResponse | null> {
+async function enableRefusal(entry: EnabledDestination, tool: IntakeToolContext, owner: VerifiedOwner): Promise<IntakeToolResponse | null> {
   const destination = { kind: entry.kind, source: entry.source, path: entry.path ?? "" };
-  if (entry.kind === "memory_note") return refusal("kind_not_available", destination);
+  if (entry.kind === "memory_note") {
+    // Off for this account and source: refused before any check, as for everyone else.
+    if (!memoryNoteTestTarget(tool.memoryNoteTargets, owner.accountId, entry.source)) return refusal("kind_not_available", destination);
+    const denied = await tool.authorizeWrite({ source: entry.source, path: "notes" });
+    if (denied) return { kind: "denied", denyResponse: denied };
+    const target = await memoryNoteTarget(tool, owner, entry.source);
+    return target.kind === "ok" ? null : refusal(target.kind === "off" ? "kind_not_available" : "not_ready", destination,
+      target.kind === "not_ready" ? { checks: target.checks } : {});
+  }
   // validateDestinationEntry guarantees a path for the inbox kinds.
   const target = { source: entry.source, path: entry.path as string };
   if (entry.kind === "inbox") {
@@ -268,7 +310,7 @@ async function changeDestination(
     return { kind: "invalid", message: "Место не подходит: kind inbox | wp_inbox | memory_note; путь — канонический файл (inbox/WP-<N>/INBOX.md для входящих РП), без папок с точкой." };
   }
   if (enabled) {
-    const refused = await enableRefusal(entry, tool);
+    const refused = await enableRefusal(entry, tool, owner);
     if (refused) return refused;
   }
   const revision = await tool.setDestination(owner, entry);
@@ -288,11 +330,38 @@ function quarantinePayload(findings: readonly IntakeFinding[], truncated: boolea
   };
 }
 
+type MemoryNotePrepared =
+  | { kind: "ok"; path: string; memoryNote: { proposal: MemoryNoteProposal; expectedVersion: string | null } }
+  | { kind: "response"; response: IntakeToolResponse };
+
+/** The memory_note test path before admission: switch, repository re-check, proposal and the path built here. */
+async function prepareMemoryNote(args: Record<string, unknown>, tool: IntakeToolContext, owner: VerifiedOwner): Promise<MemoryNotePrepared> {
+  const operationId = args.operation_id as string;
+  const source = args.source as string;
+  const refused = (outcome: string, message: string, extra: object = {}): MemoryNotePrepared => ({
+    kind: "response", response: { kind: "ok", payload: { success: false, outcome, operation_id: operationId, ...extra, message } },
+  });
+  // The repository and branch are checked again on every write and confirm, right before sending.
+  const target = await memoryNoteTarget(tool, owner, source);
+  if (target.kind === "off") return refused("kind_not_available", SETTING_MESSAGES.kind_not_available);
+  if (target.kind === "not_ready") return refused("no_access", SETTING_MESSAGES.not_ready, { checks: target.checks });
+  const parsed = parseMemoryNoteProposal(args.text as string);
+  if (parsed.kind === "invalid") return { kind: "response", response: { kind: "invalid", message: parsed.message } };
+  return {
+    kind: "ok",
+    path: memoryNotePath(parsed.proposal.name, parsed.proposal.id),
+    memoryNote: { proposal: parsed.proposal, expectedVersion: (args.expected_version as string | undefined) ?? null },
+  };
+}
+
 async function write(args: Record<string, unknown>, tool: IntakeToolContext, owner: VerifiedOwner, confirming: boolean): Promise<IntakeToolResponse> {
   const operationId = args.operation_id as string;
+  const memory = args.kind === "memory_note" ? await prepareMemoryNote(args, tool, owner) : null;
+  if (memory?.kind === "response") return memory.response;
+  const path = memory ? memory.path : args.path as string;
   const snapshot = await tool.loadSnapshot(owner);
   const review = reviewIntake(
-    { kind: args.kind as string, source: args.source as string, path: args.path as string, text: args.text as string }, snapshot, owner);
+    { kind: args.kind as string, source: args.source as string, path, text: args.text as string }, snapshot, owner);
   // Refusals before any storing: nothing reaches the journal, so nothing of the text leaves a trace.
   switch (review.kind) {
     case "denied":
@@ -313,5 +382,6 @@ async function write(args: Record<string, unknown>, tool: IntakeToolContext, own
     clientRequestId: (args.client_request_id as string | undefined) ?? null,
     gatewayRequestId: tool.gatewayRequestId,
     timeZone: args.time_zone as string | undefined,
+    ...(memory ? { memoryNote: memory.memoryNote } : {}),
   }));
 }

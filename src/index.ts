@@ -48,6 +48,7 @@ import {
 } from "./layers/intake-destinations-store.js";
 import { createPgIntakeJournal } from "./layers/intake-journal-store.js";
 import { isRequestId } from "./layers/intake-write.js";
+import { parseMemoryNoteTestTargets } from "./layers/memory-note-intake.js";
 import { resolveVectorScanConfig, applyVectorScanSettings, isStatementTimeout, VectorScanTimeoutError, type VectorScanEnv } from "./vector-scan.js";
 import { beginObservation, enqueueObservation, recordObservationFeedback, expireObservations,
   type ObservationEnv, type ObservationRuntime } from "./retrieval-observations.js";
@@ -153,6 +154,8 @@ export interface Env extends ObservationEnv, VectorScanEnv {
   INTAKE_WRITE_ENABLED?: string;
   /** WP-589 D19: comma-separated sign-in account ids allowed to use the "intake" tool while it is tested. */
   INTAKE_WRITE_ACCOUNTS?: string;
+  /** WP-589 F29: comma-separated `account|source|owner/repo|branch`, the only memory_note test destinations. */
+  INTAKE_MEMORY_NOTE_TEST?: string;
   GITHUB_INTEGRATION_URL?: string;
   GITHUB_BROKER_SHARED_SECRET?: string;
   /** WP-532 Ф9 follow-up (2026-10-01): optional token for api.github.com reads of the platform
@@ -3996,10 +3999,11 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
                 verifyOwner: async () => (token ? verifyOwner(oryUrl, token) : null),
                 loadSnapshot: owner => loadDestinationSnapshot(createPgDestinationStore(env, owner, intakePool), owner),
                 setDestination: (owner, entry) => createPgDestinationStore(env, owner, intakePool).set(entry),
-                checkWritable: async target => {
-                  const { matches, checks } = await checkNoteTarget({ ctx, openFile: intakeOpenFile }, target);
+                checkWritable: async (target, expected) => {
+                  const { matches, checks } = await checkNoteTarget({ ctx, openFile: intakeOpenFile }, target, expected ?? {});
                   return { ready: matches, checks };
                 },
+                memoryNoteTargets: parseMemoryNoteTestTargets(env.INTAKE_MEMORY_NOTE_TEST),
                 readNoteInbox: () => createPgNoteStore(env, principal.userId, intakePool).getInbox(),
                 openJournal: owner => createPgIntakeJournal(env, owner, intakePool),
                 openFile: intakeOpenFile,

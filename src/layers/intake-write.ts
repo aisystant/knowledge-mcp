@@ -21,12 +21,14 @@
 // - One text limit for every kind: 8000 characters (decision 4).
 // - The fingerprint covers the destination (formula 2); a quick-note row of formula 1 is
 //   still matched by formula 1, so its retry is not a conflict.
-// - memory_note is refused until WP-73 answers (write rights in the memory repository).
+// - memory_note is stored only through the narrow test path (memory-note-intake.ts): the caller
+//   passes a checked proposal only for the one allowed account, source, repository and branch;
+//   without it the refusal kind_not_available stays. Undo of a memory note is not offered.
 // - An inbox write is a quick-note block; a work product inbox write is a mailbox entry
 //   (wp-inbox-format.ts) that scripts/wp-inbox.sh parses, found again by its «Доставка:» line.
 // - The text is never stored in the journal and never logged.
 
-import { DEFAULT_NOTE_TIME_ZONE, noteMarkerId, sha256Hex } from "./notes-format.js";
+import { DEFAULT_NOTE_TIME_ZONE, noteCommitTag, noteMarkerId, sha256Hex } from "./notes-format.js";
 import {
   attemptNoteWrite, isKnownTimeZone, NOTE_BLOCK_REMOVER, NOTE_MAX_TEXT_CHARS, noteBlockFormat, noteFingerprintV1, resolveNoteByReading,
   storedNoteOutcome, undoNoteBlock, validateOperationId, withinNoteRetryWindow,
@@ -36,6 +38,9 @@ import {
 import { WP_INBOX_REMOVER, wpCardPath, wpInboxFormat } from "./wp-inbox-format.js";
 import { isVerifiedOwner, spendConsumedIntake, type AdmittedIntake, type DestinationKind, type VerifiedOwner } from "./intake-destinations.js";
 import { INTAKE_SCREEN_RULES_VERSION } from "./intake-screen.js";
+import {
+  memoryNoteFormat, memoryNoteProvenanceCodes, type MemoryNoteProposal, type MemoryNoteWrite,
+} from "./memory-note-intake.js";
 
 export const INTAKE_MAX_TEXT_CHARS = NOTE_MAX_TEXT_CHARS;
 export const INTAKE_FINGERPRINT_VERSION = "intake-fingerprint-2";
@@ -45,7 +50,7 @@ export type IntakeRoute = typeof INTAKE_ROUTES[number];
 export type IntakeAdmission = "direct_typed" | "confirm";
 
 const REQUEST_ID = /^[A-Za-z0-9:._-]{1,128}$/;
-/** Kinds this step stores; memory_note waits for WP-73. */
+/** Kinds stored for any admitted destination; memory_note only with a test-path proposal. */
 const STORABLE_KINDS: ReadonlySet<DestinationKind> = new Set<DestinationKind>(["inbox", "wp_inbox"]);
 const SOURCE_LABELS: Readonly<Record<IntakeRoute, NoteSourceLabel>> = { window: null, bot: null, voice: "голос", siri: "Siri" };
 
@@ -109,6 +114,8 @@ export interface StoreIntakeRequest {
   clientRequestId?: string | null;
   gatewayRequestId?: string | null;
   timeZone?: string;
+  /** memory_note only: the checked proposal of the narrow test path; absent = refused. */
+  memoryNote?: { proposal: MemoryNoteProposal; expectedVersion: string | null };
 }
 
 export type IntakeOutcome =
@@ -134,6 +141,8 @@ export interface IntakeResult {
   removed_after_write?: boolean;
   /** Only with outcome scope_denied: the guard's deny payload. */
   deny?: unknown;
+  /** memory_note only: provenance warnings of the source the note carries (warning mode). */
+  provenance_codes?: string[];
   message: string;
 }
 
@@ -155,7 +164,7 @@ const MESSAGES: Record<IntakeOutcome, string> = {
   file_too_large: "Файл места записи больше 1 МБ — запись не отправлялась.",
   confirmation_required: "Нужно подтверждение человека: покажите ему текст и место; если он согласен, повторите тот же вызов с action: 'confirm'.",
   confirmation_missing: "Нечего подтверждать: сначала вызов action: 'write' с этим operation_id.",
-  kind_not_available: "Запись в заметки памяти пока не включена (ждёт решения о праве записи в репозиторий памяти).",
+  kind_not_available: "Запись заметок памяти для этой учётки и места не включена: открыт только испытательный путь РП-589.",
   not_admitted: "Запись не допущена проверкой — сохранение не выполнялось.",
   owner_mismatch: "Запись допущена для другого входа — сохранение не выполнялось.",
   legacy_unadmitted: "Эта запись начата до смены правила подтверждения и не завершилась — не повторяю её. Начните запись заново с новым operation_id.",
@@ -214,6 +223,11 @@ export const WP_CARD_MISSING_MESSAGE = "Не записано: у этого Р�
 
 /** How this operation's entry is written: by the row's pinned kind, route and start time. */
 function entryFormat(call: IntakeCall, row: IntakeOperationRow): NoteEntryFormat {
+  if (row.destinationKind === "memory_note") {
+    if (!call.memoryNote) throw new Error("memory_note operation without its proposal");
+    // Provenance from the route pinned at the first step, never a later call's (as for wp_inbox).
+    return memoryNoteFormat(memoryNoteWriteOf(call.memoryNote, row.route, row.markerId), row.startedAt, noteCommitTag(row.markerId));
+  }
   if (row.destinationKind === "wp_inbox") {
     return wpInboxFormat(row.target.path, {
       markerId: row.markerId, text: call.content.text, route: row.route, // the route pinned at the first step, never a later call's
@@ -235,8 +249,11 @@ function entryRemover(row: IntakeOperationRow): NoteEntryRemover {
 /** Formula 2: what is written AND where it goes, under a version tag inside the hashed value. */
 export async function intakeFingerprint(
   kind: DestinationKind, target: NoteTargetRef, text: string, sourceLabel: NoteSourceLabel,
+  expectedVersion?: string | null,
 ): Promise<string> {
-  return sha256Hex(JSON.stringify([INTAKE_FINGERPRINT_VERSION, kind, target.source, target.path, text, sourceLabel ?? ""]));
+  // An edit of a memory note also binds the version the person saw; other kinds hash as before.
+  const fields = [INTAKE_FINGERPRINT_VERSION, kind, target.source, target.path, text, sourceLabel ?? ""];
+  return sha256Hex(JSON.stringify(expectedVersion === undefined ? fields : [...fields, expectedVersion]));
 }
 
 /**
@@ -284,10 +301,29 @@ interface IntakeCall {
   content: NoteContent;
   timeZone: string;
   input: IntakeOperationInput;
+  /** memory_note only: the checked proposal the note's file is built from. */
+  memoryNote: StoreIntakeRequest["memoryNote"] | null;
 }
 
-/** The single storing entry for an admitted intake (inbox and wp_inbox in this step). */
+/** The memory note an operation writes: provenance from the verified entry and the operation, never from the window. */
+function memoryNoteWriteOf(
+  memoryNote: NonNullable<StoreIntakeRequest["memoryNote"]>, route: IntakeRoute | null, markerId: string,
+): MemoryNoteWrite {
+  const via = route ?? "unknown";
+  return { ...memoryNote, channel: `platform-intake:${via}`, ref: `intake-operation:${markerId}`, authorAgent: `${via}-window` };
+}
+
+/** The single storing entry for an admitted intake: inbox, wp_inbox and the memory_note test path. */
 export async function storeAdmittedIntake(deps: IntakeDependencies, request: StoreIntakeRequest): Promise<IntakeResult> {
+  const result = await storeIntake(deps, request);
+  if (result.destination?.kind !== "memory_note" || !request.memoryNote) return result;
+  const codes = memoryNoteProvenanceCodes(memoryNoteWriteOf(request.memoryNote, request.route, await noteMarkerId(request.owner.accountId, String(request.operationId))));
+  // Only known codes reach the log: no text, ids or paths.
+  if (codes.length) console.info(JSON.stringify({ event: "intake_memory_provenance", outcome: result.outcome, codes }));
+  return { ...result, provenance_codes: codes };
+}
+
+async function storeIntake(deps: IntakeDependencies, request: StoreIntakeRequest): Promise<IntakeResult> {
   const { intake, owner, operationId } = request;
   // Spent first, whatever happens next: an admission is never reused, not even after a refusal.
   if (!spendConsumedIntake(intake)) return intakeResult("not_admitted", String(operationId));
@@ -295,7 +331,8 @@ export async function storeAdmittedIntake(deps: IntakeDependencies, request: Sto
     return intakeResult("owner_mismatch", String(operationId));
   }
   const destination: IntakeDestinationRef = { kind: intake.kind, source: intake.source, path: intake.path };
-  if (!STORABLE_KINDS.has(intake.kind)) return intakeResult("kind_not_available", String(operationId), { destination });
+  const memoryRequested = intake.kind === "memory_note" && request.memoryNote !== undefined;
+  if (!STORABLE_KINDS.has(intake.kind) && !memoryRequested) return intakeResult("kind_not_available", String(operationId), { destination });
   if (!validateOperationId(operationId)) return intakeResult("invalid_request", String(operationId));
   const invalid = validationError(request);
   if (invalid) return { ...intakeResult("invalid_request", operationId), message: invalid };
@@ -303,6 +340,8 @@ export async function storeAdmittedIntake(deps: IntakeDependencies, request: Sto
   const target = { source: intake.source, path: intake.path };
   const sourceLabel = request.route ? SOURCE_LABELS[request.route] : null;
   const now = deps.now();
+  const markerId = await noteMarkerId(owner.accountId, operationId);
+  const memoryNote = memoryRequested ? request.memoryNote ?? null : null;
   const call: IntakeCall = {
     deps,
     steps: { store: deps.journal, openFile: deps.openFile, now: deps.now },
@@ -310,9 +349,11 @@ export async function storeAdmittedIntake(deps: IntakeDependencies, request: Sto
     confirming: request.confirming,
     content: { operationId, text: intake.text, sourceLabel },
     timeZone: request.timeZone ?? DEFAULT_NOTE_TIME_ZONE,
+    memoryNote,
     input: {
-      markerId: await noteMarkerId(owner.accountId, operationId),
-      fingerprint: await intakeFingerprint(intake.kind, target, intake.text, sourceLabel),
+      markerId,
+      fingerprint: await intakeFingerprint(intake.kind, target, intake.text, sourceLabel,
+        memoryNote ? memoryNote.expectedVersion : undefined),
       kind: intake.kind,
       target,
       snapshotRevision: intake.snapshotRevision,
@@ -420,6 +461,10 @@ export async function undoIntake(deps: IntakeDependencies, request: IntakeOperat
   const row = found.row;
   if (!row) return intakeResult("not_found", operationId);
   const destination = destinationOf(row);
+  if (row.destinationKind === "memory_note") {
+    return { ...intakeResult("invalid_request", operationId, { destination }),
+      message: "Отмены у заметки памяти нет: владелец правит или удаляет заметку в своём репозитории." };
+  }
   if (row.status === "undone") return intakeResult("undone", operationId, { idempotent_replay: true, destination });
   if (row.status === "awaiting_confirmation") {
     return { ...intakeResult("not_found", operationId, { destination }), message: "Запись не подтверждена и не делалась — отменять нечего." };
