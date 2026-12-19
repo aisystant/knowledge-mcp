@@ -163,6 +163,7 @@ export async function checkBridgeWriteScope(opts: {
   hasConflict: boolean;
   userId: string;
   agentId: string | undefined;      // from _meta.agent_id
+  gateway?: { agentId?: string };   // authenticated by the private worker
   requestId?: string;               // from _meta.request_id
   requireDeclaredAgentId?: boolean; // prod = true (mirrors bridge-scope server.ts:98)
   activeSources?: string[];         // user's active sources (UserContext.sourceNames)
@@ -186,11 +187,19 @@ export async function checkBridgeWriteScope(opts: {
   } = opts;
 
   if (!BRIDGE_WRITE_TOOLS.has(toolName)) {
+    if (opts.gateway) return deny("scope denied: unknown delegated operation", "operation_not_allowed", toolName);
     return { allow: true, reason: "ok" };
   }
 
-  const expectedAgentId = `iwe_bridge:${toolName}`;
-  let agentId = declaredAgentId ?? expectedAgentId;
+  // A registered agent needs its own explicit per-user grant. Legacy caller
+  // metadata can neither select that grant nor activate peer-pilot provisioning.
+  const verified = opts.gateway?.agentId;
+  if (opts.gateway && (!verified || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(verified)
+    || (declaredAgentId !== undefined && declaredAgentId !== verified))) {
+    return deny("scope denied: invalid agent_id", "invalid_agent_id", toolName);
+  }
+  const expectedAgentId = opts.gateway ? `secretary:${verified}` : `iwe_bridge:${toolName}`;
+  let agentId = opts.gateway ? expectedAgentId : declaredAgentId ?? expectedAgentId;
   let safePath: string | undefined;
   try {
     safePath = requiresPath
@@ -219,7 +228,7 @@ export async function checkBridgeWriteScope(opts: {
   let isOwnDataWiden = false;
   let isContinuationDefault = false;
 
-  if (requireDeclaredAgentId && (!declaredAgentId || declaredAgentId.length === 0)) {
+  if (!opts.gateway && requireDeclaredAgentId && (!declaredAgentId || declaredAgentId.length === 0)) {
     isPeerPilotFallback = true;
     agentId = PEER_PILOT_AGENT_ID;
 
@@ -249,7 +258,7 @@ export async function checkBridgeWriteScope(opts: {
     return deny("scope denied: invalid agent_id", "invalid_agent_id", toolName);
   }
 
-  if (hasConflict) {
+  if (hasConflict || (opts.gateway && !source)) {
     await tryInsertViolation({ indicatorsSql, agentId, userId, reason: "source_not_allowed", attemptedTool: toolName, attemptedRepo: source, requestId });
     return deny("scope denied: conflicting source/suggested_source in args", "source_not_allowed", toolName, source);
   }

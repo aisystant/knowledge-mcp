@@ -65,6 +65,41 @@ const base = {
   activeSources: ["DS-mine"],
 };
 
+describe("delegated writes", () => {
+  it("uses only the verified agent and owner, including a resolved note target", async () => {
+    const lookups: unknown[][] = [];
+    const indicatorsSql = makeSql([okRow()]);
+    const check = (agentId?: string) => checkBridgeWriteScope({
+      ...base, agentId, gateway: { agentId: "example-agent" },
+      indicatorsSql: ((query: TemplateStringsArray, ...values: unknown[]) => {
+        if (query.join(" ").includes("SELECT")) lookups.push(values);
+        return indicatorsSql(query);
+      }) as typeof indicatorsSql,
+    });
+    expect(await check()).toMatchObject({ allow: true });
+    expect(await check("example-agent")).toMatchObject({ allow: true });
+    expect(await check(BRIDGE_AGENT)).toMatchObject({ allow: false, reason: "invalid_agent_id" });
+    expect(lookups).toEqual([
+      ["secretary:example-agent", base.userId],
+      ["secretary:example-agent", base.userId],
+    ]);
+  });
+
+  it("never provisions a missing grant or widens an existing one for delegated writes", async () => {
+    const request = { ...base, source: "DS-mine", agentId: undefined, gateway: { agentId: "example-agent" } };
+    expect(await checkBridgeWriteScope({ ...request, toolName: "unknown", indicatorsSql: makeSql([okRow()]) }))
+      .toMatchObject({ allow: false, reason: "operation_not_allowed" });
+    expect(await checkBridgeWriteScope({ ...request, gateway: {}, indicatorsSql: makeSql([okRow()]) }))
+      .toMatchObject({ allow: false, reason: "invalid_agent_id" });
+    expect(await checkBridgeWriteScope({ ...request, indicatorsSql: makeSql([]) }))
+      .toMatchObject({ allow: false, reason: "scope_not_found" });
+    expect(await checkBridgeWriteScope({ ...request, indicatorsSql: makeSql([okRow()]) }))
+      .toMatchObject({ allow: false, reason: "source_not_allowed" });
+    expect(await checkBridgeWriteScope({ ...request, source: "DS-x", path: "other/file.md", indicatorsSql: makeSql([okRow()]) }))
+      .toMatchObject({ allow: false, reason: "path_not_allowed" });
+  });
+});
+
 describe("scope: pure functions", () => {
   it("normalizePath resolves .. traversal out of lesson/", () => {
     expect(normalizePath("lesson/../.claude/secrets")).toBe(".claude/secrets");

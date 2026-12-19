@@ -62,15 +62,17 @@ import {
 } from "./utils/db.js";
 import { reindexConceptsForFiles } from "./concept-indexer.js";
 import { resolveMode, type McpMode } from "./mode.js";
-import { isToolAllowedInMode, JwtScopeGuard, ScopeDeniedError, PRIVATE_TOOL_NAMES, DUAL_MODE_TOOL_NAMES } from "./layers/private.js";
+import { isToolAllowedInMode, type Principal, JwtScopeGuard, ScopeDeniedError, PRIVATE_TOOL_NAMES, DUAL_MODE_TOOL_NAMES } from "./layers/private.js";
 import { provisionBridgeScopes } from "./scope.js";
 import { verifyJwtLocally, secretsEqual, extractBearerToken } from "./auth.js";
+import { type GatewayIdentity, verifyMcpGatewayAssertion } from "./gateway-assertion.js";
 import { fetchGitHubApi } from "./github-api.js";
 import { planPrune, PRUNE_MAX_RATIO } from "./full-ingest-prune.js";
 import {
   resolveUserContext,
   writeToGitHub,
   deleteFromGitHub,
+  ALLOCATOR_LOG_PATH,
   createPersonalPost,
   personalSearchDocuments,
   personalGetDocument,
@@ -125,6 +127,7 @@ export interface Env extends ObservationEnv, VectorScanEnv {
   /** Neon `health` БД (DB #8) для observability writes (graph_usage_events). Required. */
   HEALTH_DATABASE_URL: string;
   OPENROUTER_API_KEY: string;
+  GATEWAY_JWKS_URL?: string;
   ORY_URL?: string; // e.g. https://auth.system-school.ru/hydra — optional, JWT verification disabled if absent
   REINDEX_SECRET?: string; // Shared secret for /reindex endpoint (set via wrangler secret)
   // WP-7 Ф95: secret github-integration-service sends on every push for the personal
@@ -3887,18 +3890,18 @@ async function intakeToolListed(env: Env, rawRequest: Request | undefined): Prom
   return token !== null && intakeWriteEnabled(env, await verifyJwtLocally(env.ORY_URL, token));
 }
 
-export async function handleMcpRequest(request: McpRequest, env: Env, userId?: string, mode: McpMode = "public", rawRequest?: Request, jwtSubject?: string, observationRuntime?: ObservationRuntime): Promise<McpResponse> {
+export async function handleMcpRequest(request: McpRequest, env: Env, userId?: string, mode: McpMode = "public", rawRequest?: Request, jwtSubject?: string, observationRuntime?: ObservationRuntime, gatewayPrincipal?: Principal): Promise<McpResponse> {
   const boundedRead = mode === "private" && request.method === "tools/call"
     && ["search", "get_document", "wp_list", "wp_card", "day_plan", "week_plan"].includes(request.params?.name as string);
   if (boundedRead) {
     const idError = privateReadIdError(request.id);
     if (idError) return idError;
   }
-  const response = await handleMcpRequestImpl(request, env, userId, mode, rawRequest, jwtSubject, observationRuntime);
+  const response = await handleMcpRequestImpl(request, env, userId, mode, rawRequest, jwtSubject, observationRuntime, gatewayPrincipal);
   return boundedRead ? enforcePrivateReadBudget(response) : response;
 }
 
-async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: string | undefined, mode: McpMode, rawRequest?: Request, jwtSubject?: string, observationRuntime?: ObservationRuntime): Promise<McpResponse> {
+async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: string | undefined, mode: McpMode, rawRequest?: Request, jwtSubject?: string, observationRuntime?: ObservationRuntime, gatewayPrincipal?: Principal): Promise<McpResponse> {
   const { id, method, params } = request;
 
   try {
@@ -3965,11 +3968,27 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
             return { jsonrpc: "2.0", id, error: { code: -32001, message: "Private tool requires request context" } };
           }
           const guard = new JwtScopeGuard(env.ORY_URL);
-          const principal = await guard.authenticate(rawRequest);
+          const principal = gatewayPrincipal ?? await guard.authenticate(rawRequest);
           if (!principal) {
             return toolError(id, {
               error: { code: -32001, message: "unauthenticated", data: { reason: "unauthenticated", attempted_tool: toolName } },
             }, "auth");
+          }
+
+          // Intake revalidates the live Ory token. An assertion cannot stand in for it.
+          if (toolName === INTAKE_TOOL_NAME && gatewayPrincipal) {
+            return toolError(id, "Приём записей требует действующего входа Ory.", "auth");
+          }
+
+          if (gatewayPrincipal) {
+            const writes = ["write", "note_inbox", "new_post", "propose_capture", "reindex"];
+            const reads = ["history", "memory_search", "wp_list", "wp_card", "day_plan", "week_plan", "reindex_status", "index_status"];
+            const permitted = gatewayPrincipal.gateway?.agentId ? writes : reads;
+            if (!permitted.includes(toolName)) return toolError(id, "gateway_action_denied", "auth");
+            const claimed = (args._meta as Record<string, unknown> | undefined)?.agent_id;
+            if (claimed !== undefined && claimed !== gatewayPrincipal.gateway?.agentId) {
+              return toolError(id, "agent_mismatch", "auth");
+            }
           }
 
           // WP-589 D19: off unless the flag is on AND this account is allowed; then the tool does not exist for the caller.
@@ -4058,6 +4077,7 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
                   createSyncedNoteInboxSetter(env, principal.userId, notePool), noteStore.setInbox);
               }
               const noteResponse = await handleNoteToolCall(toolName, args, {
+                delegated: !!gatewayPrincipal,
                 userId: principal.userId,
                 ctx,
                 store: noteStore,
@@ -4120,6 +4140,7 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
             // Commits to the allocator log the same way `write` commits to any other file —
             // reuses personal_write's grant rather than a dedicated scope for one narrow op.
             new_post: "personal_write",
+            ...(gatewayPrincipal ? { reindex: "personal_write" } : {}),
           };
           // new_post has no caller-selected path. Its allocator-only branch writes the
           // fixed log; scaffold creation additionally authorizes every generated path
@@ -4130,7 +4151,7 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
           // omitted, but that fill happens AFTER this scope check — omitting it here previously
           // denied a legitimate call with the same path_not_allowed text a missing path gets.
           // Found alongside the required-argument gap, 2026-09-24 (peer-session with Kimi+Codex).
-          const PATH_NOT_REQUIRED_TOOLS: ReadonlySet<string> = new Set(["disconnect_source", "purge_source", "new_post", "propose_capture"]);
+          const PATH_NOT_REQUIRED_TOOLS: ReadonlySet<string> = new Set(["disconnect_source", "purge_source", "new_post", "propose_capture", "reindex"]);
           const canonicalToolName = SCOPE_CHECKED_TOOLS[toolName];
 
           if (canonicalToolName) {
@@ -4140,22 +4161,24 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
               // user_id, so the list never contains another person's source. Every other tool
               // keeps the active-only list.
               // The handlers below trim `source`; the scope check must judge the same value.
-              const scopedArgs = (toolName === "purge_source" || toolName === "disconnect_source")
+              const scopedArgs = (toolName === "purge_source" || toolName === "disconnect_source" || toolName === "reindex")
                 && typeof args.source === "string"
                 ? { ...args, source: args.source.trim() }
                 : args;
               const authorizedSources = toolName === "purge_source" && typeof scopedArgs.source === "string" && scopedArgs.source !== ""
                 ? await listOwnedSourceNames(env, principal.userId)
                 : ctx.sourceNames;
+              const reserveOnly = gatewayPrincipal && toolName === "new_post" && args.scaffold === undefined;
               await guard.authorize(principal, {
                 toolName: canonicalToolName,
-                args: scopedArgs,
+                args: reserveOnly
+                  ? { source: args.source, path: ALLOCATOR_LOG_PATH } : scopedArgs,
                 requestId,
                 activeSources: authorizedSources,
                 indicatorsDatabaseUrl: env.INDICATORS_DATABASE_URL,
                 scopeGuardMode: env.SCOPE_GUARD_MODE,
                 policy: toolName === "delete" ? "required" : "configured",
-                requiresPath: !PATH_NOT_REQUIRED_TOOLS.has(toolName),
+                requiresPath: !!reserveOnly || !PATH_NOT_REQUIRED_TOOLS.has(toolName),
               });
             } catch (err) {
               if (err instanceof ScopeDeniedError) {
@@ -4320,6 +4343,10 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
               return toolError(id, `Error: source must be one of: ${ctx.sourceNames.join(", ")}`, "validation");
             }
 
+            // The allocator always writes its log at repository root, even without a scaffold.
+            if (gatewayPrincipal && ctx.sources.find(entry => entry.source === source)?.pathPrefix !== "") {
+              return toolError(id, "post_requires_repository_root", "auth");
+            }
             const allocateResult = await createPersonalPost(env, ctx, {
               source, draftId, artifactType, scaffold: args.scaffold,
             }, {
@@ -4472,7 +4499,7 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
             return { jsonrpc: "2.0", id, error: { code: -32001, message: "Private tool requires request context" } };
           }
           const guard = new JwtScopeGuard(env.ORY_URL);
-          const principal = await guard.authenticate(rawRequest);
+          const principal = gatewayPrincipal ?? await guard.authenticate(rawRequest);
           if (!principal) {
             return toolError(id, {
               error: { code: -32001, message: "unauthenticated", data: { reason: "unauthenticated", attempted_tool: toolName } },
@@ -5508,9 +5535,20 @@ export default {
       // If no Authorization header → fall back to x-user-id for internal/platform requests
       // (e.g. reindexer calls that don't carry a user token).
       let userId: string | undefined;
-      let jwtSubject: string | undefined; // set only by a verified JWT, never by x-user-id
+      let jwtSubject: string | undefined; // Direct Ory proof, required separately by learner tools.
+      let gatewayIdentity: GatewayIdentity | undefined;
+      const assertion = request.headers.get("X-Gateway-Assertion");
       const authHeader = request.headers.get("Authorization");
-      if (authHeader?.startsWith("Bearer ") && env.ORY_URL) {
+      if (assertion !== null) {
+        const subject = authHeader === null ? await verifyMcpGatewayAssertion(env.GATEWAY_JWKS_URL, assertion, mode) : null;
+        if (!subject) {
+          return new Response(JSON.stringify({ error: "Unauthorized" }), {
+            status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" },
+          });
+        }
+        gatewayIdentity = subject;
+        userId = subject.userId;
+      } else if (authHeader?.startsWith("Bearer ") && env.ORY_URL) {
         const token = authHeader.slice(7);
         let sub: string | null;
         try {
@@ -5528,10 +5566,25 @@ export default {
         userId = request.headers.get("x-user-id") || undefined;
       }
 
-      const jwtChecked = !!(authHeader?.startsWith("Bearer ") && env.ORY_URL);
+      const jwtChecked = assertion === null && !!(authHeader?.startsWith("Bearer ") && env.ORY_URL);
       let body: McpRequest;
+      let gatewayPrincipal: Principal | undefined;
       try {
-        body = (await request.json()) as McpRequest;
+        const raw = await request.text();
+        body = JSON.parse(raw) as McpRequest;
+        if (mode === "private" && gatewayIdentity) {
+          const gateway: { agentId?: string } = {};
+          if (gatewayIdentity.writeHash) {
+            const meta = body?.params?._meta as Record<string, unknown> | undefined;
+            const agent = meta?.agent_id;
+            if (body?.method !== "tools/call" || typeof agent !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(agent)
+              || gatewayIdentity.writeHash !== await hashQuery(raw)) {
+              return new Response("Unauthorized", { status: 401 });
+            }
+            gateway.agentId = agent;
+          }
+          gatewayPrincipal = { userId: gatewayIdentity.userId, gateway };
+        }
       } catch (err) {
         // Malformed bodies still leave a line (probing direct callers matter here); the
         // error propagates exactly as before.
@@ -5540,7 +5593,7 @@ export default {
       }
       logIngress(request, env, { jwtSubject, jwtChecked, body });
       const response = await handleMcpRequest(body, env, userId, mode, request, jwtSubject,
-        ctx ? { verifiedAccountId: jwtSubject, waitUntil: task => ctx.waitUntil(task) } : undefined);
+        ctx ? { verifiedAccountId: jwtSubject, waitUntil: task => ctx.waitUntil(task) } : undefined, gatewayPrincipal);
       const responseHeaders: Record<string, string> = {
         ...corsHeaders,
         "Content-Type": "application/json",

@@ -19,6 +19,8 @@ export type NoteToolResponse =
   | { kind: "denied"; denyResponse: unknown };
 
 export interface NoteToolContext {
+  /** A delegated caller also needs permission to disable the current inbox. */
+  delegated?: boolean;
   userId: string;
   ctx: UserContext;
   store: NoteStore;
@@ -135,11 +137,11 @@ async function setInbox(args: Record<string, unknown>, tool: NoteToolContext): P
   if (hasDotfileSegment(fullPath)) {
     return { kind: "invalid", message: "Ящик заметок не может лежать в служебной папке (имя начинается с точки)." };
   }
-  // Only switching the current inbox off needs no write right (revoking is always allowed);
+  // The person can always switch their own current inbox off;
   // enabling or pointing the inbox anywhere else is checked like a write to that file.
   const current = await tool.store.getInbox();
   const revokeOnly = !enabled && current !== null && current.source === source && current.path === path;
-  if (!revokeOnly) {
+  if (!revokeOnly || tool.delegated) {
     const denied = await tool.authorizeWrite({ source, path });
     if (denied) return { kind: "denied", denyResponse: denied };
   }
