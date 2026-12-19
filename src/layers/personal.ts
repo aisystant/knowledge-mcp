@@ -275,8 +275,9 @@ export class AmbiguousSourceError extends Error {
 
 export interface ResolveUserContextOptions {
   /**
-   * Include sources whose index is being rebuilt (index_state <> 'ready'). Only the reindex
-   * pipeline itself may set this — every read path stays fail-closed on a source that is
+   * Include sources whose index is being rebuilt (index_state <> 'ready'). Only callers that never
+   * serve indexed documents may set this: the reindex pipeline itself and the live-GitHub
+   * plan snapshot proof (WP-602 F18). Every read path stays fail-closed on a source that is
    * mid-purge-and-reindex, so neither stale nor partial documents are ever served (WP-560 Ф3).
    */
   includeReindexing?: boolean;
@@ -424,6 +425,8 @@ export async function getInstallationToken(
   userId: string | null,
   repository: string,
   request: typeof fetch = fetch,
+  // Callers that only read may ask for a read-only token (WP-602 F18: plan snapshot proof).
+  contentsAccess: "read" | "write" = "write",
 ): Promise<string | null> {
   if (!env.GITHUB_APP_ID || !env.GITHUB_APP_PRIVATE_KEY) return null;
   if (!userId) return null;
@@ -476,7 +479,7 @@ export async function getInstallationToken(
     },
     body: JSON.stringify({
       repositories: [repository],
-      permissions: { contents: "write", metadata: "read" },
+      permissions: { contents: contentsAccess, metadata: "read" },
     }),
   });
 
