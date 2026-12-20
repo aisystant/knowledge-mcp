@@ -123,6 +123,12 @@ recorded runs to a mandatory pre-merge quality check remains part of Ф2.
 `knowledge_search_vector_scan` (режим, длительность, число строк). В режиме `relaxed_order`
 выдача досортируется по оценке в коде, потому что индекс может вернуть строки не строго по расстоянию.
 
+Если смысловая часть не отработала (предел времени или отказ службы векторов), а ключевой поиск
+ничего не нашёл, `search` возвращает ошибку, которую можно повторить. Если нашёл, ответ содержит второй текстовый блок `{"type":"search_degraded","reason":…}`; первый блок остаётся
+JSON-массивом находок. Ключевой поиск приводит слова к основе словарём `russian`
+(`migrations/039-platform-keyword-russian-fts.sql`, применяет владелец базы; проверка на временной
+базе — `scripts/test-platform-keyword-russian-fts.sh`).
+
 **Откат:** задать `VECTOR_ITERATIVE_SCAN=off` (или убрать переменную) в окружении воркера, правка кода не нужна.
 
 Миграция `migrations/032-fpf-embedding-hnsw-index.sql` (частичный индекс под фильтр `source = 'FPF'`)

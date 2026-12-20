@@ -890,12 +890,26 @@ export function compactSearchResultsForResponse(
 }
 
 /** Fit the complete JSON-RPC response, not only individual fields, by UTF-8 bytes. */
+/** Keyword hits below this score hold only some of the query words (migration 039). */
+const FULL_KEYWORD_MATCH_SCORE = 0.8;
+
+/** `degradation` says why the semantic half of the search did not run. */
+export type PlatformSearchResults = SearchResult[] & { degradation?: ReadFailure["code"] };
+
+const SEARCH_DEGRADED_WARNING =
+  "Semantic search did not run; only keyword results are returned. The list may miss relevant material: say so, and retry once with two or three key words if it does not answer the question.";
+
 export function buildSearchToolResponse(
   id: string | number,
-  results: SearchResult[],
+  results: PlatformSearchResults,
   budgetBytes: number = SEARCH_TOOL_RESPONSE_BUDGET_BYTES,
   observationId?: string,
 ): McpResponse {
+  // A separate block keeps content[0] a plain JSON array for clients that parse only that block;
+  // the gateway reads any extra block as "search degraded".
+  const notice = results.degradation
+    ? [{ type: "text" as const, text: JSON.stringify({ type: "search_degraded", reason: results.degradation, warning: SEARCH_DEGRADED_WARNING }) }]
+    : [];
   const boundedResults = results.slice(0, SEARCH_RESULT_LIMIT_MAX);
   const responseBytes = (response: McpResponse): number => (
     new TextEncoder().encode(JSON.stringify(response)).length
@@ -913,7 +927,7 @@ export function buildSearchToolResponse(
           null,
           2,
         ),
-      }],
+      }, ...notice],
     },
   });
 
@@ -1498,7 +1512,7 @@ export async function searchDocuments(
   sourceType?: string,
   limit: number = 5,
   userId?: string
-): Promise<SearchResult[]> {
+): Promise<PlatformSearchResults> {
   const trace = createReadTrace("platform_search");
   return trace.run("search", async () => {
     limit = normalizeSearchResultLimit(limit);
@@ -1507,12 +1521,12 @@ export async function searchDocuments(
     const pool = createRequestPool(activeDsn(env));
     const keyword = () => trace.run("keyword", () => keywordSearch(env, query, source, sourceType, limit, userId, pool, trace));
     const enrich = (results: SearchResult[]) => trace.run("parent_content", () => enrichWithParentContent(env, results, userId, pool, trace));
-    // The semantic step failed, and the keyword search matches the whole phrase, so a plain question
-    // rarely finds anything. An empty list would read as "the knowledge base has nothing on this".
-    const keywordOrFailure = async (failure: ReadFailure) => {
+    // The semantic step failed. With no keyword hits an empty list would read as "the knowledge base
+    // has nothing on this", so the failure is reported; with hits they are marked as incomplete.
+    const keywordOrFailure = async (failure: ReadFailure): Promise<PlatformSearchResults> => {
       const results = await keyword();
       if (results.length === 0) throw failure;
-      return await enrich(results);
+      return Object.assign(await enrich(results), { degradation: failure.code });
     };
     const rerank = (results: SearchResult[]) => trace.run("rerank", () => rerankWithLLM(env.OPENROUTER_API_KEY, query, results, limit));
 
@@ -1522,8 +1536,9 @@ export async function searchDocuments(
       if (queryType === "keyword") {
         // Keyword-first: skip embedding generation (~200ms saved), no reranking needed
         const kwResults = await keyword();
-        if (kwResults.length > 0) return await enrich(kwResults);
-        // Fallback to vector if keyword found nothing
+        // numeric arrives as a string from the driver
+        if (kwResults.some((hit) => Number(hit.score) >= FULL_KEYWORD_MATCH_SCORE)) return await enrich(kwResults);
+        // Fallback to vector if keyword found no full match
       }
 
       // Vector path: fetch extra candidates for LLM reranking
