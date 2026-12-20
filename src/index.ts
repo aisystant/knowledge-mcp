@@ -49,7 +49,10 @@ import {
 import { createPgIntakeJournal } from "./layers/intake-journal-store.js";
 import { isRequestId } from "./layers/intake-write.js";
 import { parseMemoryNoteTestTargets } from "./layers/memory-note-intake.js";
-import { resolveVectorScanConfig, applyVectorScanSettings, isStatementTimeout, VectorScanTimeoutError, type VectorScanEnv } from "./vector-scan.js";
+import {
+  resolveVectorScanConfig, retryScanConfig, applyVectorScanSettings, isStatementTimeout, VectorScanTimeoutError,
+  type VectorScanConfig, type VectorScanEnv,
+} from "./vector-scan.js";
 import { beginObservation, enqueueObservation, recordObservationFeedback, expireObservations,
   type ObservationEnv, type ObservationRuntime } from "./retrieval-observations.js";
 import {
@@ -898,7 +901,7 @@ export function compactSearchResultsForResponse(
 }
 
 /** Fit the complete JSON-RPC response, not only individual fields, by UTF-8 bytes. */
-/** Keyword hits below this score hold only some of the query words (migration 039). */
+/** Keyword hits below this score hold only some of the query words (migration 040). */
 const FULL_KEYWORD_MATCH_SCORE = 0.8;
 
 /** `degradation` says why the semantic half of the search did not run. */
@@ -1288,9 +1291,10 @@ async function vectorSearch(
   // WP-7 Ф-L2-PRIVACY: explicit account_id filter — defense-in-depth alongside RLS (mvp/015).
   // WP-596 Ф10 п.12: with VECTOR_ITERATIVE_SCAN on, the HNSW scan continues until enough rows pass the filters.
   const scan = resolveVectorScanConfig(env);
+  const retryScan = retryScanConfig(scan);
   let scanStarted = Date.now();
-  const runScan = () => withUserContext(activeDsn(env), userId, async (sql) => {
-    await applyVectorScanSettings(sql, scan);
+  const runScan = (config: VectorScanConfig) => withUserContext(activeDsn(env), userId, async (sql) => {
+    await applyVectorScanSettings(sql, config);
     return sql`
     SELECT legacy_id AS id, source_uri AS filename,
            CASE WHEN ${["hash", "platform-text"].includes(env.RETRIEVAL_OBSERVATION_MODE ?? "")}
@@ -1314,15 +1318,15 @@ async function vectorSearch(
   let rows;
   try {
     // After an idle period the first scan reads the index from storage and can run out of time; the
-    // pages it has read stay cached, so a second scan usually fits the same limit (WP-581).
-    rows = await runScan().catch((error) => {
+    // pages it has read stay cached. The second scan gets a longer limit (WP-581, WP-560).
+    rows = await runScan(scan).catch((error) => {
       if (!isScanTimeout(error)) throw error;
       console.warn(JSON.stringify({ event: "knowledge_search_vector_scan_retry", mode: scan.mode, timeout_ms: scan.statementTimeoutMs }));
       scanStarted = Date.now();
-      return runScan();
+      return runScan(retryScan);
     });
   } catch (error) {
-    if (isScanTimeout(error)) throw new VectorScanTimeoutError(scan.mode, scan.statementTimeoutMs, error);
+    if (isScanTimeout(error)) throw new VectorScanTimeoutError(scan.mode, retryScan.statementTimeoutMs, error);
     throw error;
   }
   // relaxed_order may return rows slightly out of distance order, while callers read rows[0] as the best hit

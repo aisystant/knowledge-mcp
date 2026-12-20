@@ -20,7 +20,7 @@ export interface VectorScanConfig {
   mode: VectorScanMode;
   /** Unset keeps the pgvector default (20 000). */
   maxScanTuples?: number;
-  /** Applied only when the scan is iterative; the slowest measured case was 235 ms. */
+  /** Applied only when the scan is iterative; the slowest measured case was 235 ms on a warm index. */
   statementTimeoutMs: number;
 }
 
@@ -28,6 +28,11 @@ type TaggedSql = (strings: TemplateStringsArray, ...values: unknown[]) => Promis
 
 const SCAN_MODES: readonly VectorScanMode[] = ["off", "strict_order", "relaxed_order"];
 export const DEFAULT_STATEMENT_TIMEOUT_MS = 3000;
+// The scan that follows a timed-out one. On 2026-12-20 a cold index needed about 24 s of scanning,
+// spread over four failed searches of 2 x 3 s. The limit is what callers leave for it: the Method
+// Library gives up on the whole search after 25 s, the gateway after 30 s, and the embedding, the
+// first scan and the reranking usually take up to 10 s of that.
+export const RETRY_STATEMENT_TIMEOUT_MS = 12_000;
 // query_canceled is shared by statement_timeout and by an operator cancelling the backend;
 // only the former carries this message text.
 const POSTGRES_QUERY_CANCELED_SQLSTATE = "57014";
@@ -79,6 +84,11 @@ export async function applyVectorScanSettings(sql: TaggedSql, config: VectorScan
     await sql`SELECT set_config('hnsw.max_scan_tuples', ${String(config.maxScanTuples)}, true)`;
   }
   await sql`SELECT set_config('statement_timeout', ${String(config.statementTimeoutMs)}, true)`;
+}
+
+/** Settings of the scan repeated after a timeout: never shorter than the first one. */
+export function retryScanConfig(config: VectorScanConfig): VectorScanConfig {
+  return { ...config, statementTimeoutMs: Math.max(config.statementTimeoutMs, RETRY_STATEMENT_TIMEOUT_MS) };
 }
 
 /** The iterative scan ran past its time budget; the caller degrades to keyword search. */

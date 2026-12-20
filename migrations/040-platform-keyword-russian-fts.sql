@@ -5,7 +5,7 @@
 -- configuration, so inflected words never matched and natural phrases returned nothing.
 -- If no chunk holds every word of the query, chunks with at least half of them (and at
 -- least two) are returned with a score of at most 0.5, against 0.8 and more for a full match.
--- Rollback: migrations/039-platform-keyword-russian-fts-down.sql.
+-- Rollback: migrations/040-platform-keyword-russian-fts-down.sql.
 
 BEGIN;
 SET LOCAL lock_timeout = '3s';

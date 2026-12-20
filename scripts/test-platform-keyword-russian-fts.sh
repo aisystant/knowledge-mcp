@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Migration 039 (WP-560 F29) against a disposable LOCAL PostgreSQL with pg_trgm.
+# Migration 040 (WP-560 F29) against a disposable LOCAL PostgreSQL with pg_trgm.
 # Creates and drops its own database; only a loopback host or a socket directory is accepted.
 #   PGHOST=/tmp/pg PGPORT=55439 PGUSER=test_admin scripts/test-platform-keyword-russian-fts.sh
 set -euo pipefail
@@ -50,7 +50,7 @@ SQL
 
 sql -f "$migrations/029-platform-keyword-candidates.sql"
 expect 'агенты методы' ''
-sql -f "$migrations/039-platform-keyword-russian-fts.sql"
+sql -f "$migrations/040-platform-keyword-russian-fts.sql"
 
 expect 'агент метод' '3:0.80'
 expect 'агентами методами' '3:0.80'
@@ -82,12 +82,12 @@ grants=$(sql -c "SELECT string_agg(grantee, ',' ORDER BY grantee) FROM informati
   WHERE routine_name = 'search_platform_keyword_candidates' AND grantee <> current_user")
 [ "$grants" = knowledge_app_reader ] || { echo "FAIL: function grants changed: $grants" >&2; failures=$((failures + 1)); }
 
-sql -f "$migrations/039-platform-keyword-russian-fts-down.sql"
+sql -f "$migrations/040-platform-keyword-russian-fts-down.sql"
 expect 'агенты методы' ''
 
 sql -c "ALTER TABLE public.knowledge_chunk DROP COLUMN search_vector;
   ALTER TABLE public.knowledge_chunk ADD COLUMN search_vector tsvector GENERATED ALWAYS AS (to_tsvector('simple', coalesce(content, ''))) STORED;"
-if sql -f "$migrations/039-platform-keyword-russian-fts.sql" >/dev/null; then
+if sql -f "$migrations/040-platform-keyword-russian-fts.sql" >/dev/null; then
   echo "FAIL: migration accepted a column built with another configuration" >&2
   failures=$((failures + 1))
 fi

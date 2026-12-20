@@ -1928,6 +1928,39 @@ describe("searchDocuments embedding resilience", () => {
     expect(warnSpy.mock.calls.map(([line]) => JSON.parse(line as string).event)).toEqual(["knowledge_search_vector_scan_retry"]);
   });
 
+  it.each([
+    ["the default limit", undefined, ["3000", "12000"]],
+    ["a limit set above the retry limit", "20000", ["20000", "20000"]],
+  ])("gives the repeated scan a longer limit with %s", async (_name, configured, expected) => {
+    globalThis.fetch = vi.fn().mockResolvedValue(mockEmbeddingResponse([0.1, 0.2, 0.3]));
+    const limits: unknown[] = [];
+    mockWithUserContextImpl = (fn) => {
+      const sql = async (strings: TemplateStringsArray, ...values: unknown[]) => {
+        const text = strings.join("?");
+        if (text.includes("set_config('statement_timeout'")) limits.push(values[0]);
+        if (text.includes("embedding <=>") && limits.length === 1) {
+          throw Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
+        }
+        return [];
+      };
+      return fn(Object.assign(sql, { unsafe: (value: string) => value }) as never);
+    };
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    await searchDocuments(
+      {
+        KNOWLEDGE_DATABASE_URL: "postgres://knowledge",
+        HEALTH_DATABASE_URL: "postgres://health",
+        OPENROUTER_API_KEY: "api-key",
+        VECTOR_ITERATIVE_SCAN: "relaxed_order",
+        VECTOR_STATEMENT_TIMEOUT_MS: configured,
+      },
+      "what is a system role"
+    );
+
+    expect(limits).toEqual(expected);
+  });
+
   it("does not repeat the scan after an error that is not a timeout", async () => {
     globalThis.fetch = vi.fn().mockResolvedValue(mockEmbeddingResponse([0.1, 0.2, 0.3]));
     let dbCall = 0;
@@ -1983,7 +2016,7 @@ describe("searchDocuments embedding resilience", () => {
     expect(JSON.parse(warnSpy.mock.calls[1][0] as string)).toEqual({
       event: "knowledge_search_vector_scan_timeout",
       mode: "relaxed_order",
-      timeout_ms: 3000,
+      timeout_ms: 12000,
       fallback: "keyword",
       source_filter_present: false,
       source_type_filter_present: false,

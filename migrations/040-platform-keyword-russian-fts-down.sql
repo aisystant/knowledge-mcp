@@ -1,4 +1,4 @@
--- Rollback of migration 039: restores the function body of migration 029; grants are kept.
+-- Rollback of migration 040: restores the function body of migration 029; grants are kept.
 
 BEGIN;
 SET LOCAL lock_timeout = '3s';
