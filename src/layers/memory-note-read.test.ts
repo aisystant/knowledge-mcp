@@ -42,7 +42,8 @@ describe("reviewStoredNote", () => {
   it.each([
     ["another note's id", storedNoteText({ source: PLAIN }).replace(NOTE_ID, "mem_01M9GDD11C4H976P6ZR942YMD3")],
     ["an unreadable source", storedNoteText({ source: "channel: import" })],
-    ["a version number below one", storedNoteText({ source: PLAIN, version: 0 })],
+    ["a version number of zero", storedNoteText({ source: PLAIN, version: 0 })],
+    ["a negative version number", storedNoteText({ source: PLAIN, version: -1 })],
     ["a version 1 header", storedNoteText({ source: PLAIN }).replace("schema_version: 2", "schema_version: 1")],
   ])("does not review %s", (_case, text) => expect(reviewStoredNote(text, NOTE_ID)).toBeNull());
 });

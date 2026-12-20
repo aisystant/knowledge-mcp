@@ -1,4 +1,4 @@
--- 039: Accepted versions of the conclusions in a person's memory notes (WP-589 F29, probe 4, second phase)
+-- 041: Accepted versions of the conclusions in a person's memory notes (WP-589 F29, probe 4, second phase)
 --
 -- Contract: PACK-digital-platform DP.ARCH.015 §3 and §7 p.11 (a new conclusion stays out of the startup
 -- section and of the accepted conclusions until the owner or a named reviewer accepts that exact version).
@@ -16,9 +16,9 @@
 -- What the table does NOT prove: that a person, not the window's agent, made the confirming call.
 --
 -- Apply after 038 and BEFORE deploying the code that reads the table, as the service's database user:
---   psql "<personal DB, unpooled, service user>" -v ON_ERROR_STOP=1 -f migrations/039-memory-note-acceptances.sql
+--   psql "<personal DB, unpooled, service user>" -v ON_ERROR_STOP=1 -f migrations/041-memory-note-acceptances.sql
 -- Probe on fictional data: scripts/check-memory-note-acceptances.sql
--- Roll back: migrations/039-memory-note-acceptances-down.sql
+-- Roll back: migrations/041-memory-note-acceptances-down.sql
 
 BEGIN;
 SET LOCAL lock_timeout = '5s';

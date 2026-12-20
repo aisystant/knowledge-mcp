@@ -1,4 +1,4 @@
-// Postgres store for accepted versions of memory note conclusions (WP-589 F29, migration 039).
+// Postgres store for accepted versions of memory note conclusions (WP-589 F29, migration 041).
 // Same protection as the intake journal: every statement runs through withUserContext() as the
 // narrow knowledge_notes role and also filters user_id explicitly.
 

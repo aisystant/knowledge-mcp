@@ -1,5 +1,5 @@
--- Local PostgreSQL probe on fictional data for migration 039 (WP-589 F29).
--- Order: apply 034, 036, 037, 038, 039 to a throwaway database, then run this file.
+-- Local PostgreSQL probe on fictional data for migration 041 (WP-589 F29).
+-- Order: apply 034, 036, 037, 038, 041 to a throwaway database, then run this file.
 \set ON_ERROR_STOP on
 
 -- The table has no column that could hold the text or an address, ever: only this closed list.

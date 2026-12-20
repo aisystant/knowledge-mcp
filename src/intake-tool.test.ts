@@ -558,6 +558,47 @@ describe("handleIntakeToolCall: memory_note test path (WP-589 F29, I-48)", () =>
     } });
   });
 
+  it("never replaces a hot note's shown text through an edit without a kind, end to end", async () => {
+    const { tool, repo } = await enabled();
+    await handleIntakeToolCall(memory(), tool);
+    await handleIntakeToolCall(memory({ action: "confirm" }), tool);
+    const hot = repo.files.get(PATH)!.replace("horizon: warm", "horizon: hot");
+    repo.files.set(PATH, hot);
+    const sha = (await repo.access(PATH).read() as { sha: string }).sha;
+    const text = proposalText().replace(/^description: .*$/m, 'description: "Вывод под видом заметки"');
+    const edit = memory({ operation_id: "mem-op-2", expected_version: sha, text });
+    await handleIntakeToolCall(edit, tool);
+    expect(await handleIntakeToolCall({ ...edit, action: "confirm" }, tool)).toMatchObject({ payload: { outcome: "failed" } });
+    expect(repo.files.get(PATH)).toBe(hot);
+    const preview = await handleIntakeToolCall({ action: "startup_preview", source: MEMORY }, tool);
+    expect(JSON.stringify(preview)).toContain("Вымышленная заметка для пробы");
+    expect(JSON.stringify(preview)).not.toContain("Вывод под видом заметки");
+  });
+
+  it("gives an edit's codes only for the version the answer is about", async () => {
+    const { tool, repo } = await enabled();
+    const derived = memory({ text: proposalText({ header: DERIVED }) });
+    await handleIntakeToolCall(derived, tool);
+    await handleIntakeToolCall({ ...derived, action: "confirm" }, tool);
+    const sha = (await repo.access(PATH).read() as { sha: string }).sha;
+    const edit = memory({ operation_id: "mem-op-2", expected_version: sha, text: proposalText({ body: "Правка." }) });
+    const changeByOwner = () => repo.files.set(PATH, `${repo.files.get(PATH)}Строка владельца.\n`);
+    const shown = repo.files.get(PATH)!;
+
+    changeByOwner();
+    const stale = await handleIntakeToolCall(edit, tool);
+    expect(stale).toMatchObject({ payload: { outcome: "confirmation_required" } });
+    expect((stale as { payload: object }).payload).not.toHaveProperty("provenance_codes");
+
+    repo.files.set(PATH, shown);
+    expect(await handleIntakeToolCall(edit, tool)).toMatchObject({ payload: { provenance_codes: ["PROV_DERIVED_UNKNOWN_CONTEXT"] } });
+    await handleIntakeToolCall({ ...edit, action: "confirm" }, tool);
+    changeByOwner();
+    const replay = await handleIntakeToolCall({ ...edit, action: "confirm" }, tool);
+    expect(replay).toMatchObject({ payload: { outcome: "done", idempotent_replay: true } });
+    expect((replay as { payload: object }).payload).not.toHaveProperty("provenance_codes");
+  });
+
   it("opens nothing for the codes of a refused edit, and keeps the receipt of a written one when reading them fails", async () => {
     const { tool, repo } = await enabled();
     vi.spyOn(console, "error").mockImplementation(() => {});

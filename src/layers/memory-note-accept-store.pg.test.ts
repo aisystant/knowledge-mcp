@@ -1,8 +1,8 @@
 /**
- * The acceptance store against a REAL PostgreSQL (WP-589 F29, migration 039): the closed window, the
+ * The acceptance store against a REAL PostgreSQL (WP-589 F29, migration 041): the closed window, the
  * one-way acceptance and row level security under the notes role are invisible to the in-memory fake.
  * Skipped unless INTAKE_PG_URL is set; the database is prepared as in intake-journal-store.pg.test.ts,
- * plus migrations/039-memory-note-acceptances.sql.
+ * plus migrations/041-memory-note-acceptances.sql.
  */
 import type { Pool } from "@neondatabase/serverless";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";

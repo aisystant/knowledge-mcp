@@ -1,5 +1,5 @@
 // Accepting one exact version of a conclusion in the memory note test store (WP-589 F29, probe 4).
-// Contract: DP.ARCH.015 §3 and §7 p.11; migration 039.
+// Contract: DP.ARCH.015 §3 and §7 p.11; migration 041.
 //
 // Invariants:
 // - Only a conclusion (source.kind derived) is accepted, and only once its provenance is restored:
@@ -30,7 +30,7 @@ export interface AcceptanceRequest {
   requestedAt: Date;
 }
 
-/** The table of migration 039, bound to one signed-in account. */
+/** The table of migration 041, bound to one signed-in account. */
 export interface AcceptanceStore {
   /** File shas accepted in this source. */
   acceptedShas(source: string): Promise<ReadonlySet<string>>;

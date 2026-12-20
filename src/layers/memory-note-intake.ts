@@ -20,6 +20,8 @@
 //   a conflict and the owner's file stays; the edit keeps id, created_at, author and the source
 //   line of the previous version, and raises the version by one. A new conclusion proposed as an edit
 //   of a note that is not derived is refused: it would inherit provenance that skips the review.
+// - The name, description and status of a hot note that is not derived are the owner's: an edit
+//   that changes them is refused, whatever kind the window states or omits.
 // - A note from a window starts no higher than "warm"; "hot" needs the owner's own rule, and an
 //   edit from a window keeps "hot". An edit of a header with fields this path does not write is refused.
 // - Known limit of the test path: create checks only its own file name, so the same id under another
@@ -316,6 +318,9 @@ interface PreviousNote {
   createdAt: string;
   authorLine: string;
   sourceLine: string;
+  name: string;
+  description: string;
+  status: string;
   /** Owner-held values an edit from a window does not change on its own. */
   horizon: string;
   validFrom: string | null;
@@ -340,7 +345,7 @@ export function readPreviousNote(markdown: string): PreviousNote | null {
   const authorLine = rawHeaderLine(parts.header, "author");
   const sourceLine = rawHeaderLine(parts.header, "source");
   if (!Number.isSafeInteger(version) || (version as number) < 1 || typeof createdAt !== "string" || !ISO_STAMP.test(createdAt) ||
-      !authorLine || !sourceLine || typeof values.horizon !== "string") return null;
+      !authorLine || !sourceLine || typeof values.horizon !== "string" || typeof values.name !== "string" || typeof values.description !== "string") return null;
   let source: MemorySource;
   try {
     source = parseMemorySource(sourceLine);
@@ -350,6 +355,7 @@ export function readPreviousNote(markdown: string): PreviousNote | null {
   }
   return {
     id: values.id, version: version as number, createdAt, authorLine, sourceLine, horizon: values.horizon,
+    name: values.name, description: values.description, status: typeof values.status === "string" ? values.status : "",
     validFrom: typeof values.valid_from === "string" && DATE.test(values.valid_from) ? values.valid_from : null,
     sensitivity: typeof values.sensitivity === "string" && SENSITIVITIES.has(values.sensitivity) ? values.sensitivity : null,
     derived: source.kind === "derived",
@@ -397,7 +403,18 @@ const CONFLICT_VERSION = "Заметка изменилась после тог�
 const CONFLICT_MISSING = "Правка: заметки по этому пути нет — нечего править.";
 const CONFLICT_OWNER_FIELDS = "Правка: в шапке заметки есть поля владельца, которые испытательный путь не сохраняет — не трогаю её.";
 const CONFLICT_NEW_CONCLUSION = "Правка: вывод нельзя записать поверх заметки, которая выводом не была, — оформите его новой заметкой.";
+const CONFLICT_HOT_SHOWN = "Правка: название, описание и состояние горячей заметки попадают в сводку при старте — их меняет сам владелец. Правка из окна должна повторять их дословно; если у заметки нет состояния или описание в несколько строк, сначала поправьте её в файле.";
 const CONFLICT_UNREADABLE = "Правка: текущая версия заметки не читается как заметка v2 с происхождением — не трогаю её.";
+
+/**
+ * Whether an edit would change what a hot note shows at startup. A derived note stays behind the
+ * review after any edit; every other hot note goes straight to the startup section, and the kind the
+ * window proposes (or omits) is only its own word, so the stored note decides.
+ */
+function changesHotShown(proposal: MemoryNoteProposal, previous: PreviousNote): boolean {
+  return previous.horizon === "hot" && !previous.derived &&
+    (proposal.name !== previous.name || proposal.description !== previous.description || proposal.status !== previous.status);
+}
 
 /**
  * The entry format of a memory note: the whole file is the entry. The note is identified in the
@@ -455,6 +472,7 @@ export function memoryNoteFormat(write: MemoryNoteWrite, startedAt: Date, commit
       if (!previous || previous.id !== write.proposal.id) return refused(CONFLICT_UNREADABLE);
       if (previous.hasUnknownKeys) return refused(CONFLICT_OWNER_FIELDS);
       if (write.proposal.kind === "derived" && !previous.derived) return refused(CONFLICT_NEW_CONCLUSION);
+      if (changesHotShown(write.proposal, previous)) return refused(CONFLICT_HOT_SHOWN);
       return { kind: "ok" };
     },
   };
