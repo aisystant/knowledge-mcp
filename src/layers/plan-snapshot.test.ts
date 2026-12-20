@@ -178,6 +178,19 @@ describe("personalWeekResultProof (WP-602 F18 pilot)", () => {
     });
   });
 
+  it("logs why GitHub refused the pull request, without naming the plan or the repository", async () => {
+    const args = proofRoutes();
+    const routed = globalThis.fetch;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).includes("/pulls/") ? json({ message: "Resource not accessible by integration" }, 403) : routed(input, init)));
+    expect(await personalWeekResultProof(USER_ID, args, deps())).toEqual({ ok: false, reason: "unavailable" });
+    const lines = vi.mocked(console.info).mock.calls.map(call => String(call[0]));
+    expect(lines.map(line => JSON.parse(line))).toEqual([expect.objectContaining({
+      event: "week_result_proof", outcome: "unavailable", failure: "dependency_access_denied", stage: "github_content", status: 403,
+    })]);
+    for (const secret of [PATH, REPO, OWNER, TOKEN, USER_ID, COMMIT]) expect(lines[0]).not.toContain(secret);
+  });
+
   it("reports a misplaced marker before looking up the open PR", async () => {
     const args = proofRoutes(plan.replace(task, `**Фокус:** пример\n\n${task}`));
     expect(await personalWeekResultProof(USER_ID, args, deps()))
