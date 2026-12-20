@@ -36,7 +36,7 @@ function readStoredNote(markdown: string): StoredNote | null {
   // As the computer's loader: a note without an explicit status is not an active one.
   const status = values.status ?? "";
   const sourceLine = rawHeaderLine(parts.header, "source");
-  if (typeof id !== "string" || !Number.isSafeInteger(version) || typeof name !== "string" || typeof description !== "string" ||
+  if (typeof id !== "string" || !Number.isSafeInteger(version) || (version as number) < 1 || typeof name !== "string" || typeof description !== "string" ||
       typeof horizon !== "string" || typeof status !== "string" || !sourceLine) return null;
   try {
     return { id, version: version as number, name, description, horizon, status, source: parseMemorySource(sourceLine) };

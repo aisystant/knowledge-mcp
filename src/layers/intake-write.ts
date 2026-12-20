@@ -143,7 +143,7 @@ export interface IntakeResult extends Partial<MemoryNoteProvenanceNotice> {
   removed_after_write?: boolean;
   /** Only with outcome scope_denied: the guard's deny payload. */
   deny?: unknown;
-  /** memory_note only: provenance warnings of the source the note carries (warning mode); absent when an edited note could not be read. */
+  /** memory_note only: provenance warnings of the source the note carries (warning mode); absent when that version of an edited note could not be read. */
   provenance_codes?: string[];
   message: string;
 }
@@ -321,26 +321,31 @@ export async function storeAdmittedIntake(deps: IntakeDependencies, request: Sto
   if (result.destination?.kind !== "memory_note" || !request.memoryNote) return result;
   const codes = request.memoryNote.expectedVersion === null
     ? newMemoryNoteProvenanceCodes(memoryNoteWriteOf(request.memoryNote, request.route, await noteMarkerId(request.owner.accountId, String(request.operationId))))
-    : EDIT_CODES_OUTCOMES.has(result.outcome) ? await editedNoteCodes(deps, result.destination) : null;
+    : await editedNoteCodes(deps, result.destination, editedVersion(result, request.memoryNote.expectedVersion));
   // Only known codes reach the log: no text, ids or paths.
   if (codes?.length) console.info(JSON.stringify({ event: "intake_memory_provenance", outcome: result.outcome, codes }));
   return { ...result, ...(codes ? { provenance_codes: codes } : {}), ...memoryNoteProvenanceNotice(request.memoryNote) };
 }
 
-/** Only these outcomes read the edited note: after a refusal nothing is opened or told about it. */
-const EDIT_CODES_OUTCOMES: ReadonlySet<IntakeOutcome> = new Set<IntakeOutcome>(["confirmation_required", "done"]);
+/** The file version an edit's answer is about; null when there is none (a refusal, an unknown outcome): nothing is opened or told about the note. */
+function editedVersion(result: IntakeResult, shownVersion: string): string | null {
+  if (result.outcome === "confirmation_required") return shownVersion;
+  return result.outcome === "done" ? result.sha ?? null : null;
+}
 
 /**
- * An edit keeps the stored source line, so its warnings are those of the note in the repository.
+ * An edit keeps the stored source line, so its warnings are those of the note in the repository,
+ * read only from that exact version: the owner may have changed the file in between.
  * Never throws: the write may already have landed, and a warning must not cost its receipt.
  */
-async function editedNoteCodes(deps: IntakeDependencies, target: NoteTargetRef): Promise<string[] | null> {
+async function editedNoteCodes(deps: IntakeDependencies, target: NoteTargetRef, version: string | null): Promise<string[] | null> {
+  if (version === null) return null;
   try {
     const file = await deps.openFile({ source: target.source, path: target.path });
     if (!file) return null;
     try {
       const read = await file.read();
-      return read.state === "exists" ? storedProvenanceWarnings(read.content) : null;
+      return read.state === "exists" && read.sha === version ? storedProvenanceWarnings(read.content) : null;
     } finally {
       await file.release();
     }

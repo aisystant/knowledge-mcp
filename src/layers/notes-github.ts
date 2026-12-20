@@ -56,13 +56,24 @@ export async function classifyNotePut(response: Response): Promise<NotePutResult
   return { kind: "unknown" };
 }
 
+/** Every entry type the contents API documents for a directory. */
+const DIRECTORY_ENTRY_TYPES: ReadonlySet<unknown> = new Set(["file", "dir", "symlink", "submodule"]);
+
+function isDirectoryEntry(entry: unknown): entry is { type: string; name: string } {
+  if (typeof entry !== "object" || entry === null) return false;
+  const { type, name } = entry as Record<string, unknown>;
+  return DIRECTORY_ENTRY_TYPES.has(type) && typeof name === "string" && name.trim().length > 0 && !name.includes("/");
+}
+
 /** File names of a GitHub contents answer for a directory; null when the list is not certainly complete. */
 export async function directoryFileNames(response: Response): Promise<string[] | null> {
   // 404 is also GitHub's answer without access, so a missing directory is never read as an empty one.
   if (!response.ok) return null;
   const entries: unknown = await response.json();
   if (!Array.isArray(entries) || entries.length >= DIRECTORY_MAX_ENTRIES) return null;
-  return entries.filter(entry => entry?.type === "file" && typeof entry.name === "string").map(entry => entry.name as string);
+  // A dropped malformed entry could be a note, and the caller would take a partial reading for a full one.
+  if (!entries.every(isDirectoryEntry)) return null;
+  return entries.filter(entry => entry.type === "file").map(entry => entry.name);
 }
 
 export function createNoteFileAccessFactory(

@@ -167,6 +167,32 @@ describe("memoryNoteFormat", () => {
     expect(await edit.mayReplace!({ content: derived, sha })).toEqual({ kind: "ok" });
   });
 
+  it.each([
+    ["omits the kind", undefined], ["claims a plain note", "source: { kind: note }"],
+  ])("refuses an edit that changes what a hot note shows at startup when the window %s", async (_case, header) => {
+    const sha = "b".repeat(40);
+    const warm = memoryNoteFormat(write(), startedAt, "[t]").insert(null).content;
+    const hot = warm.replace("horizon: warm", "horizon: hot");
+    const legacyHot = hot.replace(/^source: .*$/m, 'source: { channel: "import", ref: "mac:a.md" }');
+    const text = proposalText({ header, body: "Правка тела." });
+    const check = (content: string, proposed: string) =>
+      memoryNoteFormat(write({ expectedVersion: sha, text: proposed }), new Date("2026-12-19T08:00:00Z"), "[t]").mayReplace!({ content, sha });
+    const changes = [
+      text.replace(/^description: .*$/m, 'description: "Вывод под видом заметки"'),
+      // The same slug, so the same file: only the text comparison sees the difference.
+      text.replace(/^name: .*$/m, 'name: "Проверка записи: из окна!"'),
+      text.replace("status: active", "status: archived"),
+    ];
+    for (const changed of changes) {
+      expect(changed).not.toBe(text);
+      for (const content of [hot, legacyHot]) {
+        expect(await check(content, changed)).toMatchObject({ kind: "refused", message: expect.stringContaining("меняет сам владелец") });
+      }
+      expect(await check(warm, changed)).toEqual({ kind: "ok" });
+    }
+    expect(await check(hot, text)).toEqual({ kind: "ok" });
+  });
+
   it("stores no evidence a window proposes on an edit and says so", () => {
     const created = memoryNoteFormat(write({ text: proposalText({ header: DERIVED }) }), startedAt, "[t]").insert(null).content;
     const edit = write({ expectedVersion: "b".repeat(40), text: proposalText({ header: 'source: { kind: note, ref: "mac:other.md" }' }) });

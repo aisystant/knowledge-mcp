@@ -52,7 +52,7 @@ export const INTAKE_TOOL = {
     "path, one test account and repository only): text is a whole note v2 (header with schema_version 2, id mem_<ULID>, name, " +
     "description, type, horizon warm|cold|archive, optional domains, status, refs, source.kind note|derived with source.observation and, for derived, source.ref — the address of the evidence; " +
     "then the body); no path — the platform builds notes/<slug>--<id>.md and sets version, dates, author and provenance itself; " +
-    "for an edit pass expected_version, the sha of the version shown to the person. No undo for memory notes. " +
+    "for an edit pass expected_version, the sha of the version shown to the person; name, description and status of a hot note are changed only by the owner in the file, so repeat them unchanged. No undo for memory notes. " +
     "provenance_ignored in the answer names proposed source fields the platform does not store: tell the person before they confirm. " +
     "evidence_ref: declared — the evidence address is the window's statement, the platform did not check it (say so); missing — none was named. " +
     "Read-only, same test path: action:'review' — source, note_id: version, file sha, kind, legacy (written before the provenance rule), stored_evidence and provenance codes of a stored note; " +
