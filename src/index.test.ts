@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { detectQueryType, resolveGithubUrl, hashQuery, rerankWithLLM, enrichWithParentContent, getEmbedding, reindexFiles, searchDocuments, compactSearchResultsForResponse, buildSearchToolResponse, SEARCH_TOOL_RESPONSE_BUDGET_BYTES, normalizeSearchResultLimit, resolveDocument, normalizeDocumentLookupQuery, classifyDocumentResolution, handleMcpRequest, TOOLS, PRIVATE_TOOLS, PUBLIC_ONLY_TOOL_NAMES, WITHDRAWN_TOOL_MESSAGES, extractTitle, buildPathTree, checkFileSizeAdmission, partitionFilesBySize, SKILL_FILE_PATTERN, resolveScheduledJob, FULL_INGEST_SOURCES, HEARTBEAT_PACK_SOURCES, heartbeatSourceOrder, buildFullIngestBatchRanges, fullIngestDisabled, splitForSendBatch, groupStagingRows, fullIngestRetryDelaySeconds, dedupeChunkFilenames, PLATFORM_ALLOWED_SOURCES, isPlatformAllowedSource } from "./index.js";
+import { detectQueryType, resolveGithubUrl, hashQuery, rerankWithLLM, enrichWithParentContent, getEmbedding, reindexFiles, searchDocuments, compactSearchResultsForResponse, buildSearchToolResponse, SEARCH_TOOL_RESPONSE_BUDGET_BYTES, normalizeSearchResultLimit, resolveDocument, normalizeDocumentLookupQuery, classifyDocumentResolution, handleMcpRequest, TOOLS, PRIVATE_TOOLS, PUBLIC_ONLY_TOOL_NAMES, WITHDRAWN_TOOL_MESSAGES, extractTitle, buildPathTree, checkFileSizeAdmission, partitionFilesBySize, SKILL_FILE_PATTERN, resolveScheduledJob, FULL_INGEST_SOURCES, HEARTBEAT_PACK_SOURCES, heartbeatSourceOrder, buildFullIngestBatchRanges, fullIngestDisabled, splitForSendBatch, groupStagingRows, fullIngestRetryDelaySeconds, dedupeChunkFilenames, PLATFORM_ALLOWED_SOURCES, isPlatformAllowedSource, conceptGraphBase } from "./index.js";
 import type { SearchResult, Env } from "./index.js";
 import worker from "./index.js";
 import { PRIVATE_TOOL_NAMES } from "./layers/private.js";
@@ -512,6 +512,12 @@ describe("resolveGithubUrl", () => {
     expect(url).toContain("pack/digital-platform/02-domain-entities/DP.AGENT.001.md");
   });
 
+  it("links PACK-ecosystem to its English edition", () => {
+    expect(resolveGithubUrl("PACK-ecosystem", "ecosystem/00-pack-manifest.md")).toBe(
+      "https://github.com/aisystant/PACK-ecosystem/blob/main/pack/ecosystem/00-pack-manifest.md"
+    );
+  });
+
   it("strips chunk suffix from filename", () => {
     const url = resolveGithubUrl("FPF", "FPF-Spec.md::B.1.3 - Section");
     expect(url).toContain("FPF-Spec.md");
@@ -520,6 +526,17 @@ describe("resolveGithubUrl", () => {
 
   it("returns null for unknown source", () => {
     expect(resolveGithubUrl("unknown-source", "file.md")).toBeNull();
+  });
+});
+
+describe("conceptGraphBase", () => {
+  it("keeps the concept graph of PACK-ecosystem on the Russian original", () => {
+    expect(conceptGraphBase("PACK-ecosystem")).toBe("https://github.com/MimEcoSys/PACK-ecosystem/blob/main");
+  });
+
+  it("uses the text repository for a source without an exception and nothing for an unknown one", () => {
+    expect(conceptGraphBase("FPF")).toBe("https://github.com/ailev/FPF/blob/main");
+    expect(conceptGraphBase("unknown-source")).toBeUndefined();
   });
 });
 
@@ -548,7 +565,6 @@ describe("isPlatformAllowedSource", () => {
     expect([...PLATFORM_ALLOWED_SOURCES].sort()).toEqual([
       "FMT-exocortex-template",
       "FPF",
-      "PACK-MIM",
       "PACK-digital-platform",
       "PACK-ecosystem",
       "PACK-personal",
@@ -561,7 +577,7 @@ describe("isPlatformAllowedSource", () => {
   });
 
   it("hides sources the owner did not approve, including formerly open ones", () => {
-    for (const source of ["DS-Knowledge-Index-Tseren", "aist-bot-docs", "FMT-s2r", "SPF", "PACK-rhetoric", "PACK-verification", "club-tseren-tserenov"]) {
+    for (const source of ["PACK-MIM", "DS-Knowledge-Index-Tseren", "aist-bot-docs", "FMT-s2r", "SPF", "PACK-rhetoric", "PACK-verification", "club-tseren-tserenov"]) {
       expect(isPlatformAllowedSource(source)).toBe(false);
     }
   });
@@ -574,6 +590,32 @@ describe("isPlatformAllowedSource", () => {
     expect(isPlatformAllowedSource(null)).toBe(false);
     expect(isPlatformAllowedSource(undefined)).toBe(false);
     expect(isPlatformAllowedSource("")).toBe(false);
+  });
+});
+
+describe("feedback tools respect the platform allow-list", () => {
+  it.each([
+    ["feedback_stats", {}],
+    ["feedback", { document_id: 1, query: "role", helpful: true }],
+  ])("%s filters by the approved sources", async (name, args) => {
+    const queries: { text: string; values: unknown[] }[] = [];
+    const sql = Object.assign(
+      async (strings: TemplateStringsArray, ...values: unknown[]) => {
+        queries.push({ text: strings.join("?"), values });
+        return [];
+      },
+      { unsafe: (value: string) => value },
+    );
+    mockWithUserContextImpl = (fn) => fn(sql as never);
+
+    await handleMcpRequest(
+      { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } } as never,
+      { KNOWLEDGE_DATABASE_URL: "postgres://knowledge" } as Env,
+    );
+
+    expect(queries).toHaveLength(1);
+    expect(queries[0].text).toMatch(/source = ANY\(/);
+    expect(queries[0].values).toContainEqual([...PLATFORM_ALLOWED_SOURCES]);
   });
 });
 
@@ -1599,6 +1641,23 @@ describe("reindexFiles replacement safety", () => {
     expect(writes[1]).toContain("INSERT INTO");
     expect(writes[2]).toContain("parent_chunk_id");
     expect(writes.slice(2).every((text) => text.includes("[0.1,0.2]"))).toBe(true);
+  });
+
+  it("leaves PACK-ecosystem texts alone on a push: they change only with the English edition", async () => {
+    const { calls } = mockReindexSql();
+    mockReindexFetch("replacement text", 200);
+
+    const result = await reindexFiles(
+      { KNOWLEDGE_DATABASE_URL: "postgres://example", OPENROUTER_API_KEY: "test-key" } as Env,
+      { source: "PACK-ecosystem", files: [
+        { path: "pack/ecosystem/not-translated-yet.md", action: "added" },
+        { path: "pack/ecosystem/00-pack-manifest.md", action: "removed" },
+      ] },
+    );
+
+    expect(result).toEqual({ processed: 0, deleted: 0, skipped: 0, errors: [], status: "skipped", reason: "texts_from_translated_edition" });
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+    expect(calls).toEqual([]);
   });
 
   it("does not count a document when the replacement transaction fails", async () => {
