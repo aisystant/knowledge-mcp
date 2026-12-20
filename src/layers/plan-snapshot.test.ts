@@ -125,7 +125,7 @@ describe("personalWeekResultProof (WP-602 F18 pilot)", () => {
   const mergedAt = "2026-12-22T12:05:00Z";
   const merged = {
     id: 672, number: 45, merged: true, merged_at: mergedAt, merge_commit_sha: HEAD,
-    user: { id: 33 }, base: { repo: { id: 501 } },
+    user: { id: 33 }, base: { ref: "main", repo: { id: 501 } }, changed_files: 2,
   };
 
   function proofRoutes(content = plan, pull: Record<string, unknown> = merged) {
@@ -133,7 +133,7 @@ describe("personalWeekResultProof (WP-602 F18 pilot)", () => {
     const blob = createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
     const snapshot_sha256 = createHash("sha256").update(bytes).digest("hex");
     stubGitHub({
-      [API]: json({ id: 501, owner: { id: 33, login: OWNER, type: "User" } }),
+      [API]: json({ id: 501, default_branch: "main", owner: { id: 33, login: OWNER, type: "User" } }),
       [`${API}/git/commits/${COMMIT}`]: json({ sha: COMMIT }),
       [`${API}/git/trees/${COMMIT}`]: rootTree(DIR_AT_COMMIT),
       [`${API}/git/trees/${DIR_AT_COMMIT}`]: tree([{ ...PLAN_ENTRY, size: bytes.length, sha: blob }]),
@@ -174,7 +174,7 @@ describe("personalWeekResultProof (WP-602 F18 pilot)", () => {
   it("preflights the marked task and readable open PR without certifying a result", async () => {
     const args = proofRoutes(plan, { ...merged, state: "open", merged: false, merged_at: null });
     expect(await personalWeekResultProof(USER_ID, args, deps())).toEqual({
-      ok: false, reason: "result_pending", pull_request_number: 45,
+      ok: false, reason: "result_pending", repo: REPO, repository_id: 501, pull_request_number: 45,
     });
   });
 
@@ -203,10 +203,22 @@ describe("personalWeekResultProof (WP-602 F18 pilot)", () => {
   it.each([
     { merged: false },
     { user: { id: 34 } },
-    { base: { repo: { id: 502 } } },
+    { base: { ref: "main", repo: { id: 502 } } },
   ])("refuses a merge response with ineligible fields %o", async override => {
     expect(await personalWeekResultProof(USER_ID, proofRoutes(plan, { ...merged, ...override }), deps()))
       .toEqual({ ok: false, reason: "result_unconfirmed" });
+  });
+
+  it.each([
+    ["another target branch", { base: { ref: "draft", repo: { id: 501 } } }, "wrong_target_branch"],
+    ["no changed files", { changed_files: 0 }, "empty_pull_request"],
+    ["an unknown number of changed files", { changed_files: undefined }, "unavailable"],
+  ])("refuses a PR with %s both before and after the merge", async (_, override, reason) => {
+    const open = { state: "open", merged: false, merged_at: null };
+    for (const state of [open, {}]) {
+      expect(await personalWeekResultProof(USER_ID, proofRoutes(plan, { ...merged, ...state, ...override }), deps()))
+        .toEqual({ ok: false, reason });
+    }
   });
 });
 

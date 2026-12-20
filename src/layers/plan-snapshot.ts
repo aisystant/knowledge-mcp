@@ -48,10 +48,11 @@ export type WeekResultProof =
     merged_at: string;
     merge_commit: string;
   }
-  | { ok: false; reason: "result_pending"; pull_request_number: number }
+  | { ok: false; reason: "result_pending"; repo: string; repository_id: number; pull_request_number: number }
   | {
     ok: false;
-    reason: PlanSnapshotReason | "snapshot_mismatch" | "main_task_unresolved" | "result_unconfirmed";
+    reason: PlanSnapshotReason | "snapshot_mismatch" | "main_task_unresolved" | "result_unconfirmed"
+      | "wrong_target_branch" | "empty_pull_request";
   };
 
 type RepositoryLease = { token: string; repositoryId?: number; release(): Promise<void> };
@@ -93,7 +94,7 @@ export const PLAN_SNAPSHOT_TOOL = {
 export const WEEK_RESULT_PROOF_TOOL = {
   ...PLAN_SNAPSHOT_TOOL,
   name: WEEK_RESULT_PROOF_TOOL_NAME,
-  description: "Read a historical weekly plan by commit and verify its merged GitHub pull request. The pilot expects the plan heading after optional YAML frontmatter, followed by the line '- **Главное дело:** Слить https://github.com/OWNER/REPO/pull/N'. The PR must be in the same connected personal repository and authored by its linked owner. For an open PR, result_pending confirms that the marker, snapshot and GitHub access were checked before the merge. The caller must separately match the snapshot and merge time to the platform's recorded plan confirmation.",
+  description: "Read a historical weekly plan by commit and verify its merged GitHub pull request. The pilot expects the plan heading after optional YAML frontmatter, followed by the line '- **Главное дело:** Слить https://github.com/OWNER/REPO/pull/N'. The PR must be in the same connected personal repository and authored by its linked owner. The PR must target the default branch and change at least one file. For an open PR, result_pending confirms that the marker, snapshot and GitHub access were checked before the merge. The caller must separately match the snapshot and merge time to the platform's recorded plan confirmation.",
   inputSchema: {
     ...PLAN_SNAPSHOT_TOOL.inputSchema,
     properties: {
@@ -341,7 +342,7 @@ async function proveWeekResult(
   if (number === null) return { ok: false, reason: "main_task_unresolved" };
   const result = await github.pullRequest(number);
   const author = result?.user as { id?: unknown } | undefined;
-  const base = result?.base as { repo?: { id?: unknown } } | undefined;
+  const base = result?.base as { ref?: unknown; repo?: { id?: unknown } } | undefined;
   const pullId = result?.id;
   const mergedAt = result?.merged_at;
   const mergeCommit = result?.merge_commit_sha;
@@ -349,8 +350,12 @@ async function proveWeekResult(
     || typeof pullId !== "number" || !Number.isSafeInteger(pullId) || pullId <= 0) {
     return { ok: false, reason: "result_unconfirmed" };
   }
+  // Checked while the PR is still open too: after the merge neither can be corrected.
+  if (typeof repository?.default_branch !== "string" || typeof result.changed_files !== "number") throw invalidResponse();
+  if (base.ref !== repository.default_branch) return { ok: false, reason: "wrong_target_branch" };
+  if (result.changed_files < 1) return { ok: false, reason: "empty_pull_request" };
   if (result.state === "open" && result.merged === false && mergedAt === null) {
-    return { ok: false, reason: "result_pending", pull_request_number: number };
+    return { ok: false, reason: "result_pending", repo: source.githubRepo, repository_id: repositoryId, pull_request_number: number };
   }
   if (result.merged !== true || typeof mergedAt !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(mergedAt)
     || !Number.isFinite(Date.parse(mergedAt)) || typeof mergeCommit !== "string" || !COMMIT_SHA.test(mergeCommit)) {
