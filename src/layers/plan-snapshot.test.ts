@@ -128,7 +128,7 @@ describe("personalWeekResultProof (WP-602 F18 pilot)", () => {
     user: { id: 33 }, base: { repo: { id: 501 } },
   };
 
-  function proofRoutes(content = plan, pull = merged) {
+  function proofRoutes(content = plan, pull: Record<string, unknown> = merged) {
     const bytes = new TextEncoder().encode(content);
     const blob = createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
     const snapshot_sha256 = createHash("sha256").update(bytes).digest("hex");
@@ -155,7 +155,7 @@ describe("personalWeekResultProof (WP-602 F18 pilot)", () => {
   it.each(["\n", "\r\n"])("accepts the weekly plan template with frontmatter and %j endings", async eol => {
     // Frontmatter and heading follow the participant template (seed/strategy/current/WeekPlan W1.md).
     const content = ["---", "type: week-plan", "week: W1", "status: draft", "agent: Стратег",
-      "---", "", "# WeekPlan W1", "", task, ""].join(eol);
+      "---", "", "# WeekPlan W1", "", task, "", "**Фокус:** пример", ""].join(eol);
     const args = proofRoutes(content);
     expect(await personalWeekResultProof(USER_ID, args, deps())).toMatchObject({
       ok: true, snapshot_sha256: args.snapshot_sha256, pull_request_number: 45,
@@ -167,6 +167,20 @@ describe("personalWeekResultProof (WP-602 F18 pilot)", () => {
     ["frontmatter text", `---\nexample: |\n  # WeekPlan W52\n  ${task}\n---\n\n# WeekPlan W52\n\n- Другой пункт`],
   ])("rejects a marker in %s without looking up the pull request", async (_, content) => {
     expect(await personalWeekResultProof(USER_ID, proofRoutes(content), deps()))
+      .toEqual({ ok: false, reason: "main_task_unresolved" });
+    expect(calls.some(call => call.url.includes("/pulls/"))).toBe(false);
+  });
+
+  it("preflights the marked task and readable open PR without certifying a result", async () => {
+    const args = proofRoutes(plan, { ...merged, state: "open", merged: false, merged_at: null });
+    expect(await personalWeekResultProof(USER_ID, args, deps())).toEqual({
+      ok: false, reason: "result_pending", pull_request_number: 45,
+    });
+  });
+
+  it("reports a misplaced marker before looking up the open PR", async () => {
+    const args = proofRoutes(plan.replace(task, `**Фокус:** пример\n\n${task}`));
+    expect(await personalWeekResultProof(USER_ID, args, deps()))
       .toEqual({ ok: false, reason: "main_task_unresolved" });
     expect(calls.some(call => call.url.includes("/pulls/"))).toBe(false);
   });

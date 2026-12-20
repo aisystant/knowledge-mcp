@@ -1584,6 +1584,15 @@ describe("WP-602 F18: plan_snapshot dispatch (personal_plan_snapshot at the gate
     expect(await names("public")).not.toContain("week_result_proof");
   });
 
+  it("returns a pending result from a successfully read open PR without signalling a tool error", async () => {
+    const proof = { ok: false as const, reason: "result_pending" as const, pull_request_number: 45 };
+    vi.mocked(personalWeekResultProof).mockResolvedValueOnce(proof);
+    const response = await callTool("week_result_proof", { ...args, snapshot_sha256: "4".repeat(64) }, "private");
+    const result = response.result as { isError?: boolean; content: [{ text: string }] };
+    expect(result.isError).toBeUndefined();
+    expect(JSON.parse(result.content[0].text)).toEqual(proof);
+  });
+
   it("requires the private caller for proof of a historical weekly result", async () => {
     const request = { ...args, snapshot_sha256: "4".repeat(64) };
     const refused = await callTool("week_result_proof", request, "public");

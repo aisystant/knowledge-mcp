@@ -3999,7 +3999,7 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
           if (toolName === WEEK_RESULT_PROOF_TOOL_NAME) {
             const proof = await personalWeekResultProof(principal.userId, args, defaultPlanSnapshotDependencies(env));
             return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(proof) }],
-              ...(proof.ok ? {} : { isError: true }) } };
+              ...(proof.ok || proof.reason === "result_pending" ? {} : { isError: true }) } };
           }
 
           const ctx = await resolveUserContext(env, principal.userId, {

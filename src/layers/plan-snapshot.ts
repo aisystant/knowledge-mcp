@@ -48,6 +48,7 @@ export type WeekResultProof =
     merged_at: string;
     merge_commit: string;
   }
+  | { ok: false; reason: "result_pending"; pull_request_number: number }
   | {
     ok: false;
     reason: PlanSnapshotReason | "snapshot_mismatch" | "main_task_unresolved" | "result_unconfirmed";
@@ -92,7 +93,7 @@ export const PLAN_SNAPSHOT_TOOL = {
 export const WEEK_RESULT_PROOF_TOOL = {
   ...PLAN_SNAPSHOT_TOOL,
   name: WEEK_RESULT_PROOF_TOOL_NAME,
-  description: "Read a historical weekly plan by commit and verify its merged GitHub pull request. The pilot expects the plan heading after optional YAML frontmatter, followed by the line '- **Главное дело:** Слить https://github.com/OWNER/REPO/pull/N'. The PR must be in the same connected personal repository and authored by its linked owner. The caller must separately match the snapshot and merge time to the platform's recorded plan confirmation.",
+  description: "Read a historical weekly plan by commit and verify its merged GitHub pull request. The pilot expects the plan heading after optional YAML frontmatter, followed by the line '- **Главное дело:** Слить https://github.com/OWNER/REPO/pull/N'. The PR must be in the same connected personal repository and authored by its linked owner. For an open PR, result_pending confirms that the marker, snapshot and GitHub access were checked before the merge. The caller must separately match the snapshot and merge time to the platform's recorded plan confirmation.",
   inputSchema: {
     ...PLAN_SNAPSHOT_TOOL.inputSchema,
     properties: {
@@ -344,9 +345,14 @@ async function proveWeekResult(
   const pullId = result?.id;
   const mergedAt = result?.merged_at;
   const mergeCommit = result?.merge_commit_sha;
-  if (result?.merged !== true || result.number !== number || author?.id !== owner.id || base?.repo?.id !== repositoryId
-    || typeof pullId !== "number" || !Number.isSafeInteger(pullId) || pullId <= 0
-    || typeof mergedAt !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(mergedAt)
+  if (!result || result.number !== number || author?.id !== owner.id || base?.repo?.id !== repositoryId
+    || typeof pullId !== "number" || !Number.isSafeInteger(pullId) || pullId <= 0) {
+    return { ok: false, reason: "result_unconfirmed" };
+  }
+  if (result.state === "open" && result.merged === false && mergedAt === null) {
+    return { ok: false, reason: "result_pending", pull_request_number: number };
+  }
+  if (result.merged !== true || typeof mergedAt !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(mergedAt)
     || !Number.isFinite(Date.parse(mergedAt)) || typeof mergeCommit !== "string" || !COMMIT_SHA.test(mergeCommit)) {
     return { ok: false, reason: "result_unconfirmed" };
   }
