@@ -1500,6 +1500,13 @@ export async function searchDocuments(
     const pool = createRequestPool(activeDsn(env));
     const keyword = () => trace.run("keyword", () => keywordSearch(env, query, source, sourceType, limit, userId, pool, trace));
     const enrich = (results: SearchResult[]) => trace.run("parent_content", () => enrichWithParentContent(env, results, userId, pool, trace));
+    // The semantic step failed, and the keyword search matches the whole phrase, so a plain question
+    // rarely finds anything. An empty list would read as "the knowledge base has nothing on this".
+    const keywordOrFailure = async (failure: ReadFailure) => {
+      const results = await keyword();
+      if (results.length === 0) throw failure;
+      return await enrich(results);
+    };
     const rerank = (results: SearchResult[]) => trace.run("rerank", () => rerankWithLLM(env.OPENROUTER_API_KEY, query, results, limit));
 
     try {
@@ -1527,7 +1534,7 @@ export async function searchDocuments(
             source_filter_present: source !== undefined,
             source_type_filter_present: sourceType !== undefined,
           }));
-          return await enrich(await keyword());
+          return await keywordOrFailure(new ReadFailure("dependency_timeout", "database"));
         }
         if (!(error instanceof EmbeddingUnavailableError)) throw error;
 
@@ -1543,8 +1550,9 @@ export async function searchDocuments(
           source_type_filter_present: sourceType !== undefined,
         }));
 
-        const fallbackResults = await keyword();
-        return await enrich(fallbackResults);
+        return await keywordOrFailure(
+          new ReadFailure(error.reason === "timeout" ? "dependency_timeout" : "dependency_unavailable", "embeddings")
+        );
       }
 
       // Keyword fallback when the vector path cannot stand on its own: the top hit is below

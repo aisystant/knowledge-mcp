@@ -1760,13 +1760,13 @@ describe("searchDocuments embedding resilience", () => {
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     mockWithUserContextImpl = (fn) => fn(makeMockSql([]));
 
-    await searchDocuments(
+    await expect(searchDocuments(
       { KNOWLEDGE_DATABASE_URL: "mock-knowledge-dsn", HEALTH_DATABASE_URL: "mock-health-dsn", OPENROUTER_API_KEY: "private-api-key" },
       "how to tell systems from their descriptions",
       undefined,
       undefined,
       5,
-    );
+    )).rejects.toMatchObject({ code: "dependency_unavailable", stage: "embeddings" });
 
     const fallback = JSON.parse(warnSpy.mock.calls[0][0] as string);
     expect(fallback).toMatchObject({ event: "knowledge_search_embedding_fallback", status: 502, request_id: "req-last" });
@@ -1923,6 +1923,36 @@ describe("searchDocuments embedding resilience", () => {
       source_filter_present: false,
       source_type_filter_present: false,
     });
+  });
+
+  it.each([
+    ["the vector scan times out", true, { error: "dependency_timeout", stage: "database" }],
+    ["the embedding service fails", false, { error: "dependency_unavailable", stage: "embeddings" }],
+  ])("reports a retryable error instead of an empty list when %s and keywords find nothing", async (_name, embeddingWorks, expected) => {
+    globalThis.fetch = vi.fn().mockResolvedValue(
+      embeddingWorks ? mockEmbeddingResponse([0.1, 0.2, 0.3]) : { ok: false, status: 503, text: async () => "unavailable" }
+    );
+    let dbCall = 0;
+    mockWithUserContextImpl = async (fn) => {
+      dbCall += 1;
+      if (embeddingWorks && dbCall === 1) throw Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
+      return fn(makeMockSql([]));
+    };
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    const response = await handleMcpRequest(
+      { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "search", arguments: { query: "what is a system role" } } } as never,
+      {
+        KNOWLEDGE_DATABASE_URL: "postgres://knowledge",
+        HEALTH_DATABASE_URL: "postgres://health",
+        OPENROUTER_API_KEY: "api-key",
+        VECTOR_ITERATIVE_SCAN: "relaxed_order",
+      } as Env,
+    );
+
+    const result = (response as { result: { isError?: boolean; error_code?: string; content: { text: string }[] } }).result;
+    expect(result).toMatchObject({ isError: true, error_code: "upstream" });
+    expect(JSON.parse(result.content[0].text)).toMatchObject({ ...expected, retryable: true });
   });
 
   it("does not turn a statement timeout into a fallback while the flag is off", async () => {
