@@ -1886,6 +1886,55 @@ describe("searchDocuments embedding resilience", () => {
     expect(statements.some((s) => s.includes("embedding <=>"))).toBe(true);
   });
 
+  it("repeats a timed-out scan once, without a new embedding, and returns its results", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(mockEmbeddingResponse([0.1, 0.2, 0.3]));
+    globalThis.fetch = fetchMock;
+    const row = { id: 41, filename: "warm.md", content: "Found on the second scan.", source: "FPF", source_type: "pack", score: 0.9 };
+    let dbCall = 0;
+    mockWithUserContextImpl = async (fn) => {
+      dbCall += 1;
+      if (dbCall === 1) throw Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
+      return fn(makeMockSql(dbCall === 2 ? [row] : []));
+    };
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    const results = await searchDocuments(
+      {
+        KNOWLEDGE_DATABASE_URL: "postgres://knowledge",
+        HEALTH_DATABASE_URL: "postgres://health",
+        OPENROUTER_API_KEY: "api-key",
+        VECTOR_ITERATIVE_SCAN: "relaxed_order",
+      },
+      "what is a system role"
+    );
+
+    expect(results.map((r) => r.filename)).toEqual(["warm.md"]);
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/embeddings"))).toHaveLength(1);
+    expect(warnSpy.mock.calls.map(([line]) => JSON.parse(line as string).event)).toEqual(["knowledge_search_vector_scan_retry"]);
+  });
+
+  it("does not repeat the scan after an error that is not a timeout", async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue(mockEmbeddingResponse([0.1, 0.2, 0.3]));
+    let dbCall = 0;
+    mockWithUserContextImpl = async () => {
+      dbCall += 1;
+      throw Object.assign(new Error("permission denied"), { code: "42501" });
+    };
+
+    await expect(
+      searchDocuments(
+        {
+          KNOWLEDGE_DATABASE_URL: "postgres://knowledge",
+          HEALTH_DATABASE_URL: "postgres://health",
+          OPENROUTER_API_KEY: "api-key",
+          VECTOR_ITERATIVE_SCAN: "relaxed_order",
+        },
+        "what is a system role"
+      )
+    ).rejects.toMatchObject({ code: "42501" });
+    expect(dbCall).toBe(1);
+  });
+
   it("degrades to keyword search when the iterative scan exceeds its time budget", async () => {
     globalThis.fetch = vi.fn().mockResolvedValue(mockEmbeddingResponse([0.1, 0.2, 0.3]));
     const keywordRow = {
@@ -1899,8 +1948,8 @@ describe("searchDocuments embedding resilience", () => {
     let dbCall = 0;
     mockWithUserContextImpl = async (fn) => {
       dbCall += 1;
-      if (dbCall === 1) throw Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
-      return fn(makeMockSql(dbCall === 2 ? [keywordRow] : []));
+      if (dbCall <= 2) throw Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
+      return fn(makeMockSql(dbCall === 3 ? [keywordRow] : []));
     };
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
 
@@ -1915,7 +1964,7 @@ describe("searchDocuments embedding resilience", () => {
     );
 
     expect(results.map((r) => r.filename)).toEqual(["keyword-result.md"]);
-    expect(JSON.parse(warnSpy.mock.calls[0][0] as string)).toEqual({
+    expect(JSON.parse(warnSpy.mock.calls[1][0] as string)).toEqual({
       event: "knowledge_search_vector_scan_timeout",
       mode: "relaxed_order",
       timeout_ms: 3000,
@@ -1935,7 +1984,7 @@ describe("searchDocuments embedding resilience", () => {
     let dbCall = 0;
     mockWithUserContextImpl = async (fn) => {
       dbCall += 1;
-      if (embeddingWorks && dbCall === 1) throw Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
+      if (embeddingWorks && dbCall <= 2) throw Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
       return fn(makeMockSql([]));
     };
     vi.spyOn(console, "warn").mockImplementation(() => undefined);

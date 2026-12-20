@@ -1266,12 +1266,10 @@ async function vectorSearch(
   // WP-7 Ф-L2-PRIVACY: explicit account_id filter — defense-in-depth alongside RLS (mvp/015).
   // WP-596 Ф10 п.12: with VECTOR_ITERATIVE_SCAN on, the HNSW scan continues until enough rows pass the filters.
   const scan = resolveVectorScanConfig(env);
-  const scanStarted = Date.now();
-  let rows;
-  try {
-    rows = await withUserContext(activeDsn(env), userId, async (sql) => {
-      await applyVectorScanSettings(sql, scan);
-      return sql`
+  let scanStarted = Date.now();
+  const runScan = () => withUserContext(activeDsn(env), userId, async (sql) => {
+    await applyVectorScanSettings(sql, scan);
+    return sql`
     SELECT legacy_id AS id, source_uri AS filename,
            CASE WHEN ${["hash", "platform-text"].includes(env.RETRIEVAL_OBSERVATION_MODE ?? "")}
                 THEN encode(sha256(convert_to(content, 'UTF8')), 'hex') END AS indexed_content_hash,
@@ -1289,11 +1287,20 @@ async function vectorSearch(
     ORDER BY embedding <=> ${vec}::vector
     LIMIT ${limit}
   `;
-    }, pool, trace);
+  }, pool, trace);
+  const isScanTimeout = (error: unknown) => scan.mode !== "off" && isStatementTimeout(error);
+  let rows;
+  try {
+    // After an idle period the first scan reads the index from storage and can run out of time; the
+    // pages it has read stay cached, so a second scan usually fits the same limit (WP-581).
+    rows = await runScan().catch((error) => {
+      if (!isScanTimeout(error)) throw error;
+      console.warn(JSON.stringify({ event: "knowledge_search_vector_scan_retry", mode: scan.mode, timeout_ms: scan.statementTimeoutMs }));
+      scanStarted = Date.now();
+      return runScan();
+    });
   } catch (error) {
-    if (scan.mode !== "off" && isStatementTimeout(error)) {
-      throw new VectorScanTimeoutError(scan.mode, scan.statementTimeoutMs, error);
-    }
+    if (isScanTimeout(error)) throw new VectorScanTimeoutError(scan.mode, scan.statementTimeoutMs, error);
     throw error;
   }
   // relaxed_order may return rows slightly out of distance order, while callers read rows[0] as the best hit
