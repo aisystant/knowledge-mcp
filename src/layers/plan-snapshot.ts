@@ -92,7 +92,7 @@ export const PLAN_SNAPSHOT_TOOL = {
 export const WEEK_RESULT_PROOF_TOOL = {
   ...PLAN_SNAPSHOT_TOOL,
   name: WEEK_RESULT_PROOF_TOOL_NAME,
-  description: "Read a historical weekly plan by commit and verify its merged GitHub pull request. The pilot expects a Markdown heading followed by the line '- **Главное дело:** Слить https://github.com/OWNER/REPO/pull/N'. The PR must be in the same connected personal repository and authored by its linked owner. The caller must separately match the snapshot and merge time to the platform's recorded plan confirmation.",
+  description: "Read a historical weekly plan by commit and verify its merged GitHub pull request. The pilot expects the plan heading after optional YAML frontmatter, followed by the line '- **Главное дело:** Слить https://github.com/OWNER/REPO/pull/N'. The PR must be in the same connected personal repository and authored by its linked owner. The caller must separately match the snapshot and merge time to the platform's recorded plan confirmation.",
   inputSchema: {
     ...PLAN_SNAPSHOT_TOOL.inputSchema,
     properties: {
@@ -132,7 +132,16 @@ function parseWeekResultArguments(args: unknown): WeekResultProofRequest | null 
 /** The pilot puts its one structured task immediately after the plan title. */
 function markedPullRequest(bytes: Uint8Array, source: UserSource): number | null {
   const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-  const [title, task] = text.split(/\r?\n/).filter(line => line.trim() !== "");
+  const lines = text.split(/\r?\n/);
+  let bodyStart = lines.findIndex(line => line.trim() !== "");
+  if (bodyStart < 0) return null;
+  if (lines[bodyStart]!.trimEnd() === "---") {
+    // Skip only a closed leading block. Never read a marker from its metadata.
+    const closing = lines.findIndex((line, index) => index > bodyStart && line.trimEnd() === "---");
+    if (closing < 0) return null;
+    bodyStart = closing + 1;
+  }
+  const [title, task] = lines.slice(bodyStart).filter(line => line.trim() !== "");
   if (!title?.startsWith("# ") || title.includes("<") || !task) return null;
   const link = /^- \*\*Главное дело:\*\* Слить https:\/\/github\.com\/([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)\/pull\/([1-9]\d*)[ \t]*$/.exec(task);
   if (!link || link[1]!.toLowerCase() !== source.githubOwner.toLowerCase()
