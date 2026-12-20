@@ -1,7 +1,10 @@
 // Direct reading of the memory note test store (WP-589 F29, I-50).
 import { describe, expect, it } from "vitest";
-import { previewStartupSection, reviewStoredNote } from "./memory-note-read.js";
+import { previewStartupSection as preview, reviewStoredNote } from "./memory-note-read.js";
 import { NOTE_ID, storedNoteText } from "../test-support/memory-note-fixtures.js";
+
+/** The files are named by the fictional id, as the store names them. */
+const previewStartupSection = (files: string[]) => preview(files.map(content => ({ name: `note--${NOTE_ID}.md`, content })));
 
 const LEGACY = '{ channel: "import", ref: "tsekh-1:lessons_x.md" }';
 const PLAIN = '{ channel: "platform-intake:window", ref: "intake-operation:abc", kind: "note" }';
@@ -43,15 +46,31 @@ describe("reviewStoredNote", () => {
 });
 
 describe("previewStartupSection", () => {
+  it.each([
+    ["an empty id", `id: ${NOTE_ID}`, 'id: ""'], ["a malformed id", NOTE_ID, "mem_123"], ["no id", `id: ${NOTE_ID}\n`, ""],
+    ["an unknown horizon", "horizon: hot", "horizon: Hot"], ["an unknown status", "status: active", "status: actve"],
+    ["a null status", "status: active", "status: null"], ["an empty status", "status: active", 'status: ""'],
+  ])("counts a hot note with %s as unreadable instead of showing or silently skipping it", (_case, valid, broken) => {
+    const text = storedNoteText({ source: PLAIN });
+    expect(text).toContain(valid);
+    expect(previewStartupSection([text])).toMatchObject({ notes: [expect.anything()], unreadable: 0 });
+    expect(previewStartupSection([text.replace(valid, broken)])).toMatchObject({ notes: [], unreadable: 1 });
+  });
+
+  it.each([["no id", "fixture.md"], ["another id", "note--mem_01M9GDD11C4H976P6ZR942YMD3.md"], ["no separator", `${NOTE_ID}.md`]])(
+    "counts a hot note as unreadable when its file name carries %s", (_case, name) => {
+      expect(preview([{ name, content: storedNoteText({ source: PLAIN }) }])).toMatchObject({ notes: [], unreadable: 1 });
+    });
+
   it("outputs plain and legacy hot notes as name and description only", () => {
-    const preview = previewStartupSection([
+    const result = previewStartupSection([
       storedNoteText({ source: PLAIN, name: "Обычная", description: "Контроль" }),
       storedNoteText({ source: LEGACY, name: "Старая", description: "До правила" }),
       storedNoteText({ source: PLAIN, name: "Тёплая", horizon: "warm" }),
       storedNoteText({ source: PLAIN, name: "Снятая", status: "archived" }),
       storedNoteText({ source: PLAIN, name: "Без статуса" }).replace("status: active\n", ""),
     ]);
-    expect(preview).toEqual({
+    expect(result).toEqual({
       notes: [{ name: "Обычная", description: "Контроль" }, { name: "Старая", description: "До правила" }],
       omitted: 0, identifiers_found: 0, under_review: 0, unreadable: 0,
     });
@@ -68,18 +87,18 @@ describe("previewStartupSection", () => {
   });
 
   it("drops a whole note whose name or description carries an internal identifier", () => {
-    const preview = previewStartupSection([
+    const result = previewStartupSection([
       storedNoteText({ source: PLAIN, name: "Решение РП-73" }),
       storedNoteText({ source: PLAIN, name: "Адрес", description: "См. toy-host:folder/inner/example.md" }),
       storedNoteText({ source: PLAIN, description: "строка\nвторая" }),
     ]);
-    expect(preview).toEqual({ notes: [], omitted: 0, identifiers_found: 2, under_review: 0, unreadable: 1 });
+    expect(result).toEqual({ notes: [], omitted: 0, identifiers_found: 2, under_review: 0, unreadable: 1 });
   });
 
   it("counts what did not fit the budget without naming it", () => {
     const long = "д".repeat(4000);
-    const preview = previewStartupSection(["Первая", "Вторая"].map(name => storedNoteText({ source: PLAIN, name, description: long })));
-    expect(preview.notes.map(note => note.name)).toEqual(["Первая"]);
-    expect(preview.omitted).toBe(1);
+    const result = previewStartupSection(["Первая", "Вторая"].map(name => storedNoteText({ source: PLAIN, name, description: long })));
+    expect(result.notes.map(note => note.name)).toEqual(["Первая"]);
+    expect(result.omitted).toBe(1);
   });
 });
