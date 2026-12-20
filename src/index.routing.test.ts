@@ -135,11 +135,11 @@ vi.mock("./layers/private.js", async (importOriginal) => {
 // here only its dispatch (verified caller, result shape, mode gate) is checked.
 vi.mock("./layers/plan-snapshot.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./layers/plan-snapshot.js")>();
-  return { ...actual, personalPlanSnapshot: vi.fn() };
+  return { ...actual, personalPlanSnapshot: vi.fn(), personalWeekResultProof: vi.fn() };
 });
 
 const { handleMcpRequest, TOOLS, default: worker } = await import("./index.js");
-const { personalPlanSnapshot } = await import("./layers/plan-snapshot.js");
+const { personalPlanSnapshot, personalWeekResultProof } = await import("./layers/plan-snapshot.js");
 const { AmbiguousSourceError, resolveUserContext, personalSearchDocuments, personalGetDocument, personalGetDocumentWithSha, personalGetDocumentHistory, personalGetDocumentLive, personalListDirectoryLive, personalListSources, personalListDocuments, personalListPath, writeToGitHub, appendToGitHub, strReplaceInGitHub, deleteFromGitHub, disconnectSource, purgeSource, listOwnedSourceNames } = await import("./layers/personal.js");
 
 const ENV = {
@@ -1551,7 +1551,7 @@ describe("WP-602 F18: plan_snapshot dispatch (personal_plan_snapshot at the gate
 
   it("passes only the verified caller and the arguments, and returns the proof as JSON", async () => {
     const proof = { ok: true as const, repo: "DS-my-strategy", path: args.path, commit: args.commit, head: "2".repeat(40),
-      blob_sha: "3".repeat(40), snapshot_sha256: "4".repeat(64) };
+      blob_sha: "3".repeat(40), snapshot_sha256: "4".repeat(64), repository_id: 501 };
     vi.mocked(personalPlanSnapshot).mockResolvedValueOnce(proof);
     const response = await callTool("plan_snapshot", args, "private");
     const result = response.result as { isError?: boolean; content: [{ type: string; text: string }] };
@@ -1580,5 +1580,31 @@ describe("WP-602 F18: plan_snapshot dispatch (personal_plan_snapshot at the gate
         { tools: Array<{ name: string }> }).tools.map(tool => tool.name);
     expect(await names("private")).toContain("plan_snapshot");
     expect(await names("public")).not.toContain("plan_snapshot");
+    expect(await names("private")).toContain("week_result_proof");
+    expect(await names("public")).not.toContain("week_result_proof");
+  });
+
+  it("returns a pending result from a successfully read open PR without signalling a tool error", async () => {
+    const proof = { ok: false as const, reason: "result_pending" as const, repo: "DS-strategy", repository_id: 501, pull_request_number: 45 };
+    vi.mocked(personalWeekResultProof).mockResolvedValueOnce(proof);
+    const response = await callTool("week_result_proof", { ...args, snapshot_sha256: "4".repeat(64) }, "private");
+    const result = response.result as { isError?: boolean; content: [{ text: string }] };
+    expect(result.isError).toBeUndefined();
+    expect(JSON.parse(result.content[0].text)).toEqual(proof);
+  });
+
+  it("requires the private caller for proof of a historical weekly result", async () => {
+    const request = { ...args, snapshot_sha256: "4".repeat(64) };
+    const refused = await callTool("week_result_proof", request, "public");
+    expect(refused.error?.code).toBe(-32601);
+    expect(personalWeekResultProof).not.toHaveBeenCalled();
+    vi.mocked(personalWeekResultProof).mockResolvedValueOnce({ ok: false, reason: "result_unconfirmed" });
+    const response = await callTool("week_result_proof", request, "private");
+    expect(personalWeekResultProof).toHaveBeenCalledWith(
+      "user-private-1", request, expect.objectContaining({ timeoutMs: 15_000 }),
+    );
+    const result = response.result as { isError?: boolean; content: [{ text: string }] };
+    expect(result.isError).toBe(true);
+    expect(JSON.parse(result.content[0].text)).toEqual({ ok: false, reason: "result_unconfirmed" });
   });
 });

@@ -63,7 +63,15 @@ import {
 import { reindexConceptsForFiles } from "./concept-indexer.js";
 import { resolveMode, type McpMode } from "./mode.js";
 import { isToolAllowedInMode, JwtScopeGuard, ScopeDeniedError, PRIVATE_TOOL_NAMES, DUAL_MODE_TOOL_NAMES } from "./layers/private.js";
-import { defaultPlanSnapshotDependencies, personalPlanSnapshot, PLAN_SNAPSHOT_TOOL, PLAN_SNAPSHOT_TOOL_NAME } from "./layers/plan-snapshot.js";
+import {
+  defaultPlanSnapshotDependencies,
+  personalPlanSnapshot,
+  personalWeekResultProof,
+  PLAN_SNAPSHOT_TOOL,
+  PLAN_SNAPSHOT_TOOL_NAME,
+  WEEK_RESULT_PROOF_TOOL,
+  WEEK_RESULT_PROOF_TOOL_NAME,
+} from "./layers/plan-snapshot.js";
 import { provisionBridgeScopes } from "./scope.js";
 import { verifyJwtLocally, secretsEqual, extractBearerToken } from "./auth.js";
 import { fetchGitHubApi } from "./github-api.js";
@@ -3685,6 +3693,7 @@ export const PRIVATE_TOOLS = [
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   PLAN_SNAPSHOT_TOOL,
+  WEEK_RESULT_PROOF_TOOL,
   {
     name: "propose_capture",
     description: "Propose capturing knowledge to a personal repo. Returns a preview of what would be written. Call 'write' to confirm.",
@@ -4033,6 +4042,12 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
             const snapshot = await personalPlanSnapshot(principal.userId, args, defaultPlanSnapshotDependencies(env));
             return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(snapshot) }],
               ...(snapshot.ok ? {} : { isError: true }) } };
+          }
+
+          if (toolName === WEEK_RESULT_PROOF_TOOL_NAME) {
+            const proof = await personalWeekResultProof(principal.userId, args, defaultPlanSnapshotDependencies(env));
+            return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(proof) }],
+              ...(proof.ok || proof.reason === "result_pending" ? {} : { isError: true }) } };
           }
 
           const ctx = await resolveUserContext(env, principal.userId, {

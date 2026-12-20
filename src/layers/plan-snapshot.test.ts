@@ -1,9 +1,10 @@
 // WP-602 F18: plan snapshot proof for week_plan_revised. GitHub is a URL-routed fetch stub;
 // the source context and the repository lease are injected, so no database or App key is needed.
 
+import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { ReadFailure } from "../read-failure.js";
-import { defaultPlanSnapshotDependencies, personalPlanSnapshot, type PlanSnapshotDependencies } from "./plan-snapshot.js";
+import { defaultPlanSnapshotDependencies, personalPlanSnapshot, personalWeekResultProof, type PlanSnapshotDependencies } from "./plan-snapshot.js";
 import { getInstallationToken, resolveUserContext, type PersonalEnv, type UserContext, type UserSource } from "./personal.js";
 
 // Only the default wiring test uses these; every other test injects its own dependencies.
@@ -118,6 +119,109 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe("personalWeekResultProof (WP-602 F18 pilot)", () => {
+  const task = `- **Главное дело:** Слить https://github.com/${OWNER}/${REPO}/pull/45`;
+  const plan = `# WeekPlan W52\r\n\r\n${task}\r\n`;
+  const mergedAt = "2026-12-22T12:05:00Z";
+  const merged = {
+    id: 672, number: 45, merged: true, merged_at: mergedAt, merge_commit_sha: HEAD,
+    user: { id: 33 }, base: { ref: "main", repo: { id: 501 } }, changed_files: 2,
+  };
+
+  function proofRoutes(content = plan, pull: Record<string, unknown> = merged) {
+    const bytes = new TextEncoder().encode(content);
+    const blob = createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
+    const snapshot_sha256 = createHash("sha256").update(bytes).digest("hex");
+    stubGitHub({
+      [API]: json({ id: 501, default_branch: "main", owner: { id: 33, login: OWNER, type: "User" } }),
+      [`${API}/git/commits/${COMMIT}`]: json({ sha: COMMIT }),
+      [`${API}/git/trees/${COMMIT}`]: rootTree(DIR_AT_COMMIT),
+      [`${API}/git/trees/${DIR_AT_COMMIT}`]: tree([{ ...PLAN_ENTRY, size: bytes.length, sha: blob }]),
+      [`${API}/git/blobs/${blob}`]: json({ sha: blob, encoding: "base64", size: bytes.length, content: base64(bytes) }),
+      [`${API}/pulls/45`]: json(pull),
+    });
+    return { ...ARGS, snapshot_sha256 };
+  }
+
+  it("finds the author's merged PR in the recorded snapshot without reading the current branch", async () => {
+    const args = proofRoutes();
+    expect(await personalWeekResultProof(USER_ID, args, deps())).toEqual({
+      ok: true, ...args, repository_id: 501, pull_request_id: 672, pull_request_number: 45, merged_at: mergedAt, merge_commit: HEAD,
+    });
+    expect(calls.some(call => call.url.includes("/branches/"))).toBe(false);
+    expect(release).toHaveBeenCalledOnce();
+  });
+
+  it.each(["\n", "\r\n"])("accepts the weekly plan template with frontmatter and %j endings", async eol => {
+    // Frontmatter and heading follow the participant template (seed/strategy/current/WeekPlan W1.md).
+    const content = ["---", "type: week-plan", "week: W1", "status: draft", "agent: Стратег",
+      "---", "", "# WeekPlan W1", "", task, "", "**Фокус:** пример", ""].join(eol);
+    const args = proofRoutes(content);
+    expect(await personalWeekResultProof(USER_ID, args, deps())).toMatchObject({
+      ok: true, snapshot_sha256: args.snapshot_sha256, pull_request_number: 45,
+    });
+  });
+
+  it.each([
+    ["unterminated frontmatter", `---\ntype: week-plan\n${plan}`],
+    ["frontmatter text", `---\nexample: |\n  # WeekPlan W52\n  ${task}\n---\n\n# WeekPlan W52\n\n- Другой пункт`],
+  ])("rejects a marker in %s without looking up the pull request", async (_, content) => {
+    expect(await personalWeekResultProof(USER_ID, proofRoutes(content), deps()))
+      .toEqual({ ok: false, reason: "main_task_unresolved" });
+    expect(calls.some(call => call.url.includes("/pulls/"))).toBe(false);
+  });
+
+  it("preflights the marked task and readable open PR without certifying a result", async () => {
+    const args = proofRoutes(plan, { ...merged, state: "open", merged: false, merged_at: null });
+    expect(await personalWeekResultProof(USER_ID, args, deps())).toEqual({
+      ok: false, reason: "result_pending", repo: REPO, repository_id: 501, pull_request_number: 45,
+    });
+  });
+
+  it("reports a misplaced marker before looking up the open PR", async () => {
+    const args = proofRoutes(plan.replace(task, `**Фокус:** пример\n\n${task}`));
+    expect(await personalWeekResultProof(USER_ID, args, deps()))
+      .toEqual({ ok: false, reason: "main_task_unresolved" });
+    expect(calls.some(call => call.url.includes("/pulls/"))).toBe(false);
+  });
+
+  it("refuses a different snapshot before looking up the pull request", async () => {
+    const args = { ...proofRoutes(), snapshot_sha256: PLAN_SHA256 };
+    expect(await personalWeekResultProof(USER_ID, args, deps())).toEqual({ ok: false, reason: "snapshot_mismatch" });
+    expect(calls.some(call => call.url.includes("/pulls/"))).toBe(false);
+  });
+
+  it.each([
+    ["markdown example", `# WeekPlan W52\n\n\x60\x60\x60\n${task}\n\x60\x60\x60`],
+    ["another repository", plan.replace(REPO, "other-repo")],
+  ])("ignores a main task inside or pointing to %s", async (_, content) => {
+    expect(await personalWeekResultProof(USER_ID, proofRoutes(content), deps()))
+      .toEqual({ ok: false, reason: "main_task_unresolved" });
+    expect(calls.some(call => call.url.includes("/pulls/"))).toBe(false);
+  });
+
+  it.each([
+    { merged: false },
+    { user: { id: 34 } },
+    { base: { ref: "main", repo: { id: 502 } } },
+  ])("refuses a merge response with ineligible fields %o", async override => {
+    expect(await personalWeekResultProof(USER_ID, proofRoutes(plan, { ...merged, ...override }), deps()))
+      .toEqual({ ok: false, reason: "result_unconfirmed" });
+  });
+
+  it.each([
+    ["another target branch", { base: { ref: "draft", repo: { id: 501 } } }, "wrong_target_branch"],
+    ["no changed files", { changed_files: 0 }, "empty_pull_request"],
+    ["an unknown number of changed files", { changed_files: undefined }, "unavailable"],
+  ])("refuses a PR with %s both before and after the merge", async (_, override, reason) => {
+    const open = { state: "open", merged: false, merged_at: null };
+    for (const state of [open, {}]) {
+      expect(await personalWeekResultProof(USER_ID, proofRoutes(plan, { ...merged, ...state, ...override }), deps()))
+        .toEqual({ ok: false, reason });
+    }
+  });
+});
+
 describe("personalPlanSnapshot (WP-602 F18)", () => {
   it("proves a current snapshot and hashes the raw blob bytes (BOM and CRLF kept)", async () => {
     stubGitHub(currentPlanRoutes());
@@ -125,7 +229,7 @@ describe("personalPlanSnapshot (WP-602 F18)", () => {
     const result = await personalPlanSnapshot(USER_ID, ARGS, dependencies);
 
     expect(result).toEqual({
-      ok: true, repo: REPO, path: PATH, commit: COMMIT, head: HEAD,
+      ok: true, repo: REPO, path: PATH, commit: COMMIT, head: HEAD, repository_id: 501,
       blob_sha: PLAN_BLOB_SHA, snapshot_sha256: PLAN_SHA256,
     });
     expect(PLAN_SHA256).not.toBe(NORMALIZED_TEXT_SHA256);
