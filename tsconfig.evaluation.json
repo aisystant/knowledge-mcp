@@ -1,4 +1,4 @@
 {
   "extends": "./tsconfig.json",
-  "include": ["src/retrieval-evaluation.ts", "scripts/evaluate-retrieval.ts", "scripts/export-retrieval-observations.ts"]
+  "include": ["src/retrieval-evaluation.ts", "scripts/evaluate-retrieval.ts", "scripts/export-retrieval-observations.ts", "scripts/measure-common-embedding-index.ts"]
 }
