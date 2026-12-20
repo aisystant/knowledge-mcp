@@ -94,7 +94,7 @@ export const PLAN_SNAPSHOT_TOOL = {
 export const WEEK_RESULT_PROOF_TOOL = {
   ...PLAN_SNAPSHOT_TOOL,
   name: WEEK_RESULT_PROOF_TOOL_NAME,
-  description: "Read a historical weekly plan by commit and verify its merged GitHub pull request. The pilot expects the plan heading after optional YAML frontmatter, followed by the line '- **Главное дело:** Слить https://github.com/OWNER/REPO/pull/N'. The PR must be in the same connected personal repository and authored by its linked owner. The PR must target the default branch and change at least one file. For an open PR, result_pending confirms that the marker, snapshot and GitHub access were checked before the merge. The caller must separately match the snapshot and merge time to the platform's recorded plan confirmation.",
+  description: "Read a historical weekly plan by commit and verify its merged GitHub pull request. The pilot expects the plan heading after optional YAML frontmatter, followed by the line '- **Главное дело:** Слить https://github.com/OWNER/REPO/pull/N'. The PR must be in the same connected personal repository, change at least one file and be merged into the default branch by its linked owner with a merge commit (not squash or rebase). For an open PR, result_pending confirms that the marker, snapshot and GitHub access were checked before the merge. The caller must separately match the snapshot and merge time to the platform's recorded plan confirmation.",
   inputSchema: {
     ...PLAN_SNAPSHOT_TOOL.inputSchema,
     properties: {
@@ -200,6 +200,21 @@ const invalidResponse = () => new ReadFailure("dependency_invalid_response", "gi
 // A 404 on an object this run already saw (the commit, a walked tree, a named blob) is lost access, not absence.
 const lostAccess = () => new ReadFailure("dependency_unavailable", "github_content", 404);
 
+/** GitHub's own account: the committer of merges made with its button or API, signed with its key. */
+const WEB_FLOW_ID = 19864447;
+const COMMITS_PER_PAGE = 100;
+const MERGE_SEARCH_PAGES = 5;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function parentShas(commit: Record<string, unknown>): string[] {
+  if (!Array.isArray(commit.parents)) throw invalidResponse();
+  return commit.parents.map(parent => {
+    const sha = (parent as { sha?: unknown } | null)?.sha;
+    if (typeof sha !== "string" || !COMMIT_SHA.test(sha)) throw invalidResponse();
+    return sha;
+  });
+}
+
 interface TreeEntry { path?: unknown; mode?: unknown; type?: unknown; sha?: unknown; size?: unknown }
 
 /** GitHub reads for one repository under one lease. A 404 is returned as null; any other failure throws ReadFailure. */
@@ -225,7 +240,27 @@ function githubReader(owner: string, repo: string, token: string, signal: AbortS
   };
   return {
     repository: () => object(base),
-    pullRequest: (number: number) => object(`${base}/pulls/${number}`),
+    /** Commit a pull request ref points to. GitHub keeps `merge` (a trial merge) only while the PR is open and has no conflicts. */
+    pullRef: async (number: number, kind: "head" | "merge"): Promise<string | null> => {
+      const body = await object(`${base}/git/ref/pull/${number}/${kind}`);
+      if (body === null) return null;
+      const sha = (body.object as { sha?: unknown } | undefined)?.sha;
+      if (typeof sha !== "string" || !COMMIT_SHA.test(sha)) throw invalidResponse();
+      return sha;
+    },
+    /** One commit with its parents and the files changed against the first parent. */
+    commit: async (sha: string): Promise<{ parents: string[]; changedFiles: number }> => {
+      const body = await object(`${base}/commits/${sha}?per_page=1`);
+      if (!Array.isArray(body?.files)) throw invalidResponse();
+      return { parents: parentShas(body), changedFiles: body.files.length };
+    },
+    /** A page of commits the owner made through GitHub itself (web-flow) on `branch`, newest first. */
+    ownerWebCommits: async (branch: string, login: string, since: string, page: number): Promise<Record<string, unknown>[]> => {
+      const query = new URLSearchParams({ sha: branch, author: login, committer: "web-flow", since, per_page: String(COMMITS_PER_PAGE), page: String(page) });
+      const body = await get(`${base}/commits?${query}`);
+      if (!Array.isArray(body)) throw invalidResponse();
+      return body as Record<string, unknown>[];
+    },
     branchHead: async (branch: string): Promise<string> => {
       const body = await object(githubBranchApiUrl(encodeURIComponent(owner), encodeURIComponent(repo), branch));
       const sha = (body?.commit as { sha?: unknown } | undefined)?.sha;
@@ -240,6 +275,14 @@ function githubReader(owner: string, repo: string, token: string, signal: AbortS
       return body.status;
     },
     commitExists: async (sha: string): Promise<boolean> => (await object(`${base}/git/commits/${sha}`)) !== null,
+    /** Committer time of a commit in ISO form; null when there is no such commit. */
+    commitTime: async (sha: string): Promise<string | null> => {
+      const body = await object(`${base}/git/commits/${sha}`);
+      if (body === null) return null;
+      const date = (body.committer as { date?: unknown } | undefined)?.date;
+      if (typeof date !== "string" || !Number.isFinite(Date.parse(date))) throw invalidResponse();
+      return date;
+    },
     /**
      * Blob SHA and size of a regular file at `path` in commit `ref`; null when the path is absent or
      * is anything else (symlink, submodule, directory). Walks the trees one directory per request:
@@ -333,38 +376,70 @@ async function proveWeekResult(
     || (lease.repositoryId !== undefined && repositoryId !== lease.repositoryId)) {
     return { ok: false, reason: "not_connected" };
   }
-  if (!await github.commitExists(request.commit)) return { ok: false, reason: "commit_not_found" };
+  const defaultBranch = repository?.default_branch;
+  if (typeof defaultBranch !== "string" || !defaultBranch) throw invalidResponse();
+  const planTime = await github.commitTime(request.commit);
+  if (planTime === null) return { ok: false, reason: "commit_not_found" };
   const file = await github.fileAt(request.path, request.commit);
   if (!file) return { ok: false, reason: "path_not_found" };
   const { bytes, snapshotSha256 } = await readVerifiedBlob(github, file);
   if (snapshotSha256 !== request.snapshotSha256) return { ok: false, reason: "snapshot_mismatch" };
   const number = markedPullRequest(bytes, source);
   if (number === null) return { ok: false, reason: "main_task_unresolved" };
-  const result = await github.pullRequest(number);
-  const author = result?.user as { id?: unknown } | undefined;
-  const base = result?.base as { ref?: unknown; repo?: { id?: unknown } } | undefined;
-  const pullId = result?.id;
-  const mergedAt = result?.merged_at;
-  const mergeCommit = result?.merge_commit_sha;
-  if (!result || result.number !== number || author?.id !== owner.id || base?.repo?.id !== repositoryId
-    || typeof pullId !== "number" || !Number.isSafeInteger(pullId) || pullId <= 0) {
-    return { ok: false, reason: "result_unconfirmed" };
+  const head = await github.pullRef(number, "head");
+  if (head === null) return { ok: false, reason: "result_unconfirmed" };
+  const merge = await findOwnerMerge(github, head, { branch: defaultBranch, login: owner.login, ownerId: owner.id, planTime });
+  if (merge) {
+    if ((await github.commit(merge.sha)).changedFiles === 0) return { ok: false, reason: "empty_pull_request" };
+    // GitHub's global PR id needs the App permission "Pull requests". The number is unique inside the
+    // repository, and the result is keyed by repository and PR, so the number identifies it as well.
+    return {
+      ok: true, repo: source.githubRepo, path: request.path, commit: request.commit, snapshot_sha256: snapshotSha256,
+      repository_id: repositoryId, pull_request_id: number, pull_request_number: number, merged_at: merge.mergedAt, merge_commit: merge.sha,
+    };
   }
-  // Checked while the PR is still open too: after the merge neither can be corrected.
-  if (typeof repository?.default_branch !== "string" || typeof result.changed_files !== "number") throw invalidResponse();
-  if (base.ref !== repository.default_branch) return { ok: false, reason: "wrong_target_branch" };
-  if (result.changed_files < 1) return { ok: false, reason: "empty_pull_request" };
-  if (result.state === "open" && result.merged === false && mergedAt === null) {
-    return { ok: false, reason: "result_pending", repo: source.githubRepo, repository_id: repositoryId, pull_request_number: number };
+  // Checked while the PR is still open: after the merge neither the target nor an empty change can be corrected.
+  const trialMerge = await github.pullRef(number, "merge");
+  if (trialMerge === null) return { ok: false, reason: "result_unconfirmed" };
+  const { parents: [target, trialHead], changedFiles } = await github.commit(trialMerge);
+  // GitHub rebuilds the trial merge with a delay: one built for an older head says nothing about this PR.
+  if (!target || trialHead !== head) throw invalidResponse();
+  const targetStatus = await github.compare(target, await github.branchHead(defaultBranch));
+  if (targetStatus !== "ahead" && targetStatus !== "identical") return { ok: false, reason: "wrong_target_branch" };
+  if (changedFiles === 0) return { ok: false, reason: "empty_pull_request" };
+  return { ok: false, reason: "result_pending", repo: source.githubRepo, repository_id: repositoryId, pull_request_number: number };
+}
+
+/**
+ * The merge of the PR head into the default branch, made by the owner with GitHub's merge button.
+ * The App has no "Pull requests" permission, so the merge is read from the history: the commit has
+ * the PR head as its second parent, GitHub committed and signed it (its time is GitHub's clock), and
+ * its author is the account that merged. A squash or rebase leaves no such commit and is not found.
+ */
+async function findOwnerMerge(
+  github: ReturnType<typeof githubReader>, head: string,
+  where: { branch: string; login: string; ownerId: number; planTime: string },
+): Promise<{ sha: string; mergedAt: string } | null> {
+  // The plan is committed before the merge. Its time comes from the participant's computer: a day covers
+  // a small error, and a time in the future is not used at all.
+  const since = new Date(Math.min(Date.parse(where.planTime), Date.now()) - DAY_MS).toISOString();
+  for (let page = 1; page <= MERGE_SEARCH_PAGES; page++) {
+    const commits = await github.ownerWebCommits(where.branch, where.login, since, page);
+    for (const commit of commits) {
+      const parents = parentShas(commit);
+      if (parents.length !== 2 || parents[1] !== head) continue;
+      const details = commit.commit as { committer?: { date?: unknown }; verification?: { verified?: unknown } } | undefined;
+      const mergedAt = details?.committer?.date;
+      if ((commit.author as { id?: unknown } | null)?.id !== where.ownerId
+        || (commit.committer as { id?: unknown } | null)?.id !== WEB_FLOW_ID
+        || details?.verification?.verified !== true) continue;
+      if (typeof commit.sha !== "string" || !COMMIT_SHA.test(commit.sha)
+        || typeof mergedAt !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(mergedAt)) throw invalidResponse();
+      return { sha: commit.sha, mergedAt };
+    }
+    if (commits.length < COMMITS_PER_PAGE) return null;
   }
-  if (result.merged !== true || typeof mergedAt !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(mergedAt)
-    || !Number.isFinite(Date.parse(mergedAt)) || typeof mergeCommit !== "string" || !COMMIT_SHA.test(mergeCommit)) {
-    return { ok: false, reason: "result_unconfirmed" };
-  }
-  return {
-    ok: true, repo: source.githubRepo, path: request.path, commit: request.commit, snapshot_sha256: snapshotSha256,
-    repository_id: repositoryId, pull_request_id: pullId, pull_request_number: number, merged_at: mergedAt, merge_commit: mergeCommit,
-  };
+  return null;
 }
 
 export async function personalWeekResultProof(

@@ -120,34 +120,56 @@ afterEach(() => {
 });
 
 describe("personalWeekResultProof (WP-602 F18 pilot)", () => {
+  beforeEach(() => { vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-22T13:00:00Z") }); });
+  afterEach(() => { vi.useRealTimers(); });
+
   const task = `- **Главное дело:** Слить https://github.com/${OWNER}/${REPO}/pull/45`;
   const plan = `# WeekPlan W52\r\n\r\n${task}\r\n`;
   const mergedAt = "2026-12-22T12:05:00Z";
-  const merged = {
-    id: 672, number: 45, merged: true, merged_at: mergedAt, merge_commit_sha: HEAD,
-    user: { id: 33 }, base: { ref: "main", repo: { id: 501 } }, changed_files: 2,
+  const planTime = "2026-12-21T09:00:00Z";
+  const PR_HEAD = "7".repeat(40), TRIAL = "8".repeat(40), TARGET = "9".repeat(40), MERGE = "6".repeat(40);
+  const historyUrl = (page = 1) => `${API}/commits?sha=main&author=${OWNER}&committer=web-flow&since=2026-12-20T09%3A00%3A00.000Z&per_page=100&page=${page}`;
+  /** A merge GitHub made with its button, as the commit list returns it. */
+  const mergeCommit = {
+    sha: MERGE, parents: [{ sha: TARGET }, { sha: PR_HEAD }], author: { id: 33 }, committer: { id: 19864447 },
+    commit: { committer: { date: mergedAt }, verification: { verified: true } },
   };
+  const merged: Record<string, Route> = {
+    [historyUrl()]: json([mergeCommit]),
+    [`${API}/commits/${MERGE}?per_page=1`]: json({ parents: mergeCommit.parents, files: [{ filename: "a.md" }] }),
+  };
+  const open: Record<string, Route> = {
+    [`${API}/git/ref/pull/45/merge`]: json({ object: { sha: TRIAL } }),
+    [`${API}/commits/${TRIAL}?per_page=1`]: json({ parents: [{ sha: TARGET }, { sha: PR_HEAD }], files: [{ filename: "a.md" }] }),
+    [`${API}/compare/${TARGET}...${HEAD}?per_page=1`]: json({ status: "ahead" }),
+  };
+  const history = (...commits: unknown[]) => ({ ...merged, [historyUrl()]: json(commits) });
+  const readsPullRequest = () => calls.some(call => call.url.includes("/pull"));
 
-  function proofRoutes(content = plan, pull: Record<string, unknown> = merged) {
+  function proofRoutes(content = plan, pull: Record<string, Route> = merged) {
     const bytes = new TextEncoder().encode(content);
     const blob = createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
     const snapshot_sha256 = createHash("sha256").update(bytes).digest("hex");
     stubGitHub({
       [API]: json({ id: 501, default_branch: "main", owner: { id: 33, login: OWNER, type: "User" } }),
-      [`${API}/git/commits/${COMMIT}`]: json({ sha: COMMIT }),
+      [`${API}/git/commits/${COMMIT}`]: json({ sha: COMMIT, committer: { date: planTime } }),
+      [`${API}/branches/main`]: json({ commit: { sha: HEAD } }),
       [`${API}/git/trees/${COMMIT}`]: rootTree(DIR_AT_COMMIT),
       [`${API}/git/trees/${DIR_AT_COMMIT}`]: tree([{ ...PLAN_ENTRY, size: bytes.length, sha: blob }]),
       [`${API}/git/blobs/${blob}`]: json({ sha: blob, encoding: "base64", size: bytes.length, content: base64(bytes) }),
-      [`${API}/pulls/45`]: json(pull),
+      [`${API}/git/ref/pull/45/head`]: json({ object: { sha: PR_HEAD } }),
+      [historyUrl()]: json([]),
+      ...pull,
     });
     return { ...ARGS, snapshot_sha256 };
   }
 
-  it("finds the author's merged PR in the recorded snapshot without reading the current branch", async () => {
+  it("finds the owner's merge in the history without the Pull requests API", async () => {
     const args = proofRoutes();
     expect(await personalWeekResultProof(USER_ID, args, deps())).toEqual({
-      ok: true, ...args, repository_id: 501, pull_request_id: 672, pull_request_number: 45, merged_at: mergedAt, merge_commit: HEAD,
+      ok: true, ...args, repository_id: 501, pull_request_id: 45, pull_request_number: 45, merged_at: mergedAt, merge_commit: MERGE,
     });
+    expect(calls.some(call => call.url.includes("/pulls"))).toBe(false);
     expect(calls.some(call => call.url.includes("/branches/"))).toBe(false);
     expect(release).toHaveBeenCalledOnce();
   });
@@ -168,11 +190,11 @@ describe("personalWeekResultProof (WP-602 F18 pilot)", () => {
   ])("rejects a marker in %s without looking up the pull request", async (_, content) => {
     expect(await personalWeekResultProof(USER_ID, proofRoutes(content), deps()))
       .toEqual({ ok: false, reason: "main_task_unresolved" });
-    expect(calls.some(call => call.url.includes("/pulls/"))).toBe(false);
+    expect(readsPullRequest()).toBe(false);
   });
 
   it("preflights the marked task and readable open PR without certifying a result", async () => {
-    const args = proofRoutes(plan, { ...merged, state: "open", merged: false, merged_at: null });
+    const args = proofRoutes(plan, open);
     expect(await personalWeekResultProof(USER_ID, args, deps())).toEqual({
       ok: false, reason: "result_pending", repo: REPO, repository_id: 501, pull_request_number: 45,
     });
@@ -182,7 +204,7 @@ describe("personalWeekResultProof (WP-602 F18 pilot)", () => {
     const args = proofRoutes();
     const routed = globalThis.fetch;
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) =>
-      String(input).includes("/pulls/") ? json({ message: "Resource not accessible by integration" }, 403) : routed(input, init)));
+      String(input).includes("/git/ref/pull/") ? json({ message: "Resource not accessible by integration" }, 403) : routed(input, init)));
     expect(await personalWeekResultProof(USER_ID, args, deps())).toEqual({ ok: false, reason: "unavailable" });
     const lines = vi.mocked(console.info).mock.calls.map(call => String(call[0]));
     expect(lines.map(line => JSON.parse(line))).toEqual([expect.objectContaining({
@@ -195,13 +217,13 @@ describe("personalWeekResultProof (WP-602 F18 pilot)", () => {
     const args = proofRoutes(plan.replace(task, `**Фокус:** пример\n\n${task}`));
     expect(await personalWeekResultProof(USER_ID, args, deps()))
       .toEqual({ ok: false, reason: "main_task_unresolved" });
-    expect(calls.some(call => call.url.includes("/pulls/"))).toBe(false);
+    expect(readsPullRequest()).toBe(false);
   });
 
   it("refuses a different snapshot before looking up the pull request", async () => {
     const args = { ...proofRoutes(), snapshot_sha256: PLAN_SHA256 };
     expect(await personalWeekResultProof(USER_ID, args, deps())).toEqual({ ok: false, reason: "snapshot_mismatch" });
-    expect(calls.some(call => call.url.includes("/pulls/"))).toBe(false);
+    expect(readsPullRequest()).toBe(false);
   });
 
   it.each([
@@ -210,28 +232,53 @@ describe("personalWeekResultProof (WP-602 F18 pilot)", () => {
   ])("ignores a main task inside or pointing to %s", async (_, content) => {
     expect(await personalWeekResultProof(USER_ID, proofRoutes(content), deps()))
       .toEqual({ ok: false, reason: "main_task_unresolved" });
-    expect(calls.some(call => call.url.includes("/pulls/"))).toBe(false);
+    expect(readsPullRequest()).toBe(false);
   });
 
   it.each([
-    { merged: false },
-    { user: { id: 34 } },
-    { base: { ref: "main", repo: { id: 502 } } },
-  ])("refuses a merge response with ineligible fields %o", async override => {
-    expect(await personalWeekResultProof(USER_ID, proofRoutes(plan, { ...merged, ...override }), deps()))
+    ["merged by another account", { ...mergeCommit, author: { id: 34 } }],
+    ["not committed by GitHub", { ...mergeCommit, committer: { id: 33 } }],
+    ["not signed by GitHub", { ...mergeCommit, commit: { ...mergeCommit.commit, verification: { verified: false } } }],
+    ["a merge of another pull request", { ...mergeCommit, parents: [{ sha: TARGET }, { sha: TRIAL }] }],
+    ["a squash", { ...mergeCommit, parents: [{ sha: TARGET }] }],
+  ])("does not take a commit that is %s for the result", async (_, commit) => {
+    expect(await personalWeekResultProof(USER_ID, proofRoutes(plan, history(commit)), deps()))
       .toEqual({ ok: false, reason: "result_unconfirmed" });
   });
 
-  it.each([
-    ["another target branch", { base: { ref: "draft", repo: { id: 501 } } }, "wrong_target_branch"],
-    ["no changed files", { changed_files: 0 }, "empty_pull_request"],
-    ["an unknown number of changed files", { changed_files: undefined }, "unavailable"],
-  ])("refuses a PR with %s both before and after the merge", async (_, override, reason) => {
-    const open = { state: "open", merged: false, merged_at: null };
-    for (const state of [open, {}]) {
-      expect(await personalWeekResultProof(USER_ID, proofRoutes(plan, { ...merged, ...state, ...override }), deps()))
-        .toEqual({ ok: false, reason });
+  it("finds the merge behind a full page of later merges", async () => {
+    const later = Array.from({ length: 100 }, () => ({ ...mergeCommit, parents: [{ sha: TARGET }, { sha: TRIAL }] }));
+    const args = proofRoutes(plan, { ...history(...later), [historyUrl(2)]: json([mergeCommit]) });
+    expect(await personalWeekResultProof(USER_ID, args, deps())).toMatchObject({ ok: true, merge_commit: MERGE });
+  });
+
+  it("does not confirm a pull request that does not exist, was closed or has conflicts", async () => {
+    for (const pull of [{}, { [`${API}/git/ref/pull/45/head`]: () => json({ message: "Not Found" }, 404) }] as Record<string, Route>[]) {
+      expect(await personalWeekResultProof(USER_ID, proofRoutes(plan, pull), deps())).toEqual({ ok: false, reason: "result_unconfirmed" });
     }
+  });
+
+  it("warns before the merge about another target branch and about no changes", async () => {
+    const elsewhere = { ...open, [`${API}/compare/${TARGET}...${HEAD}?per_page=1`]: json({ status: "diverged" }) };
+    expect(await personalWeekResultProof(USER_ID, proofRoutes(plan, elsewhere), deps())).toEqual({ ok: false, reason: "wrong_target_branch" });
+    const empty = { ...open, [`${API}/commits/${TRIAL}?per_page=1`]: json({ parents: [{ sha: TARGET }, { sha: PR_HEAD }], files: [] }) };
+    expect(await personalWeekResultProof(USER_ID, proofRoutes(plan, empty), deps())).toEqual({ ok: false, reason: "empty_pull_request" });
+  });
+
+  it("does not judge an open pull request by a trial merge of its older head", async () => {
+    const stale = { ...open, [`${API}/commits/${TRIAL}?per_page=1`]: json({ parents: [{ sha: TARGET }, { sha: MERGE }], files: [{ filename: "a.md" }] }) };
+    expect(await personalWeekResultProof(USER_ID, proofRoutes(plan, stale), deps())).toEqual({ ok: false, reason: "unavailable" });
+  });
+
+  it("searches from today when the plan commit claims a future time", async () => {
+    vi.setSystemTime(new Date("2026-12-21T09:00:00Z"));
+    const args = proofRoutes(plan, { ...merged, [`${API}/git/commits/${COMMIT}`]: json({ committer: { date: "2027-06-01T00:00:00Z" } }) });
+    expect(await personalWeekResultProof(USER_ID, args, deps())).toMatchObject({ ok: true, merge_commit: MERGE });
+  });
+
+  it("refuses a merge that changed nothing", async () => {
+    const empty = { ...merged, [`${API}/commits/${MERGE}?per_page=1`]: json({ parents: mergeCommit.parents, files: [] }) };
+    expect(await personalWeekResultProof(USER_ID, proofRoutes(plan, empty), deps())).toEqual({ ok: false, reason: "empty_pull_request" });
   });
 });
 
