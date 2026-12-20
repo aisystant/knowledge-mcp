@@ -16,6 +16,7 @@ import { repositoryToken } from "./team-github.js";
 
 /** Dispatched name; the gateway exposes it as personal_plan_snapshot (it adds "personal_" itself). */
 export const PLAN_SNAPSHOT_TOOL_NAME = "plan_snapshot";
+export const WEEK_RESULT_PROOF_TOOL_NAME = "week_result_proof";
 
 export type PlanSnapshotReason =
   | "not_connected"
@@ -28,10 +29,29 @@ export type PlanSnapshotReason =
   | "invalid_arguments";
 
 export type PlanSnapshotResult =
-  | { ok: true; repo: string; path: string; commit: string; head: string; blob_sha: string; snapshot_sha256: string }
+  | { ok: true; repo: string; path: string; commit: string; head: string; blob_sha: string; snapshot_sha256: string; repository_id: number }
   | { ok: false; reason: PlanSnapshotReason };
 
 interface PlanSnapshotRequest { repo: string; path: string; commit: string }
+type WeekResultProofRequest = PlanSnapshotRequest & { snapshotSha256: string };
+
+export type WeekResultProof =
+  | {
+    ok: true;
+    repo: string;
+    path: string;
+    commit: string;
+    snapshot_sha256: string;
+    repository_id: number;
+    pull_request_id: number;
+    pull_request_number: number;
+    merged_at: string;
+    merge_commit: string;
+  }
+  | {
+    ok: false;
+    reason: PlanSnapshotReason | "snapshot_mismatch" | "main_task_unresolved" | "result_unconfirmed";
+  };
 
 type RepositoryLease = { token: string; repositoryId?: number; release(): Promise<void> };
 
@@ -69,6 +89,20 @@ export const PLAN_SNAPSHOT_TOOL = {
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
 };
 
+export const WEEK_RESULT_PROOF_TOOL = {
+  ...PLAN_SNAPSHOT_TOOL,
+  name: WEEK_RESULT_PROOF_TOOL_NAME,
+  description: "Read a historical weekly plan by commit and verify its merged GitHub pull request. The pilot expects a Markdown heading followed by the line '- **Главное дело:** Слить https://github.com/OWNER/REPO/pull/N'. The PR must be in the same connected personal repository and authored by its linked owner. The caller must separately match the snapshot and merge time to the platform's recorded plan confirmation.",
+  inputSchema: {
+    ...PLAN_SNAPSHOT_TOOL.inputSchema,
+    properties: {
+      ...PLAN_SNAPSHOT_TOOL.inputSchema.properties,
+      snapshot_sha256: { type: "string", pattern: "^[0-9a-f]{64}$", description: "Digest of the previously confirmed snapshot." },
+    },
+    required: [...PLAN_SNAPSHOT_TOOL.inputSchema.required, "snapshot_sha256"],
+  },
+};
+
 function isValidPath(path: string): boolean {
   if (path.length === 0 || path.length > PATH_MAX_LENGTH) return false;
   if (path.includes("\\") || CONTROL_CHARS.test(path)) return false;
@@ -84,6 +118,27 @@ function parseArguments(args: unknown): PlanSnapshotRequest | null {
   if (typeof path !== "string" || !isValidPath(path)) return null;
   if (typeof commit !== "string" || !COMMIT_SHA.test(commit)) return null;
   return { repo, path, commit };
+}
+
+function parseWeekResultArguments(args: unknown): WeekResultProofRequest | null {
+  if (typeof args !== "object" || args === null || Array.isArray(args)) return null;
+  const { snapshot_sha256: digest, ...planArgs } = args as Record<string, unknown>;
+  const plan = parseArguments(planArgs);
+  return plan && typeof digest === "string" && /^[0-9a-f]{64}$/.test(digest)
+    ? { ...plan, snapshotSha256: digest }
+    : null;
+}
+
+/** The pilot puts its one structured task immediately after the plan title. */
+function markedPullRequest(bytes: Uint8Array, source: UserSource): number | null {
+  const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  const [title, task] = text.split(/\r?\n/).filter(line => line.trim() !== "");
+  if (!title?.startsWith("# ") || title.includes("<") || !task) return null;
+  const link = /^- \*\*Главное дело:\*\* Слить https:\/\/github\.com\/([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)\/pull\/([1-9]\d*)[ \t]*$/.exec(task);
+  if (!link || link[1]!.toLowerCase() !== source.githubOwner.toLowerCase()
+    || link[2]!.toLowerCase() !== source.githubRepo.toLowerCase()) return null;
+  const number = Number(link[3]);
+  return Number.isSafeInteger(number) ? number : null;
 }
 
 /** True when `path` lies inside the source's path prefix (an empty prefix covers the repository). */
@@ -159,6 +214,7 @@ function githubReader(owner: string, repo: string, token: string, signal: AbortS
   };
   return {
     repository: () => object(base),
+    pullRequest: (number: number) => object(`${base}/pulls/${number}`),
     branchHead: async (branch: string): Promise<string> => {
       const body = await object(githubBranchApiUrl(encodeURIComponent(owner), encodeURIComponent(repo), branch));
       const sha = (body?.commit as { sha?: unknown } | undefined)?.sha;
@@ -210,12 +266,23 @@ function githubReader(owner: string, repo: string, token: string, signal: AbortS
   };
 }
 
+async function readVerifiedBlob(
+  github: ReturnType<typeof githubReader>, file: { sha: string; size: number | null },
+): Promise<{ bytes: Uint8Array<ArrayBuffer>; snapshotSha256: string }> {
+  if (file.size !== null && file.size > BLOB_MAX_BYTES) throw invalidResponse();
+  const bytes = await github.blobBytes(file.sha);
+  if (bytes.length > BLOB_MAX_BYTES) throw invalidResponse();
+  if (file.sha.length === 40 && await gitBlobSha1(bytes) !== file.sha) throw invalidResponse();
+  return { bytes, snapshotSha256: hex(await crypto.subtle.digest("SHA-256", bytes)) };
+}
+
 async function proveSnapshot(
   request: PlanSnapshotRequest, source: UserSource, lease: RepositoryLease, signal: AbortSignal,
 ): Promise<PlanSnapshotResult> {
   const github = githubReader(source.githubOwner, source.githubRepo, lease.token, signal);
   const repository = await github.repository();
-  if (!repository || typeof repository.default_branch !== "string" || !repository.default_branch) throw invalidResponse();
+  if (!repository || typeof repository.default_branch !== "string" || !repository.default_branch
+    || typeof repository.id !== "number" || !Number.isSafeInteger(repository.id) || repository.id <= 0) throw invalidResponse();
   // A team lease names the repository by immutable ID: a different repository now living under
   // the same name is not the one the participant connected.
   if (lease.repositoryId !== undefined && repository.id !== lease.repositoryId) return { ok: false, reason: "not_connected" };
@@ -236,16 +303,72 @@ async function proveSnapshot(
     const atHead = await github.fileAt(request.path, head);
     if (!atHead || atHead.sha !== atCommit.sha) return { ok: false, reason: "snapshot_not_current" };
   }
-  if (atCommit.size !== null && atCommit.size > BLOB_MAX_BYTES) throw invalidResponse();
-
   // Hash the bytes decoded from base64, before any text decoding: a BOM or CRLF is part of the snapshot.
-  const bytes = await github.blobBytes(atCommit.sha);
-  if (bytes.length > BLOB_MAX_BYTES) throw invalidResponse();
-  // SHA-1 repositories: the bytes must be the blob GitHub named, or the hash would prove another file.
-  if (atCommit.sha.length === 40 && await gitBlobSha1(bytes) !== atCommit.sha) throw invalidResponse();
-  const snapshotSha256 = hex(await crypto.subtle.digest("SHA-256", bytes));
+  const { snapshotSha256 } = await readVerifiedBlob(github, atCommit);
   return { ok: true, repo: source.githubRepo, path: request.path, commit: request.commit, head,
-    blob_sha: atCommit.sha, snapshot_sha256: snapshotSha256 };
+    blob_sha: atCommit.sha, snapshot_sha256: snapshotSha256, repository_id: repository.id };
+}
+
+async function proveWeekResult(
+  request: WeekResultProofRequest, source: UserSource, lease: RepositoryLease, signal: AbortSignal,
+): Promise<WeekResultProof> {
+  const github = githubReader(source.githubOwner, source.githubRepo, lease.token, signal);
+  const repository = await github.repository();
+  const owner = repository?.owner as { id?: unknown; login?: unknown; type?: unknown } | undefined;
+  const repositoryId = repository?.id;
+  if (typeof repositoryId !== "number" || !Number.isSafeInteger(repositoryId) || repositoryId <= 0
+    || owner?.type !== "User" || typeof owner.id !== "number" || !Number.isSafeInteger(owner.id)
+    || typeof owner.login !== "string" || owner.login.toLowerCase() !== source.githubOwner.toLowerCase()
+    || (lease.repositoryId !== undefined && repositoryId !== lease.repositoryId)) {
+    return { ok: false, reason: "not_connected" };
+  }
+  if (!await github.commitExists(request.commit)) return { ok: false, reason: "commit_not_found" };
+  const file = await github.fileAt(request.path, request.commit);
+  if (!file) return { ok: false, reason: "path_not_found" };
+  const { bytes, snapshotSha256 } = await readVerifiedBlob(github, file);
+  if (snapshotSha256 !== request.snapshotSha256) return { ok: false, reason: "snapshot_mismatch" };
+  const number = markedPullRequest(bytes, source);
+  if (number === null) return { ok: false, reason: "main_task_unresolved" };
+  const result = await github.pullRequest(number);
+  const author = result?.user as { id?: unknown } | undefined;
+  const base = result?.base as { repo?: { id?: unknown } } | undefined;
+  const pullId = result?.id;
+  const mergedAt = result?.merged_at;
+  const mergeCommit = result?.merge_commit_sha;
+  if (result?.merged !== true || result.number !== number || author?.id !== owner.id || base?.repo?.id !== repositoryId
+    || typeof pullId !== "number" || !Number.isSafeInteger(pullId) || pullId <= 0
+    || typeof mergedAt !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(mergedAt)
+    || !Number.isFinite(Date.parse(mergedAt)) || typeof mergeCommit !== "string" || !COMMIT_SHA.test(mergeCommit)) {
+    return { ok: false, reason: "result_unconfirmed" };
+  }
+  return {
+    ok: true, repo: source.githubRepo, path: request.path, commit: request.commit, snapshot_sha256: snapshotSha256,
+    repository_id: repositoryId, pull_request_id: pullId, pull_request_number: number, merged_at: mergedAt, merge_commit: mergeCommit,
+  };
+}
+
+export async function personalWeekResultProof(
+  userId: string, args: unknown, deps: PlanSnapshotDependencies,
+): Promise<WeekResultProof> {
+  const request = parseWeekResultArguments(args);
+  if (!request) return { ok: false, reason: "invalid_arguments" };
+  try {
+    return await withReadDeadline("github_content", async signal => {
+      const ctx = await deps.resolveContext(userId);
+      const choice = chooseSource(ctx, request.repo, request.path);
+      if ("reason" in choice) return { ok: false, reason: choice.reason };
+      if (choice.source.source.includes("/")) return { ok: false, reason: "not_connected" };
+      const lease = await deps.lease(ctx, choice.source, signal);
+      if (!lease) return { ok: false, reason: "unavailable" };
+      try {
+        return await proveWeekResult(request, choice.source, lease, signal);
+      } finally {
+        await lease.release();
+      }
+    }, deps.timeoutMs);
+  } catch {
+    return { ok: false, reason: "unavailable" };
+  }
 }
 
 export function defaultPlanSnapshotDependencies(env: PersonalEnv): PlanSnapshotDependencies {
