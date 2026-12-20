@@ -370,24 +370,29 @@ async function proveWeekResult(
 export async function personalWeekResultProof(
   userId: string, args: unknown, deps: PlanSnapshotDependencies,
 ): Promise<WeekResultProof> {
+  const startedAt = Date.now();
+  const finish = (proof: WeekResultProof, failure?: ReadFailure): WeekResultProof => {
+    logOutcome("week_result_proof", proof.ok ? "ok" : proof.reason, startedAt, failure);
+    return proof;
+  };
   const request = parseWeekResultArguments(args);
-  if (!request) return { ok: false, reason: "invalid_arguments" };
+  if (!request) return finish({ ok: false, reason: "invalid_arguments" });
   try {
-    return await withReadDeadline("github_content", async signal => {
+    return finish(await withReadDeadline("github_content", async signal => {
       const ctx = await deps.resolveContext(userId);
       const choice = chooseSource(ctx, request.repo, request.path);
       if ("reason" in choice) return { ok: false, reason: choice.reason };
       if (choice.source.source.includes("/")) return { ok: false, reason: "not_connected" };
       const lease = await deps.lease(ctx, choice.source, signal);
-      if (!lease) return { ok: false, reason: "unavailable" };
+      if (!lease) throw new ReadFailure("github_not_connected", "github_token");
       try {
         return await proveWeekResult(request, choice.source, lease, signal);
       } finally {
         await lease.release();
       }
-    }, deps.timeoutMs);
-  } catch {
-    return { ok: false, reason: "unavailable" };
+    }, deps.timeoutMs));
+  } catch (error) {
+    return finish({ ok: false, reason: "unavailable" }, error instanceof ReadFailure ? error : undefined);
   }
 }
 
@@ -403,9 +408,9 @@ export function defaultPlanSnapshotDependencies(env: PersonalEnv): PlanSnapshotD
   };
 }
 
-function logOutcome(outcome: PlanSnapshotReason | "ok", startedAt: number, failure?: ReadFailure): void {
+function logOutcome(event: "plan_snapshot" | "week_result_proof", outcome: string, startedAt: number, failure?: ReadFailure): void {
   console.info(JSON.stringify({
-    event: "plan_snapshot", outcome, ms: Date.now() - startedAt,
+    event, outcome, ms: Date.now() - startedAt,
     ...(failure ? { failure: failure.code, stage: failure.stage, ...(failure.status === undefined ? {} : { status: failure.status }) } : {}),
   }));
 }
@@ -417,7 +422,7 @@ export async function personalPlanSnapshot(
 ): Promise<PlanSnapshotResult> {
   const startedAt = Date.now();
   const finish = (result: PlanSnapshotResult, failure?: ReadFailure): PlanSnapshotResult => {
-    logOutcome(result.ok ? "ok" : result.reason, startedAt, failure);
+    logOutcome("plan_snapshot", result.ok ? "ok" : result.reason, startedAt, failure);
     return result;
   };
   const request = parseArguments(args);
