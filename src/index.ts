@@ -510,10 +510,12 @@ const MAX_FILE_CHARS = 1_000_000;
  * Still a code constant, not a real per-source ACL: WP-604 Ф6/Ф8' replace it
  * with per-source access records. Concept-graph rows with no source_repo stay
  * visible, as before.
+ *
+ * PACK-MIM removed on 2026-12-20 (WP-581, owner decision): Open and the method library serve
+ * English texts from the aisystant organization only, and this pack gets no English edition.
  */
 export const PLATFORM_ALLOWED_SOURCES = [
   "FPF",
-  "PACK-MIM",
   "PACK-ecosystem",
   "PACK-personal",
   "PACK-digital-platform",
@@ -569,7 +571,8 @@ const SOURCE_GITHUB_BASE: Record<string, { base: string; pathPrefix: string }> =
   "FMT-exocortex-template": { base: "https://github.com/iwesys/IWE/blob/main", pathPrefix: "" },
   "FMT-s2r": { base: "https://github.com/TserenTserenov/FMT-s2r/blob/main", pathPrefix: "" },
   "DS-autonomous-agents": { base: "https://github.com/TserenTserenov/DS-autonomous-agents/blob/main", pathPrefix: "" },
-  "PACK-ecosystem": { base: "https://github.com/MimEcoSys/PACK-ecosystem/blob/main", pathPrefix: "pack/" },
+  // English edition, generated from MimEcoSys/PACK-ecosystem (WP-581, owner decision 2026-12-20).
+  "PACK-ecosystem": { base: "https://github.com/aisystant/PACK-ecosystem/blob/main", pathPrefix: "pack/" },
   // WP-532 (2026-09-02): PACK-rhetoric is public — safe to add via the unauthenticated
   // readFromGitHubPublic() fetch this map feeds. PACK-systems-art, PACK-agent-rules,
   // PACK-verification and PACK-autonomous-agents (WP-545, 2026-09-10: the latter two
@@ -582,6 +585,19 @@ const SOURCE_GITHUB_BASE: Record<string, { base: string; pathPrefix: string }> =
   // this live-reindex registry. Left out intentionally, not an oversight.
   "PACK-rhetoric": { base: "https://github.com/TserenTserenov/PACK-rhetoric/blob/main", pathPrefix: "pack/" },
 };
+
+// Temporary exception (WP-581): the concept graph of these packs is still built from the Russian
+// original while their texts and links come from the English edition. The graph carries the
+// Russian/English name pairs the translation glossary is exported from, and the English edition
+// has no Russian names. Remove an entry once the glossary takes those pairs from elsewhere.
+const CONCEPT_GRAPH_GITHUB_BASE: Record<string, string> = {
+  "PACK-ecosystem": "https://github.com/MimEcoSys/PACK-ecosystem/blob/main",
+};
+
+/** Where the concept graph of a source is read from: the Russian original when the texts are English. */
+export function conceptGraphBase(source: string): string | undefined {
+  return CONCEPT_GRAPH_GITHUB_BASE[source] ?? SOURCE_GITHUB_BASE[source]?.base;
+}
 
 // L2 platform sources — always indexed with user_id=NULL, visible to all.
 // Everything else in SOURCE_GITHUB_BASE is L4 (personal) and must have user_sources entry.
@@ -2064,6 +2080,7 @@ async function recordFeedback(
       SELECT 1 FROM ${sql.unsafe(knowledgeChunkTable)}
       WHERE legacy_id = ${documentId}
         AND account_id IS NULL
+        AND source = ANY(${PLATFORM_ALLOWED_SOURCES_PARAM}::text[])
       LIMIT 1
     `;
     if (visible.length === 0) {
@@ -2107,6 +2124,7 @@ async function getFeedbackStats(
     JOIN ${sql.unsafe(knowledgeChunkTable)} d ON d.legacy_id = f.document_id
     WHERE f.created_at >= NOW() - make_interval(days => ${days})
       AND d.account_id IS NULL
+      AND d.source = ANY(${PLATFORM_ALLOWED_SOURCES_PARAM}::text[])
     GROUP BY f.document_id, d.source_uri, d.source
     ORDER BY total DESC, helpfulness_rate DESC
     LIMIT ${limit}
@@ -5106,12 +5124,11 @@ async function contentHash(content: string): Promise<string> {
  * Read file from GitHub public API (no auth needed for public repos).
  * Falls back to raw.githubusercontent.com for speed.
  */
-async function readFromGitHubPublic(source: string, filePath: string): Promise<string | null> {
-  const config = SOURCE_GITHUB_BASE[source];
-  if (!config) return null;
+async function readFromGitHubPublic(base: string | undefined, filePath: string): Promise<string | null> {
+  if (!base) return null;
 
   // Extract owner/repo from base URL: https://github.com/OWNER/REPO/blob/BRANCH
-  const match = config.base.match(/github\.com\/([^/]+)\/([^/]+)\/blob\/([^/]+)/);
+  const match = base.match(/github\.com\/([^/]+)\/([^/]+)\/blob\/([^/]+)/);
   if (!match) return null;
 
   const [, owner, repo, branch] = match;
@@ -5159,7 +5176,7 @@ function classifyGitHubTreeFailure(resp: Response): { retryable: boolean; resetA
 }
 
 /**
- * List all .md files from a GitHub repo via Trees API (recursive).
+ * List all .md files the concept graph of a source is built from, via Trees API (recursive).
  * Returns paths relative to repo root (including pathPrefix if present).
  */
 async function listGitHubFiles(source: string, token: string | undefined): Promise<string[]> {
@@ -5168,7 +5185,7 @@ async function listGitHubFiles(source: string, token: string | undefined): Promi
   // 15-minute retry can't fix a typo, tag terminal same as the HTTP-failure paths below.
   if (!config) throw new Error(`Unknown source: ${source} ${TERMINAL_ERROR_TAG}`);
 
-  const match = config.base.match(/github\.com\/([^/]+)\/([^/]+)\/blob\/([^/]+)/);
+  const match = conceptGraphBase(source)?.match(/github\.com\/([^/]+)\/([^/]+)\/blob\/([^/]+)/);
   if (!match) throw new Error(`Invalid GitHub base URL for source: ${source} ${TERMINAL_ERROR_TAG}`);
   const [, owner, repo, branch] = match;
 
@@ -5296,6 +5313,13 @@ export async function reindexFiles(env: Env, req: ReindexRequest): Promise<{ pro
     return { ...result, status: "skipped", reason: "unknown_platform_source" };
   }
 
+  // A push to the Russian original says nothing about the English edition the texts come from:
+  // a new file is not translated yet and a removed one may still be published. These texts change
+  // only through scripts/ingest.ts, from a clone of the English edition (WP-581).
+  if (CONCEPT_GRAPH_GITHUB_BASE[req.source]) {
+    return { ...result, status: "skipped", reason: "texts_from_translated_edition" };
+  }
+
   // Resolve user_id: L2 platform → NULL (visible to all). L4 personal → user_sources.user_id (required).
   // WP-268: user_sources перенесён в новую `knowledge` БД через mvp/016 (DDL+ETL).
   const isL2 = L2_PLATFORM_SOURCES.has(req.source);
@@ -5356,7 +5380,7 @@ export async function reindexFiles(env: Env, req: ReindexRequest): Promise<{ pro
       }
 
       // Read content from GitHub public API (use full path from repo root)
-      const content = await readFromGitHubPublic(req.source, file.path);
+      const content = await readFromGitHubPublic(sourceConfig.base, file.path);
       if (!content) {
         result.errors.push(`Cannot read ${file.path} from GitHub for source ${req.source}`);
         continue;
@@ -5656,7 +5680,7 @@ export default {
           env,
           body.source,
           body.files,
-          (path: string) => readFromGitHubPublic(body.source, path)
+          (path: string) => readFromGitHubPublic(conceptGraphBase(body.source), path)
         );
         if (graphResult.errors.length > 0) {
           console.error(
@@ -7187,7 +7211,7 @@ async function runHeartbeatForSource(
         env,
         source,
         fileObjs,
-        (path) => readFromGitHubPublic(source, path)
+        (path) => readFromGitHubPublic(conceptGraphBase(source), path)
       );
       reindexed = true;
       reindexProcessed = result.processed;

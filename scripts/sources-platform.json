@@ -79,7 +79,8 @@
   {
     "source": "PACK-ecosystem",
     "source_type": "pack",
-    "path": "~/IWE/PACK-ecosystem/pack",
+    "path": "~/IWE/PACK-ecosystem-index/pack",
+    "prune_missing": true,
     "exclude": [
       "images/",
       "assets/"
