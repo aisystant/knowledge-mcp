@@ -9,6 +9,8 @@ import type { NoteCommitScan, NoteFileAccess, NoteFileRead, NotePutResult, NoteT
  *  defaultBranch() is null when the repository cannot be read or takes no writes (archived). */
 export interface NoteRepositoryAccess extends NoteFileAccess {
   defaultBranch(): Promise<string | null>;
+  /** Names of the files directly in the target directory; null when it cannot be listed in full. */
+  listFileNames(): Promise<string[] | null>;
 }
 import { getInstallationToken, type PersonalEnv, type UserContext } from "./personal.js";
 import { repositoryToken } from "./team-github.js";
@@ -16,6 +18,8 @@ import { repositoryToken } from "./team-github.js";
 const GITHUB_TIMEOUT_MS = 15_000;
 const COMMIT_PAGE_SIZE = 100;
 const COMMIT_MAX_PAGES = 5;
+/** The contents API returns at most this many directory entries, without saying that it cut the list. */
+const DIRECTORY_MAX_ENTRIES = 1000;
 const COMMIT_SINCE_MARGIN_MS = 10 * 60 * 1000;
 const GIT_BLOB_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 
@@ -50,6 +54,15 @@ export async function classifyNotePut(response: Response): Promise<NotePutResult
   if (response.status === 401 || response.status === 403) return { kind: "not_applied", reason: "no_access" };
   if (response.status >= 400 && response.status < 500) return { kind: "rejected", status: response.status };
   return { kind: "unknown" };
+}
+
+/** File names of a GitHub contents answer for a directory; null when the list is not certainly complete. */
+export async function directoryFileNames(response: Response): Promise<string[] | null> {
+  // 404 is also GitHub's answer without access, so a missing directory is never read as an empty one.
+  if (!response.ok) return null;
+  const entries: unknown = await response.json();
+  if (!Array.isArray(entries) || entries.length >= DIRECTORY_MAX_ENTRIES) return null;
+  return entries.filter(entry => entry?.type === "file" && typeof entry.name === "string").map(entry => entry.name as string);
 }
 
 export function createNoteFileAccessFactory(
@@ -151,6 +164,15 @@ export function createNoteFileAccessFactory(
           const body = await response.json() as { default_branch?: unknown; archived?: unknown };
           if (body.archived === true) return null;
           return typeof body.default_branch === "string" ? body.default_branch : null;
+        } catch {
+          return null;
+        }
+      },
+
+      async listFileNames(): Promise<string[] | null> {
+        try {
+          const response = await githubFetch(contentsUrl, { headers, redirect: "manual", signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS) });
+          return await directoryFileNames(response);
         } catch {
           return null;
         }

@@ -14,6 +14,7 @@ function context(overrides: Partial<NoteToolContext> = {}) {
   let released = 0;
   const access = {
     defaultBranch: async () => "main",
+    listFileNames: async () => [],
     release: async () => { released++; },
   } as unknown as NoteRepositoryAccess;
   const tool: NoteToolContext = {

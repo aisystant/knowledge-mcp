@@ -1,5 +1,6 @@
 // MCP entry for intake writes from file-less windows (WP-589 D18 stage 2, decision D19): the
-// "intake" tool with actions destinations / enable / disable / write / confirm / status / undo.
+// "intake" tool with actions destinations / enable / disable / write / confirm / status / undo, and the
+// read-only review / startup_preview of the memory note test store.
 // enable / disable change the person's own list of destinations (the person's action, never the
 // agent's own decision); enabling checks the platform can write there, switching off never does.
 // OFF by default: it is
@@ -19,16 +20,22 @@ import {
   INTAKE_MAX_TEXT_CHARS, isIntakeRoute, isRequestId, readIntakeOperation, storeAdmittedIntake, undoIntake, wpCardState,
   type IntakeDependencies, type IntakeJournal, type IntakeResult, type IntakeRoute,
 } from "./layers/intake-write.js";
-import { validateOperationId, type NoteFileAccess, type NoteTargetRef } from "./layers/notes.js";
+import { validateOperationId, type NoteFileAccess, type NoteFileRead, type NoteTargetRef } from "./layers/notes.js";
 import {
-  isBlobSha, memoryNotePath, memoryNoteTestTarget, parseMemoryNoteProposal, type MemoryNoteProposal, type MemoryNoteTestTarget,
+  isBlobSha, isMemoryNoteId, memoryNotePath, memoryNoteTestTarget, parseMemoryNoteProposal, type MemoryNoteProposal, type MemoryNoteTestTarget,
 } from "./layers/memory-note-intake.js";
+import { previewStartupSection, reviewStoredNote } from "./layers/memory-note-read.js";
 import { secretsEqual } from "./auth.js";
 
 export const INTAKE_TOOL_NAME = "intake";
-const ACTIONS = ["destinations", "enable", "disable", "write", "confirm", "status", "undo"] as const;
+const ACTIONS = ["destinations", "enable", "disable", "write", "confirm", "status", "undo", "review", "startup_preview"] as const;
 type IntakeAction = typeof ACTIONS[number];
-const SETTING_ACTIONS: ReadonlySet<IntakeAction> = new Set<IntakeAction>(["destinations", "enable", "disable"]);
+/** Actions that are not one logical write, so they take no operation_id. */
+const ACTIONS_WITHOUT_OPERATION: ReadonlySet<IntakeAction> = new Set<IntakeAction>(
+  ["destinations", "enable", "disable", "review", "startup_preview"]);
+const MEMORY_NOTES_DIRECTORY = "notes";
+/** The stand holds a handful of fictional notes; each one costs its own repository token and read. */
+const PREVIEW_MAX_FILES = 20;
 
 export const INTAKE_TOOL = {
   name: INTAKE_TOOL_NAME,
@@ -43,17 +50,23 @@ export const INTAKE_TOOL = {
     "action:'confirm'. Never confirm on your own. A repeat with the same operation_id never writes twice; outcome unknown means the write may " +
     "or may not have landed — tell the person to check, do not resend. action:'status' / 'undo' — by operation_id. memory_note (test " +
     "path, one test account and repository only): text is a whole note v2 (header with schema_version 2, id mem_<ULID>, name, " +
-    "description, type, horizon warm|cold|archive, optional domains, status, refs, source.kind note|derived with source.observation; " +
+    "description, type, horizon warm|cold|archive, optional domains, status, refs, source.kind note|derived with source.observation and, for derived, source.ref — the address of the evidence; " +
     "then the body); no path — the platform builds notes/<slug>--<id>.md and sets version, dates, author and provenance itself; " +
-    "for an edit pass expected_version, the sha of the version shown to the person. No undo for memory notes.",
+    "for an edit pass expected_version, the sha of the version shown to the person. No undo for memory notes. " +
+    "provenance_ignored in the answer names proposed source fields the platform does not store: tell the person before they confirm. " +
+    "evidence_ref: declared — the evidence address is the window's statement, the platform did not check it (say so); missing — none was named. " +
+    "Read-only, same test path: action:'review' — source, note_id: version, file sha, kind, legacy (written before the provenance rule), stored_evidence and provenance codes of a stored note; " +
+    "action:'startup_preview' — source: which notes of the memory section pass the selection for a new window (not the finished startup core: no persona card, " +
+    "frame or check for command-like text) and how many are under review.",
   inputSchema: {
     type: "object",
     properties: {
       action: { type: "string", enum: [...ACTIONS] },
       operation_id: { type: "string", minLength: 1, maxLength: 128, description: "write/confirm/status/undo. One id per logical write, the same on every retry and on the confirming call." },
       kind: { type: "string", enum: ["inbox", "wp_inbox", "memory_note"], description: "write/confirm/enable/disable. Destination kind." },
-      source: { type: "string", description: "write/confirm/enable/disable. Destination source (a connected source)." },
+      source: { type: "string", description: "write/confirm/enable/disable/review/startup_preview. Destination source (a connected source)." },
       path: { type: "string", description: "write/confirm/enable/disable. Destination path: the inbox file, or inbox/WP-<N>/INBOX.md; not used for memory_note." },
+      note_id: { type: "string", description: "review only: the note's id, mem_<ULID>." },
       expected_version: { type: "string", description: "memory_note write/confirm, edit only: the file sha of the version shown to the person; omit to create." },
       text: { type: "string", description: `write/confirm. The text as the person said it (up to ${INTAKE_MAX_TEXT_CHARS} characters); the confirming call sends the same text.` },
       client_request_id: { type: "string", description: "write/confirm. Optional id of the calling client's own request (letters, digits, : . _ -)." },
@@ -137,6 +150,8 @@ export interface IntakeToolContext {
   readNoteInbox(): Promise<{ source: string; path: string; enabled: boolean } | null>;
   openJournal(owner: VerifiedOwner): IntakeJournal;
   openFile(target: NoteTargetRef): Promise<NoteFileAccess | null>;
+  /** File names directly in a directory of the source; null when it cannot be listed in full. */
+  listFileNames(directory: NoteTargetRef): Promise<string[] | null>;
   /** The same write-scope check personal_write gets, on the destination; null = allowed. */
   authorizeWrite(target: NoteTargetRef): Promise<unknown | null>;
   /** The gateway's X-Request-Id, when it is a well-formed id. */
@@ -167,11 +182,12 @@ export async function handleIntakeToolCall(args: Record<string, unknown>, tool: 
 
 async function dispatch(action: IntakeAction | "other", args: Record<string, unknown>, tool: IntakeToolContext): Promise<IntakeToolResponse> {
   if (action === "other") return { kind: "invalid", message: `action: ${ACTIONS.join(", ")}.` };
-  if (!SETTING_ACTIONS.has(action) && !validateOperationId(args.operation_id)) {
+  if (!ACTIONS_WITHOUT_OPERATION.has(action) && !validateOperationId(args.operation_id)) {
     return { kind: "invalid", message: "operation_id обязателен: 1–128 знаков из букв, цифр и : . _ -" };
   }
   const invalid = action === "write" || action === "confirm" ? writeArgumentsError(args)
-    : action === "enable" || action === "disable" ? settingArgumentsError(args) : null;
+    : action === "enable" || action === "disable" ? settingArgumentsError(args)
+    : action === "review" || action === "startup_preview" ? memoryReadArgumentsError(action, args) : null;
   if (invalid) return { kind: "invalid", message: invalid };
 
   // The identity reviewIntake trusts must be the account the guard signed in, from the same token.
@@ -191,7 +207,90 @@ async function dispatch(action: IntakeAction | "other", args: Record<string, unk
       return { kind: "ok", payload: await readIntakeOperation(dependencies(tool, owner), { owner, operationId: args.operation_id as string }) };
     case "undo":
       return fromResult(await undoIntake(dependencies(tool, owner), { owner, operationId: args.operation_id as string }));
+    case "review":
+      return withReadableNotes(tool, owner, args.source as string, names => reviewNote(tool, args.source as string, args.note_id as string, names));
+    case "startup_preview":
+      return withReadableNotes(tool, owner, args.source as string, names => startupPreview(tool, args.source as string, names));
   }
+}
+
+function memoryReadArgumentsError(action: "review" | "startup_preview", args: Record<string, unknown>): string | null {
+  if (typeof args.source !== "string") return "source обязателен (строка).";
+  if (action === "review" && !isMemoryNoteId(args.note_id)) return "note_id обязателен: mem_ и 26 знаков ULID.";
+  return null;
+}
+
+function readRefusal(outcome: string, message: string, extra: object = {}): IntakeToolResponse {
+  return { kind: "ok", payload: { success: false, outcome, ...extra, message } };
+}
+
+/**
+ * The gate of both read actions: the test switch for this account and source, the scope check, the
+ * exact repository and branch, and only then the list of note files, in file name order.
+ */
+async function withReadableNotes(
+  tool: IntakeToolContext, owner: VerifiedOwner, source: string, read: (names: string[]) => Promise<IntakeToolResponse>,
+): Promise<IntakeToolResponse> {
+  const directory = { source, path: MEMORY_NOTES_DIRECTORY };
+  if (!memoryNoteTestTarget(tool.memoryNoteTargets, owner.accountId, source)) {
+    return readRefusal("kind_not_available", SETTING_MESSAGES.kind_not_available);
+  }
+  const denied = await tool.authorizeWrite(directory);
+  if (denied) return { kind: "denied", denyResponse: denied };
+  const target = await memoryNoteTarget(tool, owner, source);
+  if (target.kind !== "ok") {
+    return readRefusal("no_access", SETTING_MESSAGES.not_ready, target.kind === "not_ready" ? { checks: target.checks } : {});
+  }
+  const names = await tool.listFileNames(directory);
+  if (!names) return readRefusal("github_unavailable", NOTES_UNAVAILABLE);
+  return read(names.filter(name => name.endsWith(".md")).sort());
+}
+
+const NOTES_UNAVAILABLE = "Папка заметок или файл в ней не читается: нет связи, доступа или самой папки.";
+const NOTE_NOT_FOUND = "Файла с этим id в имени (…--<id>.md) в папке заметок нет.";
+const NOTE_TOO_LARGE = "Файл заметки больше 1 МБ — служба его не читает.";
+
+async function readNoteFile(tool: IntakeToolContext, source: string, name: string): Promise<NoteFileRead> {
+  const file = await tool.openFile({ source, path: `${MEMORY_NOTES_DIRECTORY}/${name}` });
+  if (!file) return { state: "unavailable" };
+  try {
+    return await file.read();
+  } finally {
+    await file.release();
+  }
+}
+
+async function reviewNote(tool: IntakeToolContext, source: string, noteId: string, names: string[]): Promise<IntakeToolResponse> {
+  const matches = names.filter(name => name.endsWith(`--${noteId}.md`));
+  if (matches.length === 0) return readRefusal("not_found", NOTE_NOT_FOUND);
+  if (matches.length > 1) return readRefusal("ambiguous", "В хранилище несколько файлов с этим id — владельцу нужно оставить один.");
+  const file = await readNoteFile(tool, source, matches[0]);
+  if (file.state === "missing") return readRefusal("not_found", NOTE_NOT_FOUND);
+  if (file.state === "too_large") return readRefusal("file_too_large", NOTE_TOO_LARGE);
+  if (file.state !== "exists") return readRefusal("github_unavailable", NOTES_UNAVAILABLE);
+  const review = reviewStoredNote(file.content, noteId);
+  if (!review) return readRefusal("unreadable", "Заметка не читается как заметка v2 с происхождением.", { sha: file.sha });
+  return { kind: "ok", payload: { success: true, outcome: "ok", note_id: noteId, sha: file.sha, ...review } };
+}
+
+async function startupPreview(tool: IntakeToolContext, source: string, names: string[]): Promise<IntakeToolResponse> {
+  // A partial reading would pass off a missing note as an excluded one, so it is refused whole.
+  if (names.length > PREVIEW_MAX_FILES) {
+    return readRefusal("too_many_notes", `На стенде больше ${PREVIEW_MAX_FILES} заметок — полная сводка прямым чтением не собирается.`);
+  }
+  const files = await Promise.all(names.map(name => readNoteFile(tool, source, name)));
+  const contents: string[] = [];
+  for (const file of files) {
+    if (file.state === "too_large") return readRefusal("file_too_large", NOTE_TOO_LARGE);
+    if (file.state !== "exists") return readRefusal("github_unavailable", NOTES_UNAVAILABLE);
+    contents.push(file.content);
+  }
+  return { kind: "ok", payload: {
+    success: true, outcome: "ok", reading: "direct_test_stand", notes_read: names.length,
+    ...previewStartupSection(contents),
+    // No acceptance event exists yet, so the list of accepted conclusions is not imitated here.
+    accepted_conclusions: "not_available",
+  } };
 }
 
 function writeArgumentsError(args: Record<string, unknown>): string | null {

@@ -8,12 +8,18 @@
 // - The window proposes the note; the platform builds the file name from the note's name and id
 //   (`notes/<slug>--<id>.md`, the same slug rule as scripts/pd-memory/migrate_v1_to_v2.py), and
 //   sets the fields it owns: version, created_at, updated_at, author, source, owner.
-// - Provenance comes from the verified entry, never from the window: channel and ref name the
-//   intake operation; session and work product are unknown gaps (a window cannot prove them).
-//   The window may only say whether the note is a plain note or a derived one, with its observation.
+// - Provenance comes from the verified entry, never from the window: the channel and the intake
+//   operation are the platform's; session and work product are unknown gaps (a window cannot prove
+//   them, nor that the talk was outside any work product).
+// - The window may say whether the note is plain or derived, with its observation and, for a derived
+//   note, the address of the evidence it rests on. That address is the window's statement, shown to
+//   the person with the text and NOT checked by the platform: it goes to source.ref, and the intake
+//   operation to source.operation, so a reviewer can follow both. A plain note's ref is the operation.
+// - Whatever else the window put into source is not stored, and its field names are reported back.
 // - An edit names the version the person saw (the file's blob sha). Any other current version is
 //   a conflict and the owner's file stays; the edit keeps id, created_at, author and the source
-//   line of the previous version, and raises the version by one.
+//   line of the previous version, and raises the version by one. A new conclusion proposed as an edit
+//   of a note that is not derived is refused: it would inherit provenance that skips the review.
 // - A note from a window starts no higher than "warm"; "hot" needs the owner's own rule, and an
 //   edit from a window keeps "hot". An edit of a header with fields this path does not write is refused.
 // - Known limit of the test path: create checks only its own file name, so the same id under another
@@ -31,6 +37,10 @@ const WINDOW_HORIZONS = new Set(["warm", "cold", "archive"]);
 const STATUSES = new Set(["active", "dormant", "superseded", "archived"]);
 const SENSITIVITIES = new Set(["public", "internal"]);
 const OBSERVATION_FIELDS = ["executor", "role", "method"] as const;
+/** Source fields reported by name when they are not stored; any other key is reported as "other". */
+const REPORTED_SOURCE_FIELDS: ReadonlySet<string> = new Set([
+  "channel", "ref", "kind", "session", "wp", "observation", "context_gaps", "operation",
+]);
 /** Control characters (tab, CR, LF, NEL included) and line/paragraph separators: never inside a header value. */
 const UNSAFE_IN_HEADER = /[\p{Cc}\p{Zl}\p{Zp}]/u;
 const ISO_STAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
@@ -96,6 +106,10 @@ export function memoryNotePath(name: string, id: string): string {
   return `notes/${memoryNoteSlug(name)}--${id}.md`;
 }
 
+export function isMemoryNoteId(value: unknown): value is string {
+  return typeof value === "string" && NOTE_ID.test(value);
+}
+
 export function isBlobSha(value: unknown): value is string {
   return typeof value === "string" && BLOB_SHA.test(value);
 }
@@ -123,6 +137,10 @@ export interface MemoryNoteProposal {
   refs: { type: string; target: string }[];
   kind: "note" | "derived";
   observation: Observation | null;
+  /** Derived notes only: the evidence address the window named; the platform has not checked it. */
+  evidenceRef: string | null;
+  /** Names of every field the window put into source, known names only. */
+  proposedSourceFields: string[];
   body: string;
 }
 
@@ -132,7 +150,7 @@ function invalid(message: string): ProposalResult {
   return { kind: "invalid", message };
 }
 
-function splitHeader(markdown: string): { header: string; body: string } | null {
+export function splitHeader(markdown: string): { header: string; body: string } | null {
   const text = markdown.replace(/\r\n/g, "\n");
   if (!text.startsWith("---\n")) return null;
   const end = text.indexOf("\n---\n", 3);
@@ -140,12 +158,12 @@ function splitHeader(markdown: string): { header: string; body: string } | null 
   return { header: text.slice(4, end + 1), body: text.slice(end + 5) };
 }
 
-function stringField(value: unknown): string | null {
+export function stringField(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 && !UNSAFE_IN_HEADER.test(value) ? value : null;
 }
 
 /** Plain values of a parsed header; null when it is not one YAML map with unique keys. */
-function headerValues(header: string): Record<string, unknown> | null {
+export function headerValues(header: string): Record<string, unknown> | null {
   const document: Document = parseDocument(header, { uniqueKeys: true });
   if (document.errors.length || document.warnings.length || !isMap(document.contents)) return null;
   const values: Record<string, unknown> = Object.create(null);
@@ -209,6 +227,8 @@ export function parseMemoryNoteProposal(markdown: string): ProposalResult {
   }
   let kind: "note" | "derived" = "note";
   let observation: Observation | null = null;
+  let evidenceRef: string | null = null;
+  let proposedSourceFields: string[] = [];
   if (values.source !== undefined) {
     const proposed = values.source;
     if (typeof proposed !== "object" || proposed === null || Array.isArray(proposed)) return invalid("Заметка памяти: source — словарь.");
@@ -218,6 +238,11 @@ export function parseMemoryNoteProposal(markdown: string): ProposalResult {
     const parsed = observationOf(fields.observation);
     if (parsed === "invalid") return invalid("Заметка памяти: source.observation — executor, role, method строками.");
     observation = parsed;
+    if (kind === "derived" && fields.ref !== undefined) {
+      evidenceRef = stringField(fields.ref);
+      if (evidenceRef === null) return invalid("Заметка памяти: source.ref у вывода — адрес исходного свидетельства одной строкой.");
+    }
+    proposedSourceFields = [...new Set(Object.keys(fields).map(key => (REPORTED_SOURCE_FIELDS.has(key) ? key : "other")))].sort();
   }
   const body = parts.body.replace(/^\n+/, "");
   if (body.trim().length === 0) return invalid("Заметка памяти: тело пустое.");
@@ -225,7 +250,7 @@ export function parseMemoryNoteProposal(markdown: string): ProposalResult {
     id, name, description, type, horizon, status, domains: domains as string[],
     validFrom: (values.valid_from as string | undefined) ?? null, validUntil: (values.valid_until as string | undefined) ?? null,
     supersededBy: (supersededBy as string | undefined) ?? null, sensitivity: sensitivity as string | null, refs: refs as { type: string; target: string }[],
-    kind, observation, body,
+    kind, observation, evidenceRef, proposedSourceFields, body,
   } };
 }
 
@@ -241,13 +266,20 @@ function inline(value: unknown): string {
   return quote(String(value));
 }
 
-/** The source map of a note written through intake: fixed field order of format_source. */
-export function intakeMemorySource(proposal: MemoryNoteProposal, channel: string, ref: string): MemorySource {
+/**
+ * The source map of a note written through intake, in the field order of format_source (its known
+ * keys first, then `operation`). A derived note without an evidence address has no ref: the
+ * operation must not stand in for the missing evidence.
+ */
+export function intakeMemorySource(proposal: MemoryNoteProposal, channel: string, operation: string): MemorySource {
   const why = "окно без файлов не передаёт подтверждённый контекст";
+  const derived = proposal.kind === "derived";
+  const ref = derived ? proposal.evidenceRef : operation;
   return {
-    channel, ref, kind: proposal.kind,
+    channel, ...(ref === null ? {} : { ref }), kind: proposal.kind,
     ...(proposal.observation ? { observation: { ...proposal.observation } } : {}),
     context_gaps: { session: { status: "unknown", why }, wp: { status: "unknown", why } },
+    ...(derived ? { operation } : {}),
   };
 }
 
@@ -288,11 +320,12 @@ interface PreviousNote {
   horizon: string;
   validFrom: string | null;
   sensitivity: string | null;
+  derived: boolean;
   /** True when the header has keys the renderer would not write back (they would be lost). */
   hasUnknownKeys: boolean;
 }
 
-function rawHeaderLine(header: string, key: string): string | null {
+export function rawHeaderLine(header: string, key: string): string | null {
   const matches = [...header.matchAll(new RegExp(`^${key}:[ \\t]*(.*)$`, "gm"))];
   return matches.length === 1 ? matches[0][1].trim() : null;
 }
@@ -308,8 +341,9 @@ export function readPreviousNote(markdown: string): PreviousNote | null {
   const sourceLine = rawHeaderLine(parts.header, "source");
   if (!Number.isSafeInteger(version) || (version as number) < 1 || typeof createdAt !== "string" || !ISO_STAMP.test(createdAt) ||
       !authorLine || !sourceLine || typeof values.horizon !== "string") return null;
+  let source: MemorySource;
   try {
-    parseMemorySource(sourceLine);
+    source = parseMemorySource(sourceLine);
   } catch (error) {
     if (error instanceof InvalidMemorySource) return null;
     throw error;
@@ -318,6 +352,7 @@ export function readPreviousNote(markdown: string): PreviousNote | null {
     id: values.id, version: version as number, createdAt, authorLine, sourceLine, horizon: values.horizon,
     validFrom: typeof values.valid_from === "string" && DATE.test(values.valid_from) ? values.valid_from : null,
     sensitivity: typeof values.sensitivity === "string" && SENSITIVITIES.has(values.sensitivity) ? values.sensitivity : null,
+    derived: source.kind === "derived",
     hasUnknownKeys: Object.keys(values).some(key => !PROPOSED_KEYS.has(key) && !PLATFORM_KEYS.has(key)),
   };
 }
@@ -326,26 +361,42 @@ export interface MemoryNoteWrite {
   proposal: MemoryNoteProposal;
   /** null: create, the file must be absent. A blob sha: edit of exactly that version. */
   expectedVersion: string | null;
-  /** Channel and ref of the source line, from the verified entry. */
+  /** Channel and operation address of the source line, from the verified entry. */
   channel: string;
-  ref: string;
+  operation: string;
   /** Agent name in the author field of a new note. */
   authorAgent: string;
 }
 
-/**
- * Provenance warnings for the source a new note will carry (warning mode: they never block).
- * An edit keeps the previous version's source, so it gets no new codes here.
- */
-export function memoryNoteProvenanceCodes(write: MemoryNoteWrite): string[] {
-  if (write.expectedVersion !== null) return [];
-  return checkMemorySource(intakeMemorySource(write.proposal, write.channel, write.ref));
+/** Provenance warnings for the source a NEW note will carry (warning mode: they never block). */
+export function newMemoryNoteProvenanceCodes(write: MemoryNoteWrite): string[] {
+  return checkMemorySource(intakeMemorySource(write.proposal, write.channel, write.operation));
+}
+
+/** What the person should know about the proposed provenance before confirming; field names only. */
+export interface MemoryNoteProvenanceNotice {
+  /** New derived notes only: "declared" = named by the window, not checked by the platform. */
+  evidence_ref?: "declared" | "missing";
+  /** Source fields the window proposed and the platform does not store. */
+  provenance_ignored: string[];
+}
+
+export function memoryNoteProvenanceNotice(write: Pick<MemoryNoteWrite, "proposal" | "expectedVersion">): MemoryNoteProvenanceNotice {
+  const { kind, evidenceRef, proposedSourceFields } = write.proposal;
+  // An edit keeps the previous version's source line, so nothing the window proposed is stored.
+  if (write.expectedVersion !== null) return { provenance_ignored: proposedSourceFields };
+  const stored = new Set(kind === "derived" ? ["kind", "observation", "ref"] : ["kind", "observation"]);
+  return {
+    ...(kind === "derived" ? { evidence_ref: evidenceRef === null ? "missing" : "declared" } : {}),
+    provenance_ignored: proposedSourceFields.filter(field => !stored.has(field)),
+  };
 }
 
 const CONFLICT_EXISTS = "Заметка с этим именем и id уже есть в репозитории — не перезаписываю. Для правки передайте expected_version.";
 const CONFLICT_VERSION = "Заметка изменилась после того, как её показали человеку — правка не отправлена, версия владельца сохранена.";
 const CONFLICT_MISSING = "Правка: заметки по этому пути нет — нечего править.";
 const CONFLICT_OWNER_FIELDS = "Правка: в шапке заметки есть поля владельца, которые испытательный путь не сохраняет — не трогаю её.";
+const CONFLICT_NEW_CONCLUSION = "Правка: вывод нельзя записать поверх заметки, которая выводом не была, — оформите его новой заметкой.";
 const CONFLICT_UNREADABLE = "Правка: текущая версия заметки не читается как заметка v2 с происхождением — не трогаю её.";
 
 /**
@@ -361,7 +412,7 @@ export function memoryNoteFormat(write: MemoryNoteWrite, startedAt: Date, commit
       return renderNote(write.proposal, {
         version: 1, createdAt: stamp, updatedAt: stamp,
         authorLine: inline({ agent: write.authorAgent, host: "platform" }),
-        sourceLine: inline(intakeMemorySource(write.proposal, write.channel, write.ref)),
+        sourceLine: inline(intakeMemorySource(write.proposal, write.channel, write.operation)),
       }, today);
     }
     const previous = readPreviousNote(current);
@@ -403,6 +454,7 @@ export function memoryNoteFormat(write: MemoryNoteWrite, startedAt: Date, commit
       const previous = readPreviousNote(current.content);
       if (!previous || previous.id !== write.proposal.id) return refused(CONFLICT_UNREADABLE);
       if (previous.hasUnknownKeys) return refused(CONFLICT_OWNER_FIELDS);
+      if (write.proposal.kind === "derived" && !previous.derived) return refused(CONFLICT_NEW_CONCLUSION);
       return { kind: "ok" };
     },
   };

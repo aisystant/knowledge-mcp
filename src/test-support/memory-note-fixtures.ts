@@ -8,3 +8,12 @@ export function proposalText(over: { header?: string; body?: string } = {}): str
   ];
   return ["---", ...header, "---", "", over.body ?? "Выдуманный факт для испытания записи."].join("\n");
 }
+
+/** A fictional note as it lies in the store, hot and active unless told otherwise. */
+export function storedNoteText(over: {
+  source: string; version?: number; name?: string; description?: string; horizon?: string; status?: string;
+}): string {
+  return ["---", "schema_version: 2", `id: ${NOTE_ID}`, `name: ${JSON.stringify(over.name ?? "Выдуманная заметка")}`,
+    `description: ${JSON.stringify(over.description ?? "Выдуманное описание")}`, "type: lesson", `horizon: ${over.horizon ?? "hot"}`,
+    `status: ${over.status ?? "active"}`, `version: ${over.version ?? 1}`, `source: ${over.source}`, "---", "Выдуманное тело.", ""].join("\n");
+}
