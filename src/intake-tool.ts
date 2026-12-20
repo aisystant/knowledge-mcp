@@ -22,10 +22,10 @@ import {
 } from "./layers/intake-write.js";
 import { validateOperationId, type NoteFileAccess, type NoteFileRead, type NoteTargetRef } from "./layers/notes.js";
 import {
-  isBlobSha, isMemoryNoteId, memoryNotePath, memoryNoteTestTarget, parseMemoryNoteProposal, type MemoryNoteProposal, type MemoryNoteTestTarget,
+  isBlobSha, isMemoryNoteId, memoryNotePath, memoryNoteTestTarget, noteIdOfFileName, parseMemoryNoteProposal, type MemoryNoteProposal, type MemoryNoteTestTarget,
 } from "./layers/memory-note-intake.js";
 import { acceptConclusion, PERSON_CONFIRMATION, type AcceptanceStore } from "./layers/memory-note-accept.js";
-import { previewStartupSection, reviewStoredNote, type StoredFile } from "./layers/memory-note-read.js";
+import { previewStartupSection, reviewStoredNote, type NoteFile, type StoredFile } from "./layers/memory-note-read.js";
 import { secretsEqual } from "./auth.js";
 
 export const INTAKE_TOOL_NAME = "intake";
@@ -264,6 +264,7 @@ async function withReadableNotes(
 
 const NOTES_UNAVAILABLE = "Папка заметок или файл в ней не читается: нет связи, доступа или самой папки.";
 const NOTE_NOT_FOUND = "Файла с этим id в имени (…--<id>.md) в папке заметок нет.";
+const NOTE_AMBIGUOUS = "В хранилище несколько файлов с одним id — владельцу нужно оставить один.";
 const NOTE_TOO_LARGE = "Файл заметки больше 1 МБ — служба его не читает.";
 
 async function readNoteFile(tool: IntakeToolContext, source: string, name: string): Promise<NoteFileRead> {
@@ -280,9 +281,9 @@ type FoundNote = { kind: "ok"; file: StoredFile } | { kind: "response"; response
 
 async function findNote(tool: IntakeToolContext, source: string, noteId: string, names: string[]): Promise<FoundNote> {
   const refused = (outcome: string, message: string): FoundNote => ({ kind: "response", response: readRefusal(outcome, message) });
-  const matches = names.filter(name => name.endsWith(`--${noteId}.md`));
+  const matches = names.filter(name => noteIdOfFileName(name) === noteId);
   if (matches.length === 0) return refused("not_found", NOTE_NOT_FOUND);
-  if (matches.length > 1) return refused("ambiguous", "В хранилище несколько файлов с этим id — владельцу нужно оставить один.");
+  if (matches.length > 1) return refused("ambiguous", NOTE_AMBIGUOUS);
   const file = await readNoteFile(tool, source, matches[0]);
   if (file.state === "missing") return refused("not_found", NOTE_NOT_FOUND);
   if (file.state === "too_large") return refused("file_too_large", NOTE_TOO_LARGE);
@@ -322,12 +323,14 @@ async function startupPreview(tool: IntakeToolContext, owner: VerifiedOwner, sou
   if (names.length > PREVIEW_MAX_FILES) {
     return readRefusal("too_many_notes", `На стенде больше ${PREVIEW_MAX_FILES} заметок — полная сводка прямым чтением не собирается.`);
   }
-  const files = await Promise.all(names.map(name => readNoteFile(tool, source, name)));
-  const stored: StoredFile[] = [];
-  for (const file of files) {
+  const ids = names.map(noteIdOfFileName).filter(id => id !== null);
+  if (new Set(ids).size < ids.length) return readRefusal("ambiguous", NOTE_AMBIGUOUS);
+  const files = await Promise.all(names.map(async name => ({ name, read: await readNoteFile(tool, source, name) })));
+  const stored: NoteFile[] = [];
+  for (const { name, read: file } of files) {
     if (file.state === "too_large") return readRefusal("file_too_large", NOTE_TOO_LARGE);
     if (file.state !== "exists") return readRefusal("github_unavailable", NOTES_UNAVAILABLE);
-    stored.push(file);
+    stored.push({ name, content: file.content, sha: file.sha });
   }
   return { kind: "ok", payload: {
     success: true, outcome: "ok", reading: "direct_test_stand", notes_read: names.length,

@@ -2,7 +2,7 @@
 // proposal check and the note the platform builds. Write scenarios are in intake-tool.test.ts.
 import { describe, expect, it, vi } from "vitest";
 import {
-  memoryNoteFormat, memoryNotePath, memoryNoteProvenanceNotice, newMemoryNoteProvenanceCodes, memoryNoteSlug, memoryNoteTestTarget, parseMemoryNoteProposal, parseMemoryNoteTestTargets,
+  memoryNoteFormat, memoryNotePath, memoryNoteProvenanceNotice, newMemoryNoteProvenanceCodes, memoryNoteSlug, memoryNoteTestTarget, noteIdOfFileName, parseMemoryNoteProposal, parseMemoryNoteTestTargets,
   readPreviousNote, type MemoryNoteProposal,
 } from "./memory-note-intake.js";
 import { parseMemorySource } from "./memory-provenance.js";
@@ -43,6 +43,14 @@ describe("memoryNoteSlug", () => {
   it("builds the file name from the slug and the full id", () => {
     expect(memoryNotePath("Проверка записи из окна", NOTE_ID)).toBe(`notes/proverka-zapisi-iz-okna--${NOTE_ID}.md`);
   });
+});
+
+describe("noteIdOfFileName", () => {
+  it.each([
+    [`slug--${NOTE_ID}.md`, NOTE_ID], [`a--mem_A--${NOTE_ID}.md`, NOTE_ID], [`--${NOTE_ID}.md`, NOTE_ID],
+    [`${NOTE_ID}.md`, null], [`a-${NOTE_ID}.md`, null], [`a--${NOTE_ID}.MD`, null], [`a--${NOTE_ID}`, null], [`a--${NOTE_ID}--b.md`, null],
+    ["fixture.md", null], ["--.md", null], ["", null],
+  ])("%s → %s", (name, id) => expect(noteIdOfFileName(name)).toBe(id));
 });
 
 describe("parseMemoryNoteProposal", () => {
@@ -222,6 +230,14 @@ describe("memoryNoteFormat", () => {
     expect(content).toContain("valid_from: 2026-01-05\n");
     const custom = owner.replace("owner: user", "owner: user\nreview_note: \"оставить\"");
     expect(await edit.mayReplace!({ content: custom, sha: "b".repeat(40) })).toMatchObject({ kind: "refused", message: expect.stringContaining("поля владельца") });
+  });
+
+  it.each([
+    ["horizon", /^horizon: .*$/m, "horizon: Hot"], ["status", /^status: .*$/m, "status: actve"], ["id", /^id: .*$/m, 'id: "mem_123"'],
+  ])("does not edit a note whose %s is outside the format, as the reader does not read it", (_field, line, broken) => {
+    const created = memoryNoteFormat(write(), startedAt, "[t]").insert(null).content;
+    expect(readPreviousNote(created)).not.toBeNull();
+    expect(readPreviousNote(created.replace(line, broken))).toBeNull();
   });
 
   it("does not take a previous version whose created_at is not a timestamp", () => {

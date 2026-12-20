@@ -62,7 +62,7 @@ const DIRECTORY_ENTRY_TYPES: ReadonlySet<unknown> = new Set(["file", "dir", "sym
 function isDirectoryEntry(entry: unknown): entry is { type: string; name: string } {
   if (typeof entry !== "object" || entry === null) return false;
   const { type, name } = entry as Record<string, unknown>;
-  return DIRECTORY_ENTRY_TYPES.has(type) && typeof name === "string" && name.trim().length > 0 && !name.includes("/");
+  return DIRECTORY_ENTRY_TYPES.has(type) && typeof name === "string" && name.trim().length > 0 && !name.includes("/") && name !== "." && name !== "..";
 }
 
 /** File names of a GitHub contents answer for a directory; null when the list is not certainly complete. */

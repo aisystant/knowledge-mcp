@@ -36,6 +36,7 @@ const BLOB_SHA = /^[0-9a-f]{40}$/;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const TYPES = new Set(["user", "feedback", "project", "reference", "lesson", "protocol"]);
 const WINDOW_HORIZONS = new Set(["warm", "cold", "archive"]);
+const HORIZONS = new Set(["hot", ...WINDOW_HORIZONS]);
 const STATUSES = new Set(["active", "dormant", "superseded", "archived"]);
 const SENSITIVITIES = new Set(["public", "internal"]);
 const OBSERVATION_FIELDS = ["executor", "role", "method"] as const;
@@ -110,6 +111,23 @@ export function memoryNotePath(name: string, id: string): string {
 
 export function isMemoryNoteId(value: unknown): value is string {
   return typeof value === "string" && NOTE_ID.test(value);
+}
+
+/** The id a note's file name ends with (`<slug>--<id>.md`), or null: the one rule for finding, showing and counting a note. */
+export function noteIdOfFileName(name: string): string | null {
+  const id = name.endsWith(".md") ? name.slice(name.lastIndexOf("--") + 2, -".md".length) : null;
+  return name.includes("--") && isMemoryNoteId(id) ? id : null;
+}
+
+/** The horizon of a stored note; null when it is outside the note format: a mistake in the file, never a silent "not hot". */
+export function storedHorizon(value: unknown): string | null {
+  return typeof value === "string" && HORIZONS.has(value) ? value : null;
+}
+
+/** The status of a stored note, "" when the field is absent; null when it is outside the note format. */
+export function storedStatus(value: unknown): string | null {
+  if (value === undefined) return "";
+  return typeof value === "string" && STATUSES.has(value) ? value : null;
 }
 
 export function isBlobSha(value: unknown): value is string {
@@ -339,13 +357,15 @@ export function readPreviousNote(markdown: string): PreviousNote | null {
   const parts = splitHeader(markdown);
   if (!parts) return null;
   const values = headerValues(parts.header);
-  if (!values || values.schema_version !== 2 || typeof values.id !== "string") return null;
+  if (!values || values.schema_version !== 2 || !isMemoryNoteId(values.id)) return null;
   const version = values.version;
   const createdAt = values.created_at;
+  const horizon = storedHorizon(values.horizon);
+  const status = storedStatus(values.status);
   const authorLine = rawHeaderLine(parts.header, "author");
   const sourceLine = rawHeaderLine(parts.header, "source");
   if (!Number.isSafeInteger(version) || (version as number) < 1 || typeof createdAt !== "string" || !ISO_STAMP.test(createdAt) ||
-      !authorLine || !sourceLine || typeof values.horizon !== "string" || typeof values.name !== "string" || typeof values.description !== "string") return null;
+      !authorLine || !sourceLine || horizon === null || status === null || typeof values.name !== "string" || typeof values.description !== "string") return null;
   let source: MemorySource;
   try {
     source = parseMemorySource(sourceLine);
@@ -354,8 +374,8 @@ export function readPreviousNote(markdown: string): PreviousNote | null {
     throw error;
   }
   return {
-    id: values.id, version: version as number, createdAt, authorLine, sourceLine, horizon: values.horizon,
-    name: values.name, description: values.description, status: typeof values.status === "string" ? values.status : "",
+    id: values.id, version: version as number, createdAt, authorLine, sourceLine, horizon,
+    name: values.name, description: values.description, status,
     validFrom: typeof values.valid_from === "string" && DATE.test(values.valid_from) ? values.valid_from : null,
     sensitivity: typeof values.sensitivity === "string" && SENSITIVITIES.has(values.sensitivity) ? values.sensitivity : null,
     derived: source.kind === "derived",

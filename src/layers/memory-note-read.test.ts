@@ -3,10 +3,10 @@ import { describe, expect, it } from "vitest";
 import { previewStartupSection as preview, reviewStoredNote } from "./memory-note-read.js";
 import { NOTE_ID, storedNoteText } from "../test-support/memory-note-fixtures.js";
 
-/** Fictional files whose sha is their position, so a test can accept one of them. */
+/** Fictional files named by the fictional id, whose sha is their position, so a test can accept one of them. */
 const shaOf = (index: number) => String(index).padStart(40, "0");
 const previewStartupSection = (files: string[], accepted: number[] = []) =>
-  preview(files.map((content, index) => ({ content, sha: shaOf(index) })), new Set(accepted.map(shaOf)));
+  preview(files.map((content, index) => ({ name: `note--${NOTE_ID}.md`, content, sha: shaOf(index) })), new Set(accepted.map(shaOf)));
 const NO_CONCLUSIONS = { notes: [], omitted: 0, identifiers_found: 0 };
 
 const LEGACY = '{ channel: "import", ref: "tsekh-1:lessons_x.md" }';
@@ -49,6 +49,22 @@ describe("reviewStoredNote", () => {
 });
 
 describe("previewStartupSection", () => {
+  it.each([
+    ["an empty id", `id: ${NOTE_ID}`, 'id: ""'], ["a malformed id", NOTE_ID, "mem_123"], ["no id", `id: ${NOTE_ID}\n`, ""],
+    ["an unknown horizon", "horizon: hot", "horizon: Hot"], ["an unknown status", "status: active", "status: actve"],
+    ["a null status", "status: active", "status: null"], ["an empty status", "status: active", 'status: ""'],
+  ])("counts a hot note with %s as unreadable instead of showing or silently skipping it", (_case, valid, broken) => {
+    const text = storedNoteText({ source: PLAIN });
+    expect(text).toContain(valid);
+    expect(previewStartupSection([text])).toMatchObject({ notes: [expect.anything()], unreadable: 0 });
+    expect(previewStartupSection([text.replace(valid, broken)])).toMatchObject({ notes: [], unreadable: 1 });
+  });
+
+  it.each([["no id", "fixture.md"], ["another id", "note--mem_01M9GDD11C4H976P6ZR942YMD3.md"], ["no separator", `${NOTE_ID}.md`]])(
+    "counts a hot note as unreadable when its file name carries %s", (_case, name) => {
+      expect(preview([{ name, content: storedNoteText({ source: PLAIN }), sha: shaOf(0) }], new Set())).toMatchObject({ notes: [], unreadable: 1 });
+    });
+
   it("outputs plain and legacy hot notes as name and description only", () => {
     const result = previewStartupSection([
       storedNoteText({ source: PLAIN, name: "Обычная", description: "Контроль" }),

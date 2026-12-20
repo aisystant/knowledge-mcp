@@ -17,6 +17,7 @@ describe("directoryFileNames", () => {
   it.each([
     ["null", null], ["a string", "a.md"], ["no name", { type: "file" }], ["an empty name", entry("")], ["no type", { name: "b.md" }],
     ["an empty type", entry("b.md", "")], ["an unknown type", entry("b.md", "blob")], ["a blank name", entry(" ")], ["a path as a name", entry("a/b.md")],
+    ["the directory itself", entry(".", "dir")], ["the parent directory", entry("..", "dir")], ["the parent as a file", entry("..")],
   ])("gives no list when an entry is malformed: %s", async (_case, malformed) => {
     expect(await directoryFileNames(Response.json([entry("a.md"), malformed]))).toBeNull();
   });

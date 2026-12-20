@@ -545,7 +545,8 @@ describe("handleIntakeToolCall: memory_note test path (WP-589 F29, I-48)", () =>
     expect(await handleIntakeToolCall({ ...edit, action: "confirm" }, tool)).toMatchObject({
       payload: { outcome: "done", provenance_codes: ["PROV_DERIVED_UNKNOWN_CONTEXT"], provenance_ignored: [] },
     });
-    repo.files.set("notes/control.md", storedNoteText({ source: LEGACY, name: "Контроль" }));
+    const controlId = "mem_01M9GDD11C4H976P6ZR942YMD3";
+    repo.files.set(`notes/control--${controlId}.md`, storedNoteText({ source: LEGACY, name: "Контроль" }).replace(NOTE_ID, controlId));
     const edited = (await repo.access(PATH).read() as { sha: string }).sha;
     expect(await handleIntakeToolCall({ action: "review", source: MEMORY, note_id: NOTE_ID }, tool)).toEqual({ kind: "ok", payload: {
       success: true, outcome: "ok", note_id: NOTE_ID, sha: edited, version: 2, legacy: false, kind: "derived", under_review: true,
@@ -662,6 +663,11 @@ describe("handleIntakeToolCall: memory_note test path (WP-589 F29, I-48)", () =>
     expect(await handleIntakeToolCall(review, { ...tool, openFile: async () => tooLarge })).toMatchObject({ payload: { outcome: "file_too_large" } });
     repo.files.set(`notes/copy--${NOTE_ID}.md`, "x");
     expect(await handleIntakeToolCall(review, tool)).toMatchObject({ payload: { outcome: "ambiguous" } });
+    expect(await preview()).toMatchObject({ payload: { outcome: "ambiguous" } });
+    // An id-like piece earlier in the name does not hide the duplicate.
+    const names = [`a--mem_A--${NOTE_ID}.md`, `b--${NOTE_ID}.md`];
+    expect(await preview({ listFileNames: async () => names })).toMatchObject({ payload: { outcome: "ambiguous" } });
+    expect(await handleIntakeToolCall(review, { ...tool, listFileNames: async () => names })).toMatchObject({ payload: { outcome: "ambiguous" } });
     expect(await handleIntakeToolCall({ ...review, note_id: "mem_01M9GDD11C4H976P6ZR942YMD3" }, tool)).toMatchObject({ payload: { outcome: "not_found" } });
     for (let i = 0; i < 21; i++) repo.files.set(`notes/${i}.md`, "x");
     expect(await preview()).toMatchObject({ payload: { outcome: "too_many_notes" } });
