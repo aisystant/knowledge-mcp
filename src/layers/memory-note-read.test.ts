@@ -1,7 +1,13 @@
 // Direct reading of the memory note test store (WP-589 F29, I-50).
 import { describe, expect, it } from "vitest";
-import { previewStartupSection, reviewStoredNote } from "./memory-note-read.js";
+import { previewStartupSection as preview, reviewStoredNote } from "./memory-note-read.js";
 import { NOTE_ID, storedNoteText } from "../test-support/memory-note-fixtures.js";
+
+/** Fictional files whose sha is their position, so a test can accept one of them. */
+const shaOf = (index: number) => String(index).padStart(40, "0");
+const previewStartupSection = (files: string[], accepted: number[] = []) =>
+  preview(files.map((content, index) => ({ content, sha: shaOf(index) })), new Set(accepted.map(shaOf)));
+const NO_CONCLUSIONS = { notes: [], omitted: 0, identifiers_found: 0 };
 
 const LEGACY = '{ channel: "import", ref: "tsekh-1:lessons_x.md" }';
 const PLAIN = '{ channel: "platform-intake:window", ref: "intake-operation:abc", kind: "note" }';
@@ -36,22 +42,23 @@ describe("reviewStoredNote", () => {
   it.each([
     ["another note's id", storedNoteText({ source: PLAIN }).replace(NOTE_ID, "mem_01M9GDD11C4H976P6ZR942YMD3")],
     ["an unreadable source", storedNoteText({ source: "channel: import" })],
+    ["a version number below one", storedNoteText({ source: PLAIN, version: 0 })],
     ["a version 1 header", storedNoteText({ source: PLAIN }).replace("schema_version: 2", "schema_version: 1")],
   ])("does not review %s", (_case, text) => expect(reviewStoredNote(text, NOTE_ID)).toBeNull());
 });
 
 describe("previewStartupSection", () => {
   it("outputs plain and legacy hot notes as name and description only", () => {
-    const preview = previewStartupSection([
+    const result = previewStartupSection([
       storedNoteText({ source: PLAIN, name: "Обычная", description: "Контроль" }),
       storedNoteText({ source: LEGACY, name: "Старая", description: "До правила" }),
       storedNoteText({ source: PLAIN, name: "Тёплая", horizon: "warm" }),
       storedNoteText({ source: PLAIN, name: "Снятая", status: "archived" }),
       storedNoteText({ source: PLAIN, name: "Без статуса" }).replace("status: active\n", ""),
     ]);
-    expect(preview).toEqual({
+    expect(result).toEqual({
       notes: [{ name: "Обычная", description: "Контроль" }, { name: "Старая", description: "До правила" }],
-      omitted: 0, identifiers_found: 0, under_review: 0, unreadable: 0,
+      omitted: 0, identifiers_found: 0, under_review: 0, unreadable: 0, accepted_conclusions: NO_CONCLUSIONS,
     });
   });
 
@@ -62,22 +69,47 @@ describe("previewStartupSection", () => {
     ["a new-rule note without a kind", '{ channel: "c", ref: "r", session: "2026-12-11-20-x" }'],
     ["derived claiming acceptance", '{ channel: "c", ref: "r", kind: "derived", versionAccepted: "true" }'],
   ])("withholds and counts %s", (_case, source) => {
-    expect(previewStartupSection([storedNoteText({ source })])).toEqual({ notes: [], omitted: 0, identifiers_found: 0, under_review: 1, unreadable: 0 });
+    expect(previewStartupSection([storedNoteText({ source })])).toEqual({ notes: [], omitted: 0, identifiers_found: 0, under_review: 1, unreadable: 0, accepted_conclusions: NO_CONCLUSIONS });
   });
 
   it("drops a whole note whose name or description carries an internal identifier", () => {
-    const preview = previewStartupSection([
+    const result = previewStartupSection([
       storedNoteText({ source: PLAIN, name: "Решение РП-73" }),
       storedNoteText({ source: PLAIN, name: "Адрес", description: "См. toy-host:folder/inner/example.md" }),
       storedNoteText({ source: PLAIN, description: "строка\nвторая" }),
     ]);
-    expect(preview).toEqual({ notes: [], omitted: 0, identifiers_found: 2, under_review: 0, unreadable: 1 });
+    expect(result).toEqual({ notes: [], omitted: 0, identifiers_found: 2, under_review: 0, unreadable: 1, accepted_conclusions: NO_CONCLUSIONS });
   });
 
   it("counts what did not fit the budget without naming it", () => {
     const long = "д".repeat(4000);
-    const preview = previewStartupSection(["Первая", "Вторая"].map(name => storedNoteText({ source: PLAIN, name, description: long })));
-    expect(preview.notes.map(note => note.name)).toEqual(["Первая"]);
-    expect(preview.omitted).toBe(1);
+    const result = previewStartupSection(["Первая", "Вторая"].map(name => storedNoteText({ source: PLAIN, name, description: long })));
+    expect(result.notes.map(note => note.name)).toEqual(["Первая"]);
+    expect(result.omitted).toBe(1);
+  });
+
+  it("outputs a conclusion only when this exact version is accepted, the hot one also in the startup section", () => {
+    const derived = (name: string, horizon: string, status = "active") =>
+      storedNoteText({ source: '{ channel: "c", ref: "r", kind: "derived" }', name, horizon, status });
+    const files = [derived("Горячий", "hot"), derived("Тёплый", "warm"), derived("Снятый", "warm", "archived"), derived("Вывод РП-73", "hot"), derived("Ждёт", "hot")];
+    expect(previewStartupSection(files, [0, 1, 2, 3])).toEqual({
+      notes: [{ name: "Горячий", description: "Выдуманное описание" }], omitted: 0, identifiers_found: 1, under_review: 1, unreadable: 0,
+      accepted_conclusions: { omitted: 0, identifiers_found: 1, notes: ["Горячий", "Тёплый"].map(name => ({ name, description: "Выдуманное описание" })) },
+    });
+  });
+
+  it("keeps the list of accepted conclusions within the budget", () => {
+    const long = ["Первый", "Второй"].map(name => storedNoteText({
+      source: '{ channel: "c", ref: "r", kind: "derived" }', name, horizon: "warm", description: "д".repeat(4000),
+    }));
+    const { accepted_conclusions: listed } = previewStartupSection(long, [0, 1]);
+    expect(listed.notes.map(note => note.name)).toEqual(["Первый"]);
+    expect(listed.omitted).toBe(1);
+  });
+
+  it("never treats an unreadable kind as accepted", () => {
+    const unknown = storedNoteText({ source: '{ channel: "c", ref: "r", kind: "Derived" }' });
+    expect(previewStartupSection([unknown], [0])).toMatchObject({ notes: [], under_review: 1, accepted_conclusions: NO_CONCLUSIONS });
+    expect(reviewStoredNote(unknown, NOTE_ID, true)).toMatchObject({ kind: "unknown", under_review: true });
   });
 });

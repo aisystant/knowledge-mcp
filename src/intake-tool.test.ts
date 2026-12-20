@@ -4,7 +4,7 @@ import {
   type IntakeToolContext,
 } from "./intake-tool.js";
 import { createDestinationSnapshot, verifyOwner, type EnabledDestination, type VerifiedOwner } from "./layers/intake-destinations.js";
-import { INBOX, key, MemoryJournal, MemoryRepo, SOURCE, WP_INBOX } from "./test-support/intake-fakes.js";
+import { INBOX, key, MemoryAcceptances, MemoryJournal, MemoryRepo, SOURCE, WP_INBOX } from "./test-support/intake-fakes.js";
 import type { MemoryNoteTestTarget } from "./layers/memory-note-intake.js";
 import { NOTE_ID, proposalText, storedNoteText } from "./test-support/memory-note-fixtures.js";
 
@@ -26,6 +26,7 @@ const SECRET_TEXT = ["ключ ", "gh", "p_", "Ab12".repeat(9)].join("");
 function context(token = "token-1", principalAccountId = "account-1") {
   const journals = new Map<string, MemoryJournal>();
   const repo = new MemoryRepo();
+  const acceptances = new MemoryAcceptances();
   const opened: string[] = [];
   const list = { revision: 4, entries: [...ENTRIES] };
   const settings = {
@@ -56,6 +57,7 @@ function context(token = "token-1", principalAccountId = "account-1") {
       if (!journals.has(owner.accountId)) journals.set(owner.accountId, new MemoryJournal(owner.accountId));
       return journals.get(owner.accountId)!;
     },
+    openAcceptances: () => acceptances,
     openFile: async target => repo.access(target.path),
     listFileNames: async directory => [...repo.files.keys()]
       .filter(path => path.startsWith(`${directory.path}/`)).map(path => path.slice(directory.path.length + 1)),
@@ -67,7 +69,7 @@ function context(token = "token-1", principalAccountId = "account-1") {
     now: () => new Date("2026-12-13T10:00:00Z"),
     newLeaseToken: () => crypto.randomUUID(),
   };
-  return { tool, repo, journal: () => journals.get(principalAccountId), opened, settings };
+  return { tool, repo, acceptances, journal: () => journals.get(principalAccountId), opened, settings };
 }
 
 const write = (over: Record<string, unknown> = {}) =>
@@ -551,7 +553,8 @@ describe("handleIntakeToolCall: memory_note test path (WP-589 F29, I-48)", () =>
     } });
     expect(await handleIntakeToolCall({ action: "startup_preview", source: MEMORY }, tool)).toEqual({ kind: "ok", payload: {
       success: true, outcome: "ok", reading: "direct_test_stand", notes_read: 2, notes: [{ name: "Контроль", description: "Выдуманное описание" }],
-      omitted: 0, identifiers_found: 0, under_review: 1, unreadable: 0, accepted_conclusions: "not_available",
+      omitted: 0, identifiers_found: 0, under_review: 1, unreadable: 0, accepted_conclusions: { notes: [], omitted: 0, identifiers_found: 0 },
+      person_confirmation: "not_verified",
     } });
   });
 
@@ -635,5 +638,114 @@ describe("handleIntakeToolCall: memory_note test path (WP-589 F29, I-48)", () =>
     expect(await handleIntakeToolCall({ action: "undo", operation_id: "mem-op-1" }, tool))
       .toMatchObject({ payload: { outcome: "invalid_request", message: expect.stringContaining("Отмены у заметки памяти нет") } });
     expect(repo.files.has(PATH)).toBe(true);
+  });
+
+  describe("accepting a conclusion", () => {
+    const OBSERVATION = 'observation: { executor: "a", role: "b", method: "c" }';
+    const GAP = '{ status: "not_applicable", why: "вне РП" }';
+    const RESTORED = `{ channel: "c", ref: "mac:observation", kind: "derived", session: "2026-12-11-20-x", ${OBSERVATION}, context_gaps: { wp: ${GAP} } }`;
+    const UNKNOWN = RESTORED.replace("not_applicable", "unknown");
+    const accept = (sha: string, over: Record<string, unknown> = {}) =>
+      ({ action: "accept", operation_id: "acc-1", source: MEMORY, note_id: NOTE_ID, expected_version: sha, ...over });
+
+    async function stored(source = RESTORED, text: Partial<Parameters<typeof storedNoteText>[0]> = {}) {
+      const setup = await enabled();
+      const put = async (content: string) => {
+        setup.repo.files.set(PATH, content);
+        return (await setup.repo.access(PATH).read() as { sha: string }).sha;
+      };
+      const call = (args: Record<string, unknown>) => handleIntakeToolCall(args, setup.tool);
+      return { ...setup, put, call, sha: await put(storedNoteText({ source, ...text })) };
+    }
+
+    it("shows the text first, accepts on the second step and outputs the conclusion until the next edit", async () => {
+      const { call, put, sha, tool, repo, acceptances } = await stored();
+      expect(await call({ action: "startup_preview", source: MEMORY })).toMatchObject({ payload: { notes: [], under_review: 1 } });
+      expect(await call(accept(sha))).toEqual({ kind: "ok", payload: {
+        success: false, outcome: "confirmation_required", operation_id: "acc-1", note_id: NOTE_ID, version: 1, sha, provenance_codes: [], stored_evidence: "present",
+        note_text: repo.files.get(PATH),
+        message: expect.stringContaining("confirm_accept"),
+      } });
+      expect(await call({ action: "review", source: MEMORY, note_id: NOTE_ID })).toMatchObject({ payload: { under_review: true } });
+
+      tool.clientRoute = "window";
+      expect(await call(accept(sha, { action: "confirm_accept" }))).toMatchObject({ payload: { success: true, outcome: "accepted", sha, person_confirmation: "not_verified" } });
+      expect([...acceptances.rows.values()]).toMatchObject([{ fileSha: sha, noteVersion: 1, route: "window" }]);
+      expect(await call({ action: "review", source: MEMORY, note_id: NOTE_ID })).toMatchObject({ payload: { kind: "derived", under_review: false } });
+      const shown = { name: "Выдуманная заметка", description: "Выдуманное описание" };
+      expect(await call({ action: "startup_preview", source: MEMORY })).toMatchObject({
+        payload: { notes: [shown], under_review: 0, accepted_conclusions: { notes: [shown], identifiers_found: 0 } },
+      });
+      expect(await call(accept(sha, { action: "confirm_accept" }))).toMatchObject({ payload: { success: true, outcome: "already_accepted" } });
+      expect(repo.puts).toBe(0);
+
+      await put(storedNoteText({ source: RESTORED, version: 2, description: "Правка" }));
+      expect(await call({ action: "startup_preview", source: MEMORY })).toMatchObject({
+        payload: { notes: [], under_review: 1, accepted_conclusions: { notes: [] } },
+      });
+    });
+
+    it("accepts only what was shown: no first step, another version, another note or a late confirmation", async () => {
+      const { call, put, sha, tool, acceptances } = await stored();
+      const confirm = (over: Record<string, unknown> = {}) => call(accept(sha, { action: "confirm_accept", ...over }));
+      expect(await confirm()).toMatchObject({ payload: { outcome: "confirmation_missing" } });
+      await call(accept(sha));
+      tool.now = () => new Date("2026-12-14T10:00:01Z");
+      expect(await confirm()).toMatchObject({ payload: { outcome: "retry_window_expired" } });
+      tool.now = () => new Date("2026-12-13T11:00:00Z");
+      const edited = await put(storedNoteText({ source: RESTORED, version: 2 }));
+      expect(await confirm()).toMatchObject({ payload: { outcome: "version_conflict" } });
+      expect(await confirm({ expected_version: edited })).toMatchObject({ payload: { outcome: "operation_conflict" } });
+      expect([...acceptances.rows.values()].filter(row => row.acceptedAt)).toEqual([]);
+    });
+
+    it.each([
+      ["an unknown context", UNKNOWN, {}, "provenance_incomplete"],
+      ["no evidence address", RESTORED.replace('ref: "mac:observation", ', ""), {}, "provenance_incomplete"],
+      ["the note's own operation in place of the evidence", RESTORED.replace("mac:observation", "intake-operation:abc"), {}, "provenance_incomplete"],
+      ["a plain note", RESTORED.replace("derived", "note"), {}, "not_a_conclusion"],
+      ["a note from before the rule", LEGACY, {}, "not_a_conclusion"],
+      ["a secret added past the intake screen", RESTORED, { description: SECRET_TEXT }, "quarantine"],
+      ["a text too long to show in full", RESTORED, { description: "д".repeat(8000) }, "too_large"],
+    ])("refuses %s on both steps and shows no text", async (_case, source, text, outcome) => {
+      const { call, sha, acceptances } = await stored(source, text);
+      for (const action of ["accept", "confirm_accept"]) {
+        const answer = await call(accept(sha, { action }));
+        expect(answer).toMatchObject({ payload: { success: false, outcome } });
+        expect((answer as { payload: object }).payload).not.toHaveProperty("note_text");
+      }
+      expect(acceptances.rows.size).toBe(0);
+    });
+
+    it("accepts a conclusion whose observation is described at the evidence address, with the reminder shown", async () => {
+      const { call, sha } = await stored(RESTORED.replace(`${OBSERVATION}, `, ""));
+      expect(await call(accept(sha))).toMatchObject({
+        payload: { outcome: "confirmation_required", provenance_codes: ["PROV_DERIVED_OBSERVATION_BY_REF"] },
+      });
+    });
+
+    it("keeps a conclusion written from a window under review until the owner restores its context in the store", async () => {
+      const { call, tool, repo, put } = await stored();
+      repo.files.delete(PATH);
+      const derived = memory({ text: proposalText({ header: DERIVED }) });
+      await handleIntakeToolCall(derived, tool);
+      await handleIntakeToolCall({ ...derived, action: "confirm" }, tool);
+      const written = repo.files.get(PATH)!;
+      expect(await call(accept(await put(written)))).toMatchObject({
+        payload: { outcome: "provenance_incomplete", provenance_codes: ["PROV_DERIVED_UNKNOWN_CONTEXT"], stored_evidence: "present" },
+      });
+      const sha = await put(written.replaceAll('status: "unknown"', 'status: "not_applicable"'));
+      expect(await call(accept(sha))).toMatchObject({ payload: { outcome: "confirmation_required" } });
+      expect(await call(accept(sha, { action: "confirm_accept" }))).toMatchObject({ payload: { outcome: "accepted" } });
+    });
+
+    it("needs the shown version and the same gate as the other actions on stored notes", async () => {
+      const { call, sha, tool, acceptances } = await stored();
+      expect(await call(accept(sha, { expected_version: undefined }))).toMatchObject({ kind: "invalid" });
+      expect(await call(accept(sha, { operation_id: undefined }))).toMatchObject({ kind: "invalid" });
+      expect(await call(accept(sha, { source: "tester/PD-memory" }))).toMatchObject({ payload: { outcome: "kind_not_available" } });
+      expect(await handleIntakeToolCall(accept(sha), { ...tool, authorizeWrite: async () => ({ code: -32003 }) })).toMatchObject({ kind: "denied" });
+      expect(acceptances.rows.size).toBe(0);
+    });
   });
 });
