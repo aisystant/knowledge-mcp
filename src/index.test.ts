@@ -501,6 +501,20 @@ describe("compact search response", () => {
     expect(decoded[0].content).toContain("use get_document");
     expect(decoded[0].parent_content).toContain("use get_document");
   });
+
+  it("adds a degradation block after the untouched result array, within the byte budget", () => {
+    const hits = Array.from({ length: 20 }, (_, index) => ({
+      id: index + 1, filename: `doc-${index}.md`, source: "FPF", source_type: "pack",
+      score: 0.8, github_url: null, content: "Ф".repeat(50_000),
+    }));
+    const response = buildSearchToolResponse(7, Object.assign(hits, { degradation: "dependency_timeout" as const }));
+    const { content } = response.result as { content: Array<{ text: string }> };
+
+    expect(new TextEncoder().encode(JSON.stringify(response)).length).toBeLessThanOrEqual(SEARCH_TOOL_RESPONSE_BUDGET_BYTES);
+    expect(content).toHaveLength(2);
+    expect(JSON.parse(content[0].text)).toHaveLength(20);
+    expect(JSON.parse(content[1].text)).toMatchObject({ type: "search_degraded", reason: "dependency_timeout" });
+  });
 });
 
 // --- resolveGithubUrl ---
@@ -1722,7 +1736,8 @@ describe("searchDocuments embedding resilience", () => {
     );
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(results).toEqual([{
+    expect(results.degradation).toBe("dependency_unavailable");
+    expect([...results]).toEqual([{
       ...keywordRow,
       github_url: "https://github.com/MimEcoSys/docs/blob/main/personal/1-1-self-development/00-intro/01-about-the-study-guide.md",
     }]);
@@ -1963,6 +1978,7 @@ describe("searchDocuments embedding resilience", () => {
       "как устроены системные уровни"
     );
 
+    expect(results.degradation).toBe("dependency_timeout");
     expect(results.map((r) => r.filename)).toEqual(["keyword-result.md"]);
     expect(JSON.parse(warnSpy.mock.calls[1][0] as string)).toEqual({
       event: "knowledge_search_vector_scan_timeout",
@@ -2003,6 +2019,32 @@ describe("searchDocuments embedding resilience", () => {
     expect(result).toMatchObject({ isError: true, error_code: "upstream" });
     expect(JSON.parse(result.content[0].text)).toMatchObject({ ...expected, retryable: true });
   });
+
+  it.each([["0.450", "vector"], ["0.8", "keyword"]])(
+    "entity-code query with a keyword score of %s is answered by the %s path",
+    async (score, path) => {
+      globalThis.fetch = vi.fn().mockResolvedValue(mockEmbeddingResponse([0.1, 0.2, 0.3]));
+      const row = (filename: string, value: unknown) => ({
+        id: 1, filename, content: "Текст", source: "docs-courses", source_type: "course", score: value,
+      });
+      mockWithUserContextImpl = (fn) => {
+        const sql = (strings: TemplateStringsArray) => {
+          const text = strings.join("?");
+          if (text.includes("embedding <=>")) return Promise.resolve([row("vector.md", 0.93)]);
+          return Promise.resolve(text.includes("candidates") ? [row("keyword.md", score)] : []);
+        };
+        (sql as any).unsafe = (value: string) => value;
+        return fn(sql as any);
+      };
+
+      const results = await searchDocuments(
+        { KNOWLEDGE_DATABASE_URL: "postgres://knowledge", HEALTH_DATABASE_URL: "postgres://health", OPENROUTER_API_KEY: "api-key" },
+        "DP.ROLE.999 роль агента и метод"
+      );
+
+      expect(results.map((hit) => hit.filename)).toEqual([`${path}.md`]);
+    },
+  );
 
   it("does not turn a statement timeout into a fallback while the flag is off", async () => {
     globalThis.fetch = vi.fn().mockResolvedValue(mockEmbeddingResponse([0.1, 0.2, 0.3]));
