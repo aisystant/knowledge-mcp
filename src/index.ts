@@ -1802,16 +1802,17 @@ async function readPatternSection(id: string | number, env: Env, args: Record<st
   if (args.cursor !== undefined && !cursor) {
     return patternReadError(id, "validation", { error: "invalid_cursor", pattern_id: patternId, message: "cursor must be a next_cursor returned by a previous pattern_id read; to start, omit cursor." });
   }
-  if (cursor && (cursor.patternId !== patternId || (filename && filename !== cursor.filename))) {
-    return patternReadError(id, "validation", { error: "cursor_mismatch", pattern_id: patternId, message: "next_cursor belongs to another pattern_id or filename; pass the same pattern_id (and filename) it was issued for." });
+  if (cursor && (cursor.patternId !== patternId || (filename && filename !== cursor.filename) || (source && cursor.source && source !== cursor.source))) {
+    return patternReadError(id, "validation", { error: "cursor_mismatch", pattern_id: patternId, message: "next_cursor belongs to another pattern_id, source or filename; pass the same arguments it was issued for." });
   }
+  const effectiveSource = cursor?.source ?? source;
 
-  const rows = await findPatternSections(env, patternId, source, cursor?.filename ?? filename, cursor === null, userId);
+  const rows = await findPatternSections(env, patternId, effectiveSource, cursor?.filename ?? filename, cursor === null, userId);
   if (cursor && (rows.length !== 1 || rows[0].revision !== cursor.revision)) {
     return revisionChanged(id, patternId, cursor.filename);
   }
   if (rows.length === 0) {
-    const nearest = nearestPatternIds(patternId, await listPatternIds(env, source, userId));
+    const nearest = nearestPatternIds(patternId, await listPatternIds(env, effectiveSource, userId));
     const caseOnly = nearest[0]?.toLowerCase() === patternId.toLowerCase() ? ` Ids are case-sensitive: did you mean ${nearest[0]}?` : "";
     return patternReadError(id, "not_found", { error: "pattern_not_found", pattern_id: patternId, ...(source ? { source } : {}), ...(filename ? { filename } : {}), nearest, message: nearest.length ? `No pattern ${patternId}.${caseOnly} Closest ids: ${nearest.join(", ")}.` : `No pattern ${patternId} in the requested platform sources.` });
   }
@@ -1833,7 +1834,7 @@ async function readPatternSection(id: string | number, env: Env, args: Record<st
     return patternReadError(id, "validation", { error: "invalid_cursor", pattern_id: patternId, message: "cursor does not point at a page boundary of this pattern; start again without cursor." });
   }
   const page = patternPage(row.section, offset);
-  const nextCursor = page.nextOffset === null ? null : encodePatternCursor({ patternId, filename: row.filename, revision: row.revision, offset: page.nextOffset });
+  const nextCursor = page.nextOffset === null ? null : encodePatternCursor({ patternId, source: row.source, filename: row.filename, revision: row.revision, offset: page.nextOffset });
   console.log(JSON.stringify({ event: "pattern_section_read", status: "ok", pattern_id: patternId, source: row.source, offset, complete: nextCursor === null }));
   return {
     jsonrpc: "2.0",

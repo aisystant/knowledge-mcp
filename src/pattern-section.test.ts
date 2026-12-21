@@ -130,6 +130,11 @@ describe("pattern cursor", () => {
     expect(decodePatternCursor(encodePatternCursor(cursor))).toEqual(cursor);
   });
 
+  it("round-trips the source when one is present", () => {
+    const sourced = { ...cursor, source: "source-a" };
+    expect(decodePatternCursor(encodePatternCursor(sourced))).toEqual(sourced);
+  });
+
   it("round-trips a non-ASCII filename", () => {
     const named = { ...cursor, filename: "DPFs/Метод.md" };
     expect(decodePatternCursor(encodePatternCursor(named))).toEqual(named);

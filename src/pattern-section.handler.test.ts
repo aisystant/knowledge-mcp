@@ -108,6 +108,17 @@ describe("get_document(pattern_id) answers", () => {
     expect(stale.body.error).toBe("revision_changed");
   });
 
+  it("keeps the selected source when the next page supplies only the cursor", async () => {
+    const long = section("U.System", Array.from({ length: 30 }, (_, i) => `${i} ${"x".repeat(3000)}`).join("\n\n"));
+    queued = [[{ source: "PACK-ecosystem", filename: "shared.md", revision: "rev1", occurrences: 1, section: long }]];
+    const first = (await getDocument({ pattern_id: "U.System", source: "PACK-ecosystem" })).body;
+    queued = [[{ source: "PACK-ecosystem", filename: "shared.md", revision: "rev1", occurrences: 1, section: long }]];
+    const second = await getDocument({ pattern_id: "U.System", cursor: first.next_cursor });
+    expect(second.isError).toBe(false);
+    expect(second.body.source).toBe("PACK-ecosystem");
+    expect(queries.at(-1)).toContain("PACK-ecosystem");
+  });
+
   it("refuses a well-formed cursor whose offset is not a page boundary", async () => {
     const long = section("E.10", Array.from({ length: 30 }, (_, i) => `${i} ${"x".repeat(3000)}`).join("\n\n"));
     queued = [[{ source: "FPF", filename: "FPF-Spec.md", revision: "rev1", occurrences: 1, section: long }]];
