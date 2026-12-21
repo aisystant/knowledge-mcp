@@ -4045,11 +4045,11 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
                 openJournal: owner => createPgIntakeJournal(env, owner, intakePool),
                 openAcceptances: owner => createPgAcceptanceStore(env, owner, intakePool),
                 openFile: intakeOpenFile,
-                listFileNames: async directory => {
+                listFileNames: async (directory, branch) => {
                   const access = await intakeOpenFile(directory);
                   if (!access) return null;
                   try {
-                    return await access.listFileNames();
+                    return await access.listFileNames(branch);
                   } finally {
                     await access.release();
                   }
