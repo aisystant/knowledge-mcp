@@ -13,7 +13,7 @@ import {
   isPageBoundary,
   NEXT_CHUNK_REGEX,
   PATTERN_PAGE_CHARS,
-} from "./fpf-pattern.js";
+} from "./pattern-section.js";
 
 describe("normalizePatternId", () => {
   it("keeps plain, nested, DPF and reference ids", () => {
@@ -128,6 +128,11 @@ describe("pattern cursor", () => {
 
   it("round-trips", () => {
     expect(decodePatternCursor(encodePatternCursor(cursor))).toEqual(cursor);
+  });
+
+  it("round-trips the source when one is present", () => {
+    const sourced = { ...cursor, source: "source-a" };
+    expect(decodePatternCursor(encodePatternCursor(sourced))).toEqual(sourced);
   });
 
   it("round-trips a non-ASCII filename", () => {

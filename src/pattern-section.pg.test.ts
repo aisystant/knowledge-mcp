@@ -19,7 +19,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import worker, { handleMcpRequest } from "./index.js";
 import type { Env } from "./index.js";
-import { PATTERN_PAGE_CHARS, endsInsideFence } from "./fpf-pattern.js";
+import { PATTERN_PAGE_CHARS, endsInsideFence } from "./pattern-section.js";
 
 const PG_URL = process.env.FPF_PATTERN_PG_URL;
 const FPF_DIR = process.env.FPF_PATTERN_DIR;

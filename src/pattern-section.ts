@@ -1,9 +1,8 @@
 /**
- * WP-608 F35 (K1): read one FPF pattern by its id from the whole-file rows of the FPF source.
+ * Read one identified section from whole-file rows of any platform source.
  *
- * A pattern is the text under a level-2 heading `## <ID> - <title>` (some headings use an em or
- * en dash instead of the hyphen) up to the next level-2 heading. The FPF source also carries the
- * DPF files, so the same lookup serves DPF patterns. The id is matched exactly after
+ * A section is the text under a level-2 heading `## <ID> - <title>` (some headings use an em or
+ * en dash instead of the hyphen) up to the next level-2 heading. The id is matched exactly after
  * normalization: `A.1` never returns `A.1.1` or `A.10`, because the heading must continue with
  * a space and a dash right after the id.
  *
@@ -13,7 +12,6 @@
  * versions.
  */
 
-export const FPF_PATTERN_SOURCE = "FPF";
 export const PATTERN_PAGE_CHARS = 40_000;
 export const NEAREST_PATTERN_LIMIT = 5;
 const CURSOR_VERSION = 1;
@@ -133,6 +131,7 @@ export interface PatternCursor {
   filename: string;
   revision: string;
   offset: number;
+  source?: string;
 }
 
 function toBase64Url(value: string): string {
@@ -150,7 +149,7 @@ function fromBase64Url(value: string): string {
 }
 
 export function encodePatternCursor(cursor: PatternCursor): string {
-  return toBase64Url(JSON.stringify({ v: CURSOR_VERSION, p: cursor.patternId, f: cursor.filename, r: cursor.revision, o: cursor.offset }));
+  return toBase64Url(JSON.stringify({ v: CURSOR_VERSION, p: cursor.patternId, f: cursor.filename, r: cursor.revision, o: cursor.offset, ...(cursor.source ? { s: cursor.source } : {}) }));
 }
 
 /** Null for anything that is not a cursor this module issued (wrong version, shape or types). */
@@ -163,11 +162,11 @@ export function decodePatternCursor(raw: unknown): PatternCursor | null {
     return null;
   }
   if (!parsed || typeof parsed !== "object") return null;
-  const { v, p, f, r, o } = parsed as Record<string, unknown>;
+  const { v, p, f, r, o, s } = parsed as Record<string, unknown>;
   if (v !== CURSOR_VERSION || typeof p !== "string" || typeof f !== "string" || typeof r !== "string") return null;
   if (typeof o !== "number" || !Number.isSafeInteger(o) || o <= 0) return null;
-  if (normalizePatternId(p) !== p || !f || !r) return null;
-  return { patternId: p, filename: f, revision: r, offset: o };
+  if (normalizePatternId(p) !== p || !f || !r || (s !== undefined && (typeof s !== "string" || !s))) return null;
+  return { patternId: p, filename: f, revision: r, offset: o, ...(typeof s === "string" ? { source: s } : {}) };
 }
 
 /** Up to `limit` known ids closest to an unknown one: a case-insensitive match first, then ids
