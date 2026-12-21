@@ -11,7 +11,7 @@
 // - A note written before the provenance rule keeps the old order (format v2): it is output as a
 //   plain note. A note written under the rule with an unreadable kind is treated as under review.
 
-import { headerValues, isMemoryNoteId, noteIdOfFileName, rawHeaderLine, splitHeader, storedHorizon, storedStatus, stringField } from "./memory-note-intake.js";
+import { headerValues, isMemoryNoteId, noteIdOfFileName, rawHeaderLine, splitHeader, storedHorizon, storedStamp, storedStatus, stringField } from "./memory-note-intake.js";
 import { checkMemorySource, InvalidMemorySource, isLegacyMemorySource, parseMemorySource, type MemorySource } from "./memory-provenance.js";
 import { buildExternalMemorySection, findMemoryIdentifiers, type MemoryWindowNote } from "./memory-window.js";
 
@@ -39,7 +39,7 @@ function readStoredNote(markdown: string): StoredNote | null {
   const status = storedStatus(values.status);
   const sourceLine = rawHeaderLine(parts.header, "source");
   if (!isMemoryNoteId(id) || !Number.isSafeInteger(version) || (version as number) < 1 || typeof name !== "string" || typeof description !== "string" ||
-      horizon === null || status === null || !sourceLine) return null;
+      horizon === null || status === null || !sourceLine || !storedStamp(parts.header, values)) return null;
   try {
     return { id, version: version as number, name, description, horizon, status, source: parseMemorySource(sourceLine) };
   } catch (error) {
