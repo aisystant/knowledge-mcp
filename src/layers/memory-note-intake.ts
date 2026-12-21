@@ -146,7 +146,8 @@ function isAuthorLine(line: string): boolean {
   const document = parseDocument(line, { uniqueKeys: true });
   if (document.errors.length || document.warnings.length || !isMap(document.contents)) return false;
   const { agent, host } = document.toJS() as Record<string, unknown>;
-  return typeof agent === "string" && agent.trim().length > 0 && typeof host === "string" && host.trim().length > 0;
+  // One-line values only: an escaped line break or control character is not an agent's name.
+  return stringField(agent) !== null && stringField(host) !== null;
 }
 
 /**

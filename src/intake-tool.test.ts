@@ -4,13 +4,14 @@ import {
   type IntakeToolContext,
 } from "./intake-tool.js";
 import { createDestinationSnapshot, verifyOwner, type EnabledDestination, type VerifiedOwner } from "./layers/intake-destinations.js";
-import { INBOX, key, MemoryJournal, MemoryRepo, SOURCE, WP_INBOX } from "./test-support/intake-fakes.js";
+import { blobSha, INBOX, key, MemoryJournal, MemoryRepo, SOURCE, WP_INBOX } from "./test-support/intake-fakes.js";
 import type { MemoryNoteTestTarget } from "./layers/memory-note-intake.js";
 import { NOTE_ID, proposalText, storedNoteText } from "./test-support/memory-note-fixtures.js";
 
 /** The commit a fake listing was taken at; every read of that reading must ask for it. */
 const LISTED_AT = "c".repeat(40);
-const listed = (names: string[]) => ({ commit: LISTED_AT, names });
+/** A fake listing of names; the sha is a placeholder for names that are never read. */
+const listed = (names: string[]) => ({ commit: LISTED_AT, entries: names.map(name => ({ name, link: false, sha: "e".repeat(40) })) });
 
 vi.mock("./auth.js", async importOriginal => ({
   ...(await importOriginal<typeof import("./auth.js")>()),
@@ -61,8 +62,12 @@ function context(token = "token-1", principalAccountId = "account-1") {
       return journals.get(owner.accountId)!;
     },
     openFile: async target => repo.access(target.path),
-    listFileNames: async directory => listed([...repo.files.keys()]
-      .filter(path => path.startsWith(`${directory.path}/`)).map(path => path.slice(directory.path.length + 1))),
+    // The repository's own listing: every file with the sha a read returns for it.
+    listFileNames: async directory => ({
+      commit: LISTED_AT,
+      entries: await Promise.all([...repo.files.entries()].filter(([path]) => path.startsWith(`${directory.path}/`))
+        .map(async ([path, content]) => ({ name: path.slice(directory.path.length + 1), link: false, sha: await blobSha(content) }))),
+    }),
     authorizeWrite: async () => null,
     memoryNoteTargets: [] as MemoryNoteTestTarget[],
     gatewayRequestId: "gw-1",
@@ -664,6 +669,38 @@ describe("handleIntakeToolCall: memory_note test path (WP-589 F29, I-48)", () =>
     await handleIntakeToolCall({ action: "startup_preview", source: MEMORY }, { ...tool, openFile });
     expect(refs.length).toBeGreaterThanOrEqual(2);
     expect(refs.every(ref => ref === LISTED_AT)).toBe(true);
+  });
+
+  it("lists the notes on the branch the target check accepted", async () => {
+    const { tool } = await enabled();
+    const list = vi.spyOn(tool, "listFileNames");
+    await handleIntakeToolCall({ action: "startup_preview", source: MEMORY }, tool);
+    await handleIntakeToolCall({ action: "review", source: MEMORY, note_id: NOTE_ID }, tool);
+    expect(list.mock.calls.map(call => call[1])).toEqual([TARGET.branch, TARGET.branch]);
+  });
+
+  it("refuses a review and a preview when a note file is a link, naming it by note id and never by file name", async () => {
+    const { tool, repo } = await enabled();
+    repo.files.set(PATH, storedNoteText({ source: '{ channel: "c", ref: "r" }' }));
+    const withLink = { ...tool, listFileNames: async () => ({ commit: LISTED_AT, entries: [
+      { name: `РП-73-ссылка--${NOTE_ID}.md`, link: true, sha: "f".repeat(40) },
+      { name: "без-id.md", link: true, sha: "f".repeat(40) },
+    ] }) };
+    const answers = [
+      await handleIntakeToolCall({ action: "startup_preview", source: MEMORY }, withLink),
+      await handleIntakeToolCall({ action: "review", source: MEMORY, note_id: NOTE_ID }, withLink),
+    ];
+    for (const answer of answers) expect(answer).toMatchObject({ payload: { success: false, outcome: "link_in_notes", links: 2, note_ids: [NOTE_ID] } });
+    expect(JSON.stringify(answers)).not.toMatch(/РП-73|ссылка--|без-id/);
+  });
+
+  it("refuses a file whose read at the listed commit is not the blob the listing recorded", async () => {
+    const { tool, repo } = await enabled();
+    repo.files.set(PATH, storedNoteText({ source: '{ channel: "c", ref: "r" }' }));
+    const name = PATH.slice("notes/".length);
+    const stale = { ...tool, listFileNames: async () => ({ commit: LISTED_AT, entries: [{ name, link: false, sha: "0".repeat(40) }] }) };
+    expect(await handleIntakeToolCall({ action: "startup_preview", source: MEMORY }, stale)).toMatchObject({ payload: { outcome: "github_unavailable" } });
+    expect(await handleIntakeToolCall({ action: "review", source: MEMORY, note_id: NOTE_ID }, stale)).toMatchObject({ payload: { outcome: "github_unavailable" } });
   });
 
   it("refuses a partial preview: an unlisted, oversized or unread store is not shown as an empty one", async () => {

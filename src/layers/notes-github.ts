@@ -2,7 +2,7 @@
 // Same token path as personal_write: the aisystant-knowledge installation token narrowed to
 // one repository, or a team lease for "owner/repo" sources (repositoryToken).
 
-import { githubBranchApiUrl, githubCommitsApiUrl, githubContentsApiUrl, resolveSourcePath } from "../repository-path.js";
+import { encodeGitHubContentsPath, githubBranchApiUrl, githubCommitsApiUrl, githubContentsApiUrl, resolveSourcePath } from "../repository-path.js";
 import type { NoteCommitScan, NoteFileAccess, NoteFileRead, NotePutResult, NoteTargetRef } from "./notes.js";
 
 /** File access plus the repository's default branch, used by the readiness check.
@@ -10,16 +10,26 @@ import type { NoteCommitScan, NoteFileAccess, NoteFileRead, NotePutResult, NoteT
 export interface NoteRepositoryAccess extends NoteFileAccess {
   defaultBranch(): Promise<string | null>;
   /**
-   * Names of the files directly in the target directory at the default branch's current commit,
-   * with that commit, so the files are read from the same snapshot; null when it cannot be listed in full.
+   * The entries directly in the target directory at the current commit of `branch` (the branch the
+   * caller has checked), with that commit, so the files are read from the same snapshot; null when
+   * it cannot be listed in full.
    */
-  listFileNames(): Promise<DirectorySnapshot | null>;
+  listFileNames(branch: string): Promise<DirectorySnapshot | null>;
+}
+
+/** A file or a link directly in the directory, as the commit's tree records it. */
+export interface DirectoryEntry {
+  name: string;
+  /** Git mode 120000: a link, whatever the contents API would answer for it. */
+  link: boolean;
+  /** The blob sha in that commit; a read at the commit returns this sha for a regular file. */
+  sha: string;
 }
 
 export interface DirectorySnapshot {
   /** The commit the list was taken at; pass it to read(). */
   commit: string;
-  names: string[];
+  entries: DirectoryEntry[];
 }
 import { getInstallationToken, type PersonalEnv, type UserContext } from "./personal.js";
 import { repositoryToken } from "./team-github.js";
@@ -27,8 +37,6 @@ import { repositoryToken } from "./team-github.js";
 const GITHUB_TIMEOUT_MS = 15_000;
 const COMMIT_PAGE_SIZE = 100;
 const COMMIT_MAX_PAGES = 5;
-/** The contents API returns at most this many directory entries, without saying that it cut the list. */
-const DIRECTORY_MAX_ENTRIES = 1000;
 const COMMIT_SINCE_MARGIN_MS = 10 * 60 * 1000;
 const GIT_BLOB_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 
@@ -74,29 +82,33 @@ export async function classifyNotePut(response: Response): Promise<NotePutResult
   return { kind: "unknown" };
 }
 
-/** Every entry type the contents API documents for a directory. */
-const DIRECTORY_ENTRY_TYPES: ReadonlySet<unknown> = new Set(["file", "dir", "symlink", "submodule"]);
-
-function isDirectoryEntry(entry: unknown): entry is { type: string; name: string } {
-  if (typeof entry !== "object" || entry === null) return false;
-  const { type, name } = entry as Record<string, unknown>;
-  return DIRECTORY_ENTRY_TYPES.has(type) && typeof name === "string" && name.trim().length > 0 && !name.includes("/") && name !== "." && name !== "..";
-}
+/** Git modes of a directory entry: a regular file, a link, and entries that are not files (directory, submodule). */
+const FILE_MODES: ReadonlySet<unknown> = new Set(["100644", "100755"]);
+const LINK_MODE = "120000";
+const NOT_FILE_MODES: ReadonlySet<unknown> = new Set(["040000", "160000"]);
 
 /**
- * File names of a GitHub contents answer for a directory; null when the list is not certainly complete.
- * GitHub lists a link to a file as a file, but a link to a directory or a broken link as "symlink":
- * such a name is kept too, its read is refused, and the caller refuses the whole reading instead of
- * quietly skipping a name.
+ * Files and links of a git tree answer for one directory; null when the list is not certainly complete.
+ * The tree records the real type: GitHub's contents API answers for a link to a file as for a file,
+ * so the type is taken from here and never from a read. Directories and submodules are not notes.
  */
-export async function directoryFileNames(response: Response): Promise<string[] | null> {
+export async function treeEntries(response: Response): Promise<DirectoryEntry[] | null> {
   // 404 is also GitHub's answer without access, so a missing directory is never read as an empty one.
   if (!response.ok) return null;
-  const entries: unknown = await response.json();
-  if (!Array.isArray(entries) || entries.length >= DIRECTORY_MAX_ENTRIES) return null;
-  // A dropped malformed entry could be a note, and the caller would take a partial reading for a full one.
-  if (!entries.every(isDirectoryEntry)) return null;
-  return entries.filter(entry => entry.type === "file" || entry.type === "symlink").map(entry => entry.name);
+  const body = await response.json() as { tree?: unknown; truncated?: unknown };
+  if (body.truncated !== false || !Array.isArray(body.tree)) return null;
+  const entries: DirectoryEntry[] = [];
+  for (const item of body.tree as unknown[]) {
+    if (typeof item !== "object" || item === null) return null;
+    const { path: name, mode, sha } = item as Record<string, unknown>;
+    // A dropped malformed entry could be a note, and the caller would take a partial reading for a full one.
+    if (typeof name !== "string" || name.trim().length === 0 || name.includes("/") || name === "." || name === "..") return null;
+    if (typeof sha !== "string" || !GIT_BLOB_SHA.test(sha)) return null;
+    if (NOT_FILE_MODES.has(mode)) continue;
+    if (!FILE_MODES.has(mode) && mode !== LINK_MODE) return null;
+    entries.push({ name, link: mode === LINK_MODE, sha: sha.toLowerCase() });
+  }
+  return entries;
 }
 
 /**
@@ -222,20 +234,16 @@ export function createNoteFileAccessFactory(
         }
       },
 
-      async listFileNames(): Promise<DirectorySnapshot | null> {
+      async listFileNames(branch: string): Promise<DirectorySnapshot | null> {
         try {
-          const repository = await githubFetch(repositoryUrl, { headers, redirect: "manual", signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS) });
-          if (!repository.ok) return null;
-          const { default_branch: branch } = await repository.json() as { default_branch?: unknown };
-          if (typeof branch !== "string" || branch.length === 0) return null;
           const head = await githubFetch(githubBranchApiUrl(userSource.githubOwner, userSource.githubRepo, branch),
             { headers, redirect: "manual", signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS) });
           if (!head.ok) return null;
           const commit = ((await head.json()) as { commit?: { sha?: unknown } }).commit?.sha;
           if (typeof commit !== "string" || !GIT_BLOB_SHA.test(commit)) return null;
-          const names = await directoryFileNames(await githubFetch(atRef(contentsUrl, commit),
+          const entries = await treeEntries(await githubFetch(`${repositoryUrl}/git/trees/${commit}:${encodeGitHubContentsPath(fullPath)}`,
             { headers, redirect: "manual", signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS) }));
-          return names ? { commit, names } : null;
+          return entries ? { commit, entries } : null;
         } catch {
           return null;
         }

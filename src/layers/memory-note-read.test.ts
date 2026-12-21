@@ -56,6 +56,8 @@ describe("previewStartupSection", () => {
     ["an author without a host", /^author: .*$/m, 'author: { agent: "test-window" }'],
     ["an author in braces over two lines", /^author: .*$/m, "author: { agent: test-window,\n  host: platform }"],
     ["an author whose braces open the next line", /^author: .*$/m, "author: {\n  agent: test-window, host: platform }"],
+    ["an author whose agent holds a line break", /^author: .*$/m, 'author: { agent: "test\\nwindow", host: platform }'],
+    ["an author whose host holds a control character", /^author: .*$/m, 'author: { agent: test-window, host: "plat\\u0007form" }'],
   ])("counts a hot note with %s as unreadable instead of showing or silently skipping it", (_case, valid, broken) => {
     const text = storedNoteText({ source: PLAIN });
     expect(text).toMatch(valid);

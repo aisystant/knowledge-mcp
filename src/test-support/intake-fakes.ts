@@ -104,7 +104,7 @@ export class MemoryJournal implements IntakeJournal {
 }
 
 /** The version a read and a write of the same content agree on, as GitHub does. */
-async function blobSha(content: string): Promise<string> {
+export async function blobSha(content: string): Promise<string> {
   return (await sha256Hex(content)).slice(0, 40);
 }
 
