@@ -81,6 +81,7 @@ export const PRIVATE_TOOL_NAMES: ReadonlySet<string> = new Set([
   // WP-602 F18: proof that a plan file is a current snapshot on the default branch
   // (personal_plan_snapshot), checked by the gateway before it records week_plan_revised. Read-only.
   "plan_snapshot",
+  "week_result_proof",
 ]);
 
 /**

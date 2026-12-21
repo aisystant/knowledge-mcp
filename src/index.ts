@@ -50,7 +50,10 @@ import { createPgIntakeJournal } from "./layers/intake-journal-store.js";
 import { createPgAcceptanceStore } from "./layers/memory-note-accept-store.js";
 import { isRequestId } from "./layers/intake-write.js";
 import { parseMemoryNoteTestTargets } from "./layers/memory-note-intake.js";
-import { resolveVectorScanConfig, applyVectorScanSettings, isStatementTimeout, VectorScanTimeoutError, type VectorScanEnv } from "./vector-scan.js";
+import {
+  resolveVectorScanConfig, retryScanConfig, applyVectorScanSettings, isStatementTimeout, VectorScanTimeoutError,
+  type VectorScanConfig, type VectorScanEnv,
+} from "./vector-scan.js";
 import { beginObservation, enqueueObservation, recordObservationFeedback, expireObservations,
   type ObservationEnv, type ObservationRuntime } from "./retrieval-observations.js";
 import {
@@ -64,7 +67,15 @@ import {
 import { reindexConceptsForFiles } from "./concept-indexer.js";
 import { resolveMode, type McpMode } from "./mode.js";
 import { isToolAllowedInMode, JwtScopeGuard, ScopeDeniedError, PRIVATE_TOOL_NAMES, DUAL_MODE_TOOL_NAMES } from "./layers/private.js";
-import { defaultPlanSnapshotDependencies, personalPlanSnapshot, PLAN_SNAPSHOT_TOOL, PLAN_SNAPSHOT_TOOL_NAME } from "./layers/plan-snapshot.js";
+import {
+  defaultPlanSnapshotDependencies,
+  personalPlanSnapshot,
+  personalWeekResultProof,
+  PLAN_SNAPSHOT_TOOL,
+  PLAN_SNAPSHOT_TOOL_NAME,
+  WEEK_RESULT_PROOF_TOOL,
+  WEEK_RESULT_PROOF_TOOL_NAME,
+} from "./layers/plan-snapshot.js";
 import { provisionBridgeScopes } from "./scope.js";
 import { verifyJwtLocally, secretsEqual, extractBearerToken } from "./auth.js";
 import { fetchGitHubApi } from "./github-api.js";
@@ -891,12 +902,26 @@ export function compactSearchResultsForResponse(
 }
 
 /** Fit the complete JSON-RPC response, not only individual fields, by UTF-8 bytes. */
+/** Keyword hits below this score hold only some of the query words (migration 040). */
+const FULL_KEYWORD_MATCH_SCORE = 0.8;
+
+/** `degradation` says why the semantic half of the search did not run. */
+export type PlatformSearchResults = SearchResult[] & { degradation?: ReadFailure["code"] };
+
+const SEARCH_DEGRADED_WARNING =
+  "Semantic search did not run; only keyword results are returned. The list may miss relevant material: say so, and retry once with two or three key words if it does not answer the question.";
+
 export function buildSearchToolResponse(
   id: string | number,
-  results: SearchResult[],
+  results: PlatformSearchResults,
   budgetBytes: number = SEARCH_TOOL_RESPONSE_BUDGET_BYTES,
   observationId?: string,
 ): McpResponse {
+  // A separate block keeps content[0] a plain JSON array for clients that parse only that block;
+  // the gateway reads any extra block as "search degraded".
+  const notice = results.degradation
+    ? [{ type: "text" as const, text: JSON.stringify({ type: "search_degraded", reason: results.degradation, warning: SEARCH_DEGRADED_WARNING }) }]
+    : [];
   const boundedResults = results.slice(0, SEARCH_RESULT_LIMIT_MAX);
   const responseBytes = (response: McpResponse): number => (
     new TextEncoder().encode(JSON.stringify(response)).length
@@ -914,7 +939,7 @@ export function buildSearchToolResponse(
           null,
           2,
         ),
-      }],
+      }, ...notice],
     },
   });
 
@@ -1267,12 +1292,11 @@ async function vectorSearch(
   // WP-7 Ф-L2-PRIVACY: explicit account_id filter — defense-in-depth alongside RLS (mvp/015).
   // WP-596 Ф10 п.12: with VECTOR_ITERATIVE_SCAN on, the HNSW scan continues until enough rows pass the filters.
   const scan = resolveVectorScanConfig(env);
-  const scanStarted = Date.now();
-  let rows;
-  try {
-    rows = await withUserContext(activeDsn(env), userId, async (sql) => {
-      await applyVectorScanSettings(sql, scan);
-      return sql`
+  const retryScan = retryScanConfig(scan);
+  let scanStarted = Date.now();
+  const runScan = (config: VectorScanConfig) => withUserContext(activeDsn(env), userId, async (sql) => {
+    await applyVectorScanSettings(sql, config);
+    return sql`
     SELECT legacy_id AS id, source_uri AS filename,
            CASE WHEN ${["hash", "platform-text"].includes(env.RETRIEVAL_OBSERVATION_MODE ?? "")}
                 THEN encode(sha256(convert_to(content, 'UTF8')), 'hex') END AS indexed_content_hash,
@@ -1290,11 +1314,20 @@ async function vectorSearch(
     ORDER BY embedding <=> ${vec}::vector
     LIMIT ${limit}
   `;
-    }, pool, trace);
+  }, pool, trace);
+  const isScanTimeout = (error: unknown) => scan.mode !== "off" && isStatementTimeout(error);
+  let rows;
+  try {
+    // After an idle period the first scan reads the index from storage and can run out of time; the
+    // pages it has read stay cached. The second scan gets a longer limit (WP-581, WP-560).
+    rows = await runScan(scan).catch((error) => {
+      if (!isScanTimeout(error)) throw error;
+      console.warn(JSON.stringify({ event: "knowledge_search_vector_scan_retry", mode: scan.mode, timeout_ms: scan.statementTimeoutMs }));
+      scanStarted = Date.now();
+      return runScan(retryScan);
+    });
   } catch (error) {
-    if (scan.mode !== "off" && isStatementTimeout(error)) {
-      throw new VectorScanTimeoutError(scan.mode, scan.statementTimeoutMs, error);
-    }
+    if (isScanTimeout(error)) throw new VectorScanTimeoutError(scan.mode, retryScan.statementTimeoutMs, error);
     throw error;
   }
   // relaxed_order may return rows slightly out of distance order, while callers read rows[0] as the best hit
@@ -1492,7 +1525,7 @@ export async function searchDocuments(
   sourceType?: string,
   limit: number = 5,
   userId?: string
-): Promise<SearchResult[]> {
+): Promise<PlatformSearchResults> {
   const trace = createReadTrace("platform_search");
   return trace.run("search", async () => {
     limit = normalizeSearchResultLimit(limit);
@@ -1501,12 +1534,12 @@ export async function searchDocuments(
     const pool = createRequestPool(activeDsn(env));
     const keyword = () => trace.run("keyword", () => keywordSearch(env, query, source, sourceType, limit, userId, pool, trace));
     const enrich = (results: SearchResult[]) => trace.run("parent_content", () => enrichWithParentContent(env, results, userId, pool, trace));
-    // The semantic step failed, and the keyword search matches the whole phrase, so a plain question
-    // rarely finds anything. An empty list would read as "the knowledge base has nothing on this".
-    const keywordOrFailure = async (failure: ReadFailure) => {
+    // The semantic step failed. With no keyword hits an empty list would read as "the knowledge base
+    // has nothing on this", so the failure is reported; with hits they are marked as incomplete.
+    const keywordOrFailure = async (failure: ReadFailure): Promise<PlatformSearchResults> => {
       const results = await keyword();
       if (results.length === 0) throw failure;
-      return await enrich(results);
+      return Object.assign(await enrich(results), { degradation: failure.code });
     };
     const rerank = (results: SearchResult[]) => trace.run("rerank", () => rerankWithLLM(env.OPENROUTER_API_KEY, query, results, limit));
 
@@ -1516,8 +1549,9 @@ export async function searchDocuments(
       if (queryType === "keyword") {
         // Keyword-first: skip embedding generation (~200ms saved), no reranking needed
         const kwResults = await keyword();
-        if (kwResults.length > 0) return await enrich(kwResults);
-        // Fallback to vector if keyword found nothing
+        // numeric arrives as a string from the driver
+        if (kwResults.some((hit) => Number(hit.score) >= FULL_KEYWORD_MATCH_SCORE)) return await enrich(kwResults);
+        // Fallback to vector if keyword found no full match
       }
 
       // Vector path: fetch extra candidates for LLM reranking
@@ -3664,6 +3698,7 @@ export const PRIVATE_TOOLS = [
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   PLAN_SNAPSHOT_TOOL,
+  WEEK_RESULT_PROOF_TOOL,
   {
     name: "propose_capture",
     description: "Propose capturing knowledge to a personal repo. Returns a preview of what would be written. Call 'write' to confirm.",
@@ -4012,6 +4047,12 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
             const snapshot = await personalPlanSnapshot(principal.userId, args, defaultPlanSnapshotDependencies(env));
             return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(snapshot) }],
               ...(snapshot.ok ? {} : { isError: true }) } };
+          }
+
+          if (toolName === WEEK_RESULT_PROOF_TOOL_NAME) {
+            const proof = await personalWeekResultProof(principal.userId, args, defaultPlanSnapshotDependencies(env));
+            return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(proof) }],
+              ...(proof.ok || proof.reason === "result_pending" ? {} : { isError: true }) } };
           }
 
           const ctx = await resolveUserContext(env, principal.userId, {

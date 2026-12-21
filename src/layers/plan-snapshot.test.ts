@@ -1,9 +1,10 @@
 // WP-602 F18: plan snapshot proof for week_plan_revised. GitHub is a URL-routed fetch stub;
 // the source context and the repository lease are injected, so no database or App key is needed.
 
+import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { ReadFailure } from "../read-failure.js";
-import { defaultPlanSnapshotDependencies, personalPlanSnapshot, type PlanSnapshotDependencies } from "./plan-snapshot.js";
+import { defaultPlanSnapshotDependencies, personalPlanSnapshot, personalWeekResultProof, type PlanSnapshotDependencies } from "./plan-snapshot.js";
 import { getInstallationToken, resolveUserContext, type PersonalEnv, type UserContext, type UserSource } from "./personal.js";
 
 // Only the default wiring test uses these; every other test injects its own dependencies.
@@ -118,6 +119,169 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe("personalWeekResultProof (WP-602 F18 pilot)", () => {
+  beforeEach(() => { vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-22T13:00:00Z") }); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  const task = `- **Главное дело:** Слить https://github.com/${OWNER}/${REPO}/pull/45`;
+  const plan = `# WeekPlan W52\r\n\r\n${task}\r\n`;
+  const mergedAt = "2026-12-22T12:05:00Z";
+  const planTime = "2026-12-21T09:00:00Z";
+  const PR_HEAD = "7".repeat(40), TRIAL = "8".repeat(40), TARGET = "9".repeat(40), MERGE = "6".repeat(40);
+  const historyUrl = (page = 1) => `${API}/commits?sha=main&author=${OWNER}&committer=web-flow&since=2026-12-20T09%3A00%3A00.000Z&per_page=100&page=${page}`;
+  /** A merge GitHub made with its button, as the commit list returns it. */
+  const mergeCommit = {
+    sha: MERGE, parents: [{ sha: TARGET }, { sha: PR_HEAD }], author: { id: 33 }, committer: { id: 19864447 },
+    commit: { committer: { date: mergedAt }, verification: { verified: true } },
+  };
+  const merged: Record<string, Route> = {
+    [historyUrl()]: json([mergeCommit]),
+    [`${API}/commits/${MERGE}?per_page=1`]: json({ parents: mergeCommit.parents, files: [{ filename: "a.md" }] }),
+  };
+  const open: Record<string, Route> = {
+    [`${API}/git/ref/pull/45/merge`]: json({ object: { sha: TRIAL } }),
+    [`${API}/commits/${TRIAL}?per_page=1`]: json({ parents: [{ sha: TARGET }, { sha: PR_HEAD }], files: [{ filename: "a.md" }] }),
+    [`${API}/compare/${TARGET}...${HEAD}?per_page=1`]: json({ status: "ahead" }),
+  };
+  const history = (...commits: unknown[]) => ({ ...merged, [historyUrl()]: json(commits) });
+  const readsPullRequest = () => calls.some(call => call.url.includes("/pull"));
+
+  function proofRoutes(content = plan, pull: Record<string, Route> = merged) {
+    const bytes = new TextEncoder().encode(content);
+    const blob = createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
+    const snapshot_sha256 = createHash("sha256").update(bytes).digest("hex");
+    stubGitHub({
+      [API]: json({ id: 501, default_branch: "main", owner: { id: 33, login: OWNER, type: "User" } }),
+      [`${API}/git/commits/${COMMIT}`]: json({ sha: COMMIT, committer: { date: planTime } }),
+      [`${API}/branches/main`]: json({ commit: { sha: HEAD } }),
+      [`${API}/git/trees/${COMMIT}`]: rootTree(DIR_AT_COMMIT),
+      [`${API}/git/trees/${DIR_AT_COMMIT}`]: tree([{ ...PLAN_ENTRY, size: bytes.length, sha: blob }]),
+      [`${API}/git/blobs/${blob}`]: json({ sha: blob, encoding: "base64", size: bytes.length, content: base64(bytes) }),
+      [`${API}/git/ref/pull/45/head`]: json({ object: { sha: PR_HEAD } }),
+      [historyUrl()]: json([]),
+      ...pull,
+    });
+    return { ...ARGS, snapshot_sha256 };
+  }
+
+  it("finds the owner's merge in the history without the Pull requests API", async () => {
+    const args = proofRoutes();
+    expect(await personalWeekResultProof(USER_ID, args, deps())).toEqual({
+      ok: true, ...args, repository_id: 501, pull_request_id: 45, pull_request_number: 45, merged_at: mergedAt, merge_commit: MERGE,
+    });
+    expect(calls.some(call => call.url.includes("/pulls"))).toBe(false);
+    expect(calls.some(call => call.url.includes("/branches/"))).toBe(false);
+    expect(release).toHaveBeenCalledOnce();
+  });
+
+  it.each(["\n", "\r\n"])("accepts the weekly plan template with frontmatter and %j endings", async eol => {
+    // Frontmatter and heading follow the participant template (seed/strategy/current/WeekPlan W1.md).
+    const content = ["---", "type: week-plan", "week: W1", "status: draft", "agent: Стратег",
+      "---", "", "# WeekPlan W1", "", task, "", "**Фокус:** пример", ""].join(eol);
+    const args = proofRoutes(content);
+    expect(await personalWeekResultProof(USER_ID, args, deps())).toMatchObject({
+      ok: true, snapshot_sha256: args.snapshot_sha256, pull_request_number: 45,
+    });
+  });
+
+  it.each([
+    ["unterminated frontmatter", `---\ntype: week-plan\n${plan}`],
+    ["frontmatter text", `---\nexample: |\n  # WeekPlan W52\n  ${task}\n---\n\n# WeekPlan W52\n\n- Другой пункт`],
+  ])("rejects a marker in %s without looking up the pull request", async (_, content) => {
+    expect(await personalWeekResultProof(USER_ID, proofRoutes(content), deps()))
+      .toEqual({ ok: false, reason: "main_task_unresolved" });
+    expect(readsPullRequest()).toBe(false);
+  });
+
+  it("preflights the marked task and readable open PR without certifying a result", async () => {
+    const args = proofRoutes(plan, open);
+    expect(await personalWeekResultProof(USER_ID, args, deps())).toEqual({
+      ok: false, reason: "result_pending", repo: REPO, repository_id: 501, pull_request_number: 45,
+    });
+  });
+
+  it("logs why GitHub refused the pull request, without naming the plan or the repository", async () => {
+    const args = proofRoutes();
+    const routed = globalThis.fetch;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).includes("/git/ref/pull/") ? json({ message: "Resource not accessible by integration" }, 403) : routed(input, init)));
+    expect(await personalWeekResultProof(USER_ID, args, deps())).toEqual({ ok: false, reason: "unavailable" });
+    const lines = vi.mocked(console.info).mock.calls.map(call => String(call[0]));
+    expect(lines.map(line => JSON.parse(line))).toEqual([expect.objectContaining({
+      event: "week_result_proof", outcome: "unavailable", failure: "dependency_access_denied", stage: "github_content", status: 403,
+    })]);
+    for (const secret of [PATH, REPO, OWNER, TOKEN, USER_ID, COMMIT]) expect(lines[0]).not.toContain(secret);
+  });
+
+  it("reports a misplaced marker before looking up the open PR", async () => {
+    const args = proofRoutes(plan.replace(task, `**Фокус:** пример\n\n${task}`));
+    expect(await personalWeekResultProof(USER_ID, args, deps()))
+      .toEqual({ ok: false, reason: "main_task_unresolved" });
+    expect(readsPullRequest()).toBe(false);
+  });
+
+  it("refuses a different snapshot before looking up the pull request", async () => {
+    const args = { ...proofRoutes(), snapshot_sha256: PLAN_SHA256 };
+    expect(await personalWeekResultProof(USER_ID, args, deps())).toEqual({ ok: false, reason: "snapshot_mismatch" });
+    expect(readsPullRequest()).toBe(false);
+  });
+
+  it.each([
+    ["markdown example", `# WeekPlan W52\n\n\x60\x60\x60\n${task}\n\x60\x60\x60`],
+    ["another repository", plan.replace(REPO, "other-repo")],
+  ])("ignores a main task inside or pointing to %s", async (_, content) => {
+    expect(await personalWeekResultProof(USER_ID, proofRoutes(content), deps()))
+      .toEqual({ ok: false, reason: "main_task_unresolved" });
+    expect(readsPullRequest()).toBe(false);
+  });
+
+  it.each([
+    ["merged by another account", { ...mergeCommit, author: { id: 34 } }],
+    ["not committed by GitHub", { ...mergeCommit, committer: { id: 33 } }],
+    ["not signed by GitHub", { ...mergeCommit, commit: { ...mergeCommit.commit, verification: { verified: false } } }],
+    ["a merge of another pull request", { ...mergeCommit, parents: [{ sha: TARGET }, { sha: TRIAL }] }],
+    ["a squash", { ...mergeCommit, parents: [{ sha: TARGET }] }],
+  ])("does not take a commit that is %s for the result", async (_, commit) => {
+    expect(await personalWeekResultProof(USER_ID, proofRoutes(plan, history(commit)), deps()))
+      .toEqual({ ok: false, reason: "result_unconfirmed" });
+  });
+
+  it("finds the merge behind a full page of later merges", async () => {
+    const later = Array.from({ length: 100 }, () => ({ ...mergeCommit, parents: [{ sha: TARGET }, { sha: TRIAL }] }));
+    const args = proofRoutes(plan, { ...history(...later), [historyUrl(2)]: json([mergeCommit]) });
+    expect(await personalWeekResultProof(USER_ID, args, deps())).toMatchObject({ ok: true, merge_commit: MERGE });
+  });
+
+  it("does not confirm a pull request that does not exist, was closed or has conflicts", async () => {
+    for (const pull of [{}, { [`${API}/git/ref/pull/45/head`]: () => json({ message: "Not Found" }, 404) }] as Record<string, Route>[]) {
+      expect(await personalWeekResultProof(USER_ID, proofRoutes(plan, pull), deps())).toEqual({ ok: false, reason: "result_unconfirmed" });
+    }
+  });
+
+  it("warns before the merge about another target branch and about no changes", async () => {
+    const elsewhere = { ...open, [`${API}/compare/${TARGET}...${HEAD}?per_page=1`]: json({ status: "diverged" }) };
+    expect(await personalWeekResultProof(USER_ID, proofRoutes(plan, elsewhere), deps())).toEqual({ ok: false, reason: "wrong_target_branch" });
+    const empty = { ...open, [`${API}/commits/${TRIAL}?per_page=1`]: json({ parents: [{ sha: TARGET }, { sha: PR_HEAD }], files: [] }) };
+    expect(await personalWeekResultProof(USER_ID, proofRoutes(plan, empty), deps())).toEqual({ ok: false, reason: "empty_pull_request" });
+  });
+
+  it("does not judge an open pull request by a trial merge of its older head", async () => {
+    const stale = { ...open, [`${API}/commits/${TRIAL}?per_page=1`]: json({ parents: [{ sha: TARGET }, { sha: MERGE }], files: [{ filename: "a.md" }] }) };
+    expect(await personalWeekResultProof(USER_ID, proofRoutes(plan, stale), deps())).toEqual({ ok: false, reason: "unavailable" });
+  });
+
+  it("searches from today when the plan commit claims a future time", async () => {
+    vi.setSystemTime(new Date("2026-12-21T09:00:00Z"));
+    const args = proofRoutes(plan, { ...merged, [`${API}/git/commits/${COMMIT}`]: json({ committer: { date: "2027-06-01T00:00:00Z" } }) });
+    expect(await personalWeekResultProof(USER_ID, args, deps())).toMatchObject({ ok: true, merge_commit: MERGE });
+  });
+
+  it("refuses a merge that changed nothing", async () => {
+    const empty = { ...merged, [`${API}/commits/${MERGE}?per_page=1`]: json({ parents: mergeCommit.parents, files: [] }) };
+    expect(await personalWeekResultProof(USER_ID, proofRoutes(plan, empty), deps())).toEqual({ ok: false, reason: "empty_pull_request" });
+  });
+});
+
 describe("personalPlanSnapshot (WP-602 F18)", () => {
   it("proves a current snapshot and hashes the raw blob bytes (BOM and CRLF kept)", async () => {
     stubGitHub(currentPlanRoutes());
@@ -125,7 +289,7 @@ describe("personalPlanSnapshot (WP-602 F18)", () => {
     const result = await personalPlanSnapshot(USER_ID, ARGS, dependencies);
 
     expect(result).toEqual({
-      ok: true, repo: REPO, path: PATH, commit: COMMIT, head: HEAD,
+      ok: true, repo: REPO, path: PATH, commit: COMMIT, head: HEAD, repository_id: 501,
       blob_sha: PLAN_BLOB_SHA, snapshot_sha256: PLAN_SHA256,
     });
     expect(PLAN_SHA256).not.toBe(NORMALIZED_TEXT_SHA256);

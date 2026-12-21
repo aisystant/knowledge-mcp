@@ -501,6 +501,20 @@ describe("compact search response", () => {
     expect(decoded[0].content).toContain("use get_document");
     expect(decoded[0].parent_content).toContain("use get_document");
   });
+
+  it("adds a degradation block after the untouched result array, within the byte budget", () => {
+    const hits = Array.from({ length: 20 }, (_, index) => ({
+      id: index + 1, filename: `doc-${index}.md`, source: "FPF", source_type: "pack",
+      score: 0.8, github_url: null, content: "Ф".repeat(50_000),
+    }));
+    const response = buildSearchToolResponse(7, Object.assign(hits, { degradation: "dependency_timeout" as const }));
+    const { content } = response.result as { content: Array<{ text: string }> };
+
+    expect(new TextEncoder().encode(JSON.stringify(response)).length).toBeLessThanOrEqual(SEARCH_TOOL_RESPONSE_BUDGET_BYTES);
+    expect(content).toHaveLength(2);
+    expect(JSON.parse(content[0].text)).toHaveLength(20);
+    expect(JSON.parse(content[1].text)).toMatchObject({ type: "search_degraded", reason: "dependency_timeout" });
+  });
 });
 
 // --- resolveGithubUrl ---
@@ -1722,7 +1736,8 @@ describe("searchDocuments embedding resilience", () => {
     );
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(results).toEqual([{
+    expect(results.degradation).toBe("dependency_unavailable");
+    expect([...results]).toEqual([{
       ...keywordRow,
       github_url: "https://github.com/MimEcoSys/docs/blob/main/personal/1-1-self-development/00-intro/01-about-the-study-guide.md",
     }]);
@@ -1886,6 +1901,88 @@ describe("searchDocuments embedding resilience", () => {
     expect(statements.some((s) => s.includes("embedding <=>"))).toBe(true);
   });
 
+  it("repeats a timed-out scan once, without a new embedding, and returns its results", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(mockEmbeddingResponse([0.1, 0.2, 0.3]));
+    globalThis.fetch = fetchMock;
+    const row = { id: 41, filename: "warm.md", content: "Found on the second scan.", source: "FPF", source_type: "pack", score: 0.9 };
+    let dbCall = 0;
+    mockWithUserContextImpl = async (fn) => {
+      dbCall += 1;
+      if (dbCall === 1) throw Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
+      return fn(makeMockSql(dbCall === 2 ? [row] : []));
+    };
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    const results = await searchDocuments(
+      {
+        KNOWLEDGE_DATABASE_URL: "postgres://knowledge",
+        HEALTH_DATABASE_URL: "postgres://health",
+        OPENROUTER_API_KEY: "api-key",
+        VECTOR_ITERATIVE_SCAN: "relaxed_order",
+      },
+      "what is a system role"
+    );
+
+    expect(results.map((r) => r.filename)).toEqual(["warm.md"]);
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/embeddings"))).toHaveLength(1);
+    expect(warnSpy.mock.calls.map(([line]) => JSON.parse(line as string).event)).toEqual(["knowledge_search_vector_scan_retry"]);
+  });
+
+  it.each([
+    ["the default limit", undefined, ["3000", "12000"]],
+    ["a limit set above the retry limit", "20000", ["20000", "20000"]],
+  ])("gives the repeated scan a longer limit with %s", async (_name, configured, expected) => {
+    globalThis.fetch = vi.fn().mockResolvedValue(mockEmbeddingResponse([0.1, 0.2, 0.3]));
+    const limits: unknown[] = [];
+    mockWithUserContextImpl = (fn) => {
+      const sql = async (strings: TemplateStringsArray, ...values: unknown[]) => {
+        const text = strings.join("?");
+        if (text.includes("set_config('statement_timeout'")) limits.push(values[0]);
+        if (text.includes("embedding <=>") && limits.length === 1) {
+          throw Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
+        }
+        return [];
+      };
+      return fn(Object.assign(sql, { unsafe: (value: string) => value }) as never);
+    };
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    await searchDocuments(
+      {
+        KNOWLEDGE_DATABASE_URL: "postgres://knowledge",
+        HEALTH_DATABASE_URL: "postgres://health",
+        OPENROUTER_API_KEY: "api-key",
+        VECTOR_ITERATIVE_SCAN: "relaxed_order",
+        VECTOR_STATEMENT_TIMEOUT_MS: configured,
+      },
+      "what is a system role"
+    );
+
+    expect(limits).toEqual(expected);
+  });
+
+  it("does not repeat the scan after an error that is not a timeout", async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue(mockEmbeddingResponse([0.1, 0.2, 0.3]));
+    let dbCall = 0;
+    mockWithUserContextImpl = async () => {
+      dbCall += 1;
+      throw Object.assign(new Error("permission denied"), { code: "42501" });
+    };
+
+    await expect(
+      searchDocuments(
+        {
+          KNOWLEDGE_DATABASE_URL: "postgres://knowledge",
+          HEALTH_DATABASE_URL: "postgres://health",
+          OPENROUTER_API_KEY: "api-key",
+          VECTOR_ITERATIVE_SCAN: "relaxed_order",
+        },
+        "what is a system role"
+      )
+    ).rejects.toMatchObject({ code: "42501" });
+    expect(dbCall).toBe(1);
+  });
+
   it("degrades to keyword search when the iterative scan exceeds its time budget", async () => {
     globalThis.fetch = vi.fn().mockResolvedValue(mockEmbeddingResponse([0.1, 0.2, 0.3]));
     const keywordRow = {
@@ -1899,8 +1996,8 @@ describe("searchDocuments embedding resilience", () => {
     let dbCall = 0;
     mockWithUserContextImpl = async (fn) => {
       dbCall += 1;
-      if (dbCall === 1) throw Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
-      return fn(makeMockSql(dbCall === 2 ? [keywordRow] : []));
+      if (dbCall <= 2) throw Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
+      return fn(makeMockSql(dbCall === 3 ? [keywordRow] : []));
     };
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
 
@@ -1914,11 +2011,12 @@ describe("searchDocuments embedding resilience", () => {
       "как устроены системные уровни"
     );
 
+    expect(results.degradation).toBe("dependency_timeout");
     expect(results.map((r) => r.filename)).toEqual(["keyword-result.md"]);
-    expect(JSON.parse(warnSpy.mock.calls[0][0] as string)).toEqual({
+    expect(JSON.parse(warnSpy.mock.calls[1][0] as string)).toEqual({
       event: "knowledge_search_vector_scan_timeout",
       mode: "relaxed_order",
-      timeout_ms: 3000,
+      timeout_ms: 12000,
       fallback: "keyword",
       source_filter_present: false,
       source_type_filter_present: false,
@@ -1935,7 +2033,7 @@ describe("searchDocuments embedding resilience", () => {
     let dbCall = 0;
     mockWithUserContextImpl = async (fn) => {
       dbCall += 1;
-      if (embeddingWorks && dbCall === 1) throw Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
+      if (embeddingWorks && dbCall <= 2) throw Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
       return fn(makeMockSql([]));
     };
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
@@ -1954,6 +2052,32 @@ describe("searchDocuments embedding resilience", () => {
     expect(result).toMatchObject({ isError: true, error_code: "upstream" });
     expect(JSON.parse(result.content[0].text)).toMatchObject({ ...expected, retryable: true });
   });
+
+  it.each([["0.450", "vector"], ["0.8", "keyword"]])(
+    "entity-code query with a keyword score of %s is answered by the %s path",
+    async (score, path) => {
+      globalThis.fetch = vi.fn().mockResolvedValue(mockEmbeddingResponse([0.1, 0.2, 0.3]));
+      const row = (filename: string, value: unknown) => ({
+        id: 1, filename, content: "Текст", source: "docs-courses", source_type: "course", score: value,
+      });
+      mockWithUserContextImpl = (fn) => {
+        const sql = (strings: TemplateStringsArray) => {
+          const text = strings.join("?");
+          if (text.includes("embedding <=>")) return Promise.resolve([row("vector.md", 0.93)]);
+          return Promise.resolve(text.includes("candidates") ? [row("keyword.md", score)] : []);
+        };
+        (sql as any).unsafe = (value: string) => value;
+        return fn(sql as any);
+      };
+
+      const results = await searchDocuments(
+        { KNOWLEDGE_DATABASE_URL: "postgres://knowledge", HEALTH_DATABASE_URL: "postgres://health", OPENROUTER_API_KEY: "api-key" },
+        "DP.ROLE.999 роль агента и метод"
+      );
+
+      expect(results.map((hit) => hit.filename)).toEqual([`${path}.md`]);
+    },
+  );
 
   it("does not turn a statement timeout into a fallback while the flag is off", async () => {
     globalThis.fetch = vi.fn().mockResolvedValue(mockEmbeddingResponse([0.1, 0.2, 0.3]));
