@@ -96,8 +96,10 @@ const LINK_MODE = "120000";
 export async function treeEntries(response: Response): Promise<DirectoryEntry[] | null> {
   // 404 is also GitHub's answer without access, so a missing directory is never read as an empty one.
   if (!response.ok) return null;
-  const body = await response.json() as { tree?: unknown; truncated?: unknown };
-  if (body.truncated !== false || !Array.isArray(body.tree)) return null;
+  const body = await response.json() as { sha?: unknown; tree?: unknown; truncated?: unknown };
+  // A tree answer names its own object; one without it is malformed, never read as an empty directory
+  // (live GitHub answers an empty tree with 404, so an empty list should not come at all).
+  if (typeof body.sha !== "string" || !GIT_BLOB_SHA.test(body.sha) || body.truncated !== false || !Array.isArray(body.tree)) return null;
   const entries: DirectoryEntry[] = [];
   const seen = new Set<string>();
   for (const item of body.tree as unknown[]) {
