@@ -715,6 +715,11 @@ describe("handleIntakeToolCall: memory_note test path (WP-589 F29, I-48)", () =>
     expect(await preview({ openFile: async () => tooLarge })).toMatchObject({ payload: { outcome: "file_too_large" } });
     const review = { action: "review", source: MEMORY, note_id: NOTE_ID };
     expect(await handleIntakeToolCall(review, { ...tool, openFile: async () => tooLarge })).toMatchObject({ payload: { outcome: "file_too_large" } });
+    // A large file and a failed read in one snapshot: the failed read is named, not hidden behind the size.
+    repo.files.set(`notes/zz--mem_01M9GDD11C4H976P6ZR942YMD3.md`, "y");
+    const mixed: IntakeToolContext["openFile"] = async target => (target.path === PATH ? tooLarge : answering({ state: "missing" }));
+    expect(await preview({ openFile: mixed })).toMatchObject({ payload: { outcome: "github_unavailable" } });
+    repo.files.delete(`notes/zz--mem_01M9GDD11C4H976P6ZR942YMD3.md`);
     for (const failed of [answering({ state: "too_large", sha: "0".repeat(40) }), answering({ state: "too_large" }), answering({ state: "missing" })]) {
       expect(await preview({ openFile: async () => failed })).toMatchObject({ payload: { outcome: "github_unavailable" } });
       // A file the tree of this commit lists cannot be "not found": a failed read is not a missing note.

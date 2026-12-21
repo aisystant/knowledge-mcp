@@ -311,11 +311,12 @@ async function startupPreview(tool: IntakeToolContext, source: string, listing: 
   const ids = names.map(noteIdOfFileName).filter(id => id !== null);
   if (new Set(ids).size < ids.length) return readRefusal("ambiguous", NOTE_AMBIGUOUS);
   const files = await Promise.all(names.map(async name => ({ name, read: await readNoteFile(tool, source, name, listing) })));
+  // A failed read anywhere outranks a large file: the snapshot itself was not read in full.
+  if (files.some(({ read }) => read.state !== "exists" && read.state !== "too_large")) return readRefusal("github_unavailable", NOTES_UNAVAILABLE);
+  if (files.some(({ read }) => read.state === "too_large")) return readRefusal("file_too_large", NOTE_TOO_LARGE);
   const contents: NoteFile[] = [];
   for (const { name, read: file } of files) {
-    if (file.state === "too_large") return readRefusal("file_too_large", NOTE_TOO_LARGE);
-    if (file.state !== "exists") return readRefusal("github_unavailable", NOTES_UNAVAILABLE);
-    contents.push({ name, content: file.content });
+    if (file.state === "exists") contents.push({ name, content: file.content });
   }
   return { kind: "ok", payload: {
     success: true, outcome: "ok", reading: "direct_test_stand", notes_read: names.length,

@@ -22,16 +22,24 @@ describe("treeEntries", () => {
     for (const status of [404, 500]) expect(await treeEntries(new Response("", { status }))).toBeNull();
     expect(await treeEntries(Response.json([item("a.md")]))).toBeNull();
     expect(await treeEntries(tree([item("a.md")], true))).toBeNull();
-    expect(await treeEntries(Response.json({ tree: [item("a.md")] }))).toBeNull();
+  });
+
+  it("reads an empty directory only from a complete answer that names its tree", async () => {
+    const valid = { sha: SHA, tree: [], truncated: false };
+    expect(await treeEntries(Response.json(valid))).toEqual([]);
+    // Each case drops or breaks exactly one field of the valid answer.
+    for (const broken of [{ ...valid, sha: undefined }, { ...valid, sha: "abc" }, { ...valid, truncated: undefined }, { ...valid, tree: undefined }]) {
+      expect(await treeEntries(Response.json(broken))).toBeNull();
+    }
   });
 
   it.each([
-    ["null", null], ["a string", "a.md"], ["no path", { mode: "100644", sha: SHA }], ["an empty path", item("")], ["a blank path", item(" ")],
+    ["null", null], ["a string", "a.md"], ["no path", { ...item("b.md"), path: undefined }], ["an empty path", item("")], ["a blank path", item(" ")],
     ["a path with a slash", item("a/b.md")], ["the directory itself", item(".", "040000")], ["the parent directory", item("..", "040000")],
     ["a directory that is a blob", { ...item("d", "040000"), type: "blob" }], ["a file that is a tree", { ...item("b.md"), type: "tree" }],
-    ["a submodule that is a blob", { ...item("m", "160000"), type: "blob" }], ["a submodule that is a tree", { ...item("m", "160000"), type: "tree" }], ["no type", { path: "b.md", mode: "100644", sha: SHA }],
+    ["a submodule that is a blob", { ...item("m", "160000"), type: "blob" }], ["a submodule that is a tree", { ...item("m", "160000"), type: "tree" }], ["no type", { ...item("b.md"), type: undefined }],
     ["a repeated name", item("a.md")], ["a repeated name as a directory", item("a.md", "040000")],
-    ["no mode", { path: "b.md", sha: SHA }], ["an unknown mode", item("b.md", "100600")], ["no sha", { path: "b.md", mode: "100644" }], ["a short sha", item("b.md", "100644", "abc")],
+    ["no mode", { ...item("b.md"), mode: undefined }], ["an unknown mode", item("b.md", "100600")], ["no sha", { ...item("b.md"), sha: undefined }], ["a short sha", item("b.md", "100644", "abc")],
   ])("gives no list when an entry is malformed: %s", async (_case, malformed) => {
     expect(await treeEntries(tree([item("a.md"), malformed]))).toBeNull();
   });
