@@ -2,13 +2,34 @@
 // Same token path as personal_write: the aisystant-knowledge installation token narrowed to
 // one repository, or a team lease for "owner/repo" sources (repositoryToken).
 
-import { githubCommitsApiUrl, githubContentsApiUrl, resolveSourcePath } from "../repository-path.js";
+import { encodeGitHubContentsPath, githubBranchApiUrl, githubCommitsApiUrl, githubContentsApiUrl, resolveSourcePath } from "../repository-path.js";
 import type { NoteCommitScan, NoteFileAccess, NoteFileRead, NotePutResult, NoteTargetRef } from "./notes.js";
 
 /** File access plus the repository's default branch, used by the readiness check.
  *  defaultBranch() is null when the repository cannot be read or takes no writes (archived). */
 export interface NoteRepositoryAccess extends NoteFileAccess {
   defaultBranch(): Promise<string | null>;
+  /**
+   * The entries directly in the target directory at the current commit of `branch` (the branch the
+   * caller has checked), with that commit, so the files are read from the same snapshot; null when
+   * it cannot be listed in full.
+   */
+  listFileNames(branch: string): Promise<DirectorySnapshot | null>;
+}
+
+/** A file or a link directly in the directory, as the commit's tree records it. */
+export interface DirectoryEntry {
+  name: string;
+  /** Git mode 120000: a link, whatever the contents API would answer for it. */
+  link: boolean;
+  /** The blob sha in that commit; a read at the commit returns this sha for a regular file. */
+  sha: string;
+}
+
+export interface DirectorySnapshot {
+  /** The commit the list was taken at; pass it to read(). */
+  commit: string;
+  entries: DirectoryEntry[];
 }
 import { getInstallationToken, type PersonalEnv, type UserContext } from "./personal.js";
 import { repositoryToken } from "./team-github.js";
@@ -19,10 +40,19 @@ const COMMIT_MAX_PAGES = 5;
 const COMMIT_SINCE_MARGIN_MS = 10 * 60 * 1000;
 const GIT_BLOB_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 
-/** Strict: invalid UTF-8 throws and the BOM is kept, so a write never silently rewrites such a file. */
-function decodeBase64Utf8(value: string): string {
+function decodeBase64(value: string): Uint8Array {
   const binary = atob(value.replace(/\s/g, ""));
-  return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Uint8Array.from(binary, char => char.charCodeAt(0)));
+  return Uint8Array.from(binary, char => char.charCodeAt(0));
+}
+
+/** The SHA-1 git object id of a blob with these bytes; a repository with SHA-256 ids is never matched, so its files are not read. */
+async function gitBlobSha(bytes: Uint8Array): Promise<string> {
+  const head = new TextEncoder().encode(`blob ${bytes.length}\0`);
+  const object = new Uint8Array(head.length + bytes.length);
+  object.set(head);
+  object.set(bytes, head.length);
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-1", object));
+  return [...digest].map(byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
 function encodeBase64Utf8(value: string): string {
@@ -50,6 +80,66 @@ export async function classifyNotePut(response: Response): Promise<NotePutResult
   if (response.status === 401 || response.status === 403) return { kind: "not_applied", reason: "no_access" };
   if (response.status >= 400 && response.status < 500) return { kind: "rejected", status: response.status };
   return { kind: "unknown" };
+}
+
+/** The object type git records for each mode of a tree entry: files and a link are blobs. */
+const TYPE_OF_MODE: ReadonlyMap<unknown, string> = new Map([
+  ["100644", "blob"], ["100755", "blob"], ["120000", "blob"], ["040000", "tree"], ["160000", "commit"],
+]);
+const LINK_MODE = "120000";
+
+/**
+ * Files and links of a git tree answer for one directory; null when the list is not certainly complete.
+ * The tree records the real type: GitHub's contents API answers for a link to a file as for a file,
+ * so the type is taken from here and never from a read. Directories and submodules are not notes.
+ */
+export async function treeEntries(response: Response): Promise<DirectoryEntry[] | null> {
+  // 404 is also GitHub's answer without access, so a missing directory is never read as an empty one.
+  if (!response.ok) return null;
+  const body = await response.json() as { sha?: unknown; tree?: unknown; truncated?: unknown };
+  // A tree answer names its own object; one without it is malformed, never read as an empty directory
+  // (live GitHub answers an empty tree with 404, so an empty list should not come at all).
+  if (typeof body.sha !== "string" || !GIT_BLOB_SHA.test(body.sha) || body.truncated !== false || !Array.isArray(body.tree)) return null;
+  const entries: DirectoryEntry[] = [];
+  const seen = new Set<string>();
+  for (const item of body.tree as unknown[]) {
+    if (typeof item !== "object" || item === null) return null;
+    const { path: name, mode, type, sha } = item as Record<string, unknown>;
+    // A dropped malformed entry could be a note, and the caller would take a partial reading for a full one.
+    if (typeof name !== "string" || name.trim().length === 0 || name.includes("/") || name === "." || name === "..") return null;
+    if (typeof sha !== "string" || !GIT_BLOB_SHA.test(sha)) return null;
+    // A mode with another object type (a "directory" that is a blob) is not a tree git can hold.
+    if (!TYPE_OF_MODE.has(mode) || TYPE_OF_MODE.get(mode) !== type) return null;
+    if (seen.has(name)) return null;
+    seen.add(name);
+    if (type !== "blob") continue;
+    entries.push({ name, link: mode === LINK_MODE, sha: sha.toLowerCase() });
+  }
+  return entries;
+}
+
+/**
+ * Classify a GitHub contents GET answer for one note file. Only a regular file at the requested path
+ * counts. GitHub follows a link to a file and answers as for a file at the requested path, with the
+ * linked file's content but the link's own sha (checked live, 21.12.2026): content whose git blob sha
+ * differs from the answer's sha is never read as the note, so a link put in place of a note between
+ * listing and reading is refused.
+ */
+export async function classifyNoteRead(body: unknown, fullPath: string): Promise<NoteFileRead> {
+  const { type, path, sha, content, encoding } = (typeof body === "object" && body !== null ? body : {}) as Record<string, unknown>;
+  if (type !== "file" || path !== fullPath) return { state: "unavailable" };
+  if (typeof sha !== "string" || !GIT_BLOB_SHA.test(sha)) return { state: "unavailable" };
+  // Files over 1 MB come back without inline content (encoding "none"); never treat that as empty.
+  if (encoding === "none") return { state: "too_large", sha };
+  if (encoding !== "base64" || typeof content !== "string") return { state: "unavailable" };
+  const bytes = decodeBase64(content);
+  if (await gitBlobSha(bytes) !== sha.toLowerCase()) return { state: "unavailable" };
+  // Strict: invalid UTF-8 throws and the BOM is kept, so a write never silently rewrites such a file.
+  return { state: "exists", sha, content: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes) };
+}
+
+function atRef(url: string, ref: string | undefined): string {
+  return ref === undefined ? url : `${url}?ref=${encodeURIComponent(ref)}`;
 }
 
 export function createNoteFileAccessFactory(
@@ -80,22 +170,17 @@ export function createNoteFileAccessFactory(
     const repositoryUrl = `https://api.github.com/repos/${encodeURIComponent(userSource.githubOwner)}/${encodeURIComponent(userSource.githubRepo)}`;
 
     return {
-      async read(): Promise<NoteFileRead> {
+      async read(ref?: string): Promise<NoteFileRead> {
         let response: Response;
         try {
-          response = await githubFetch(contentsUrl, { headers, redirect: "manual", signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS) });
+          response = await githubFetch(atRef(contentsUrl, ref), { headers, redirect: "manual", signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS) });
         } catch {
           return { state: "unavailable" };
         }
         if (response.status === 404) return { state: "missing" };
         if (!response.ok) return { state: "unavailable" };
         try {
-          const body = await response.json() as { sha?: unknown; content?: unknown; encoding?: unknown };
-          if (typeof body.sha !== "string" || !GIT_BLOB_SHA.test(body.sha)) return { state: "unavailable" };
-          // Files over 1 MB come back without inline content (encoding "none"); never treat that as empty.
-          if (body.encoding === "none") return { state: "too_large" };
-          if (body.encoding !== "base64" || typeof body.content !== "string") return { state: "unavailable" };
-          return { state: "exists", sha: body.sha, content: decodeBase64Utf8(body.content) };
+          return await classifyNoteRead(await response.json(), fullPath);
         } catch {
           return { state: "unavailable" };
         }
@@ -151,6 +236,21 @@ export function createNoteFileAccessFactory(
           const body = await response.json() as { default_branch?: unknown; archived?: unknown };
           if (body.archived === true) return null;
           return typeof body.default_branch === "string" ? body.default_branch : null;
+        } catch {
+          return null;
+        }
+      },
+
+      async listFileNames(branch: string): Promise<DirectorySnapshot | null> {
+        try {
+          const head = await githubFetch(githubBranchApiUrl(userSource.githubOwner, userSource.githubRepo, branch),
+            { headers, redirect: "manual", signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS) });
+          if (!head.ok) return null;
+          const commit = ((await head.json()) as { commit?: { sha?: unknown } }).commit?.sha;
+          if (typeof commit !== "string" || !GIT_BLOB_SHA.test(commit)) return null;
+          const entries = await treeEntries(await githubFetch(`${repositoryUrl}/git/trees/${commit}:${encodeGitHubContentsPath(fullPath)}`,
+            { headers, redirect: "manual", signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS) }));
+          return entries ? { commit, entries } : null;
         } catch {
           return null;
         }

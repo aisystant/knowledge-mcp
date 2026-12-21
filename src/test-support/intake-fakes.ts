@@ -103,6 +103,11 @@ export class MemoryJournal implements IntakeJournal {
   }
 }
 
+/** The version a read and a write of the same content agree on, as GitHub does. */
+export async function blobSha(content: string): Promise<string> {
+  return (await sha256Hex(content)).slice(0, 40);
+}
+
 /** Files of one repository; put modes script GitHub's answers. */
 export class MemoryRepo {
   files = new Map<string, string>([
@@ -117,13 +122,13 @@ export class MemoryRepo {
     return {
       read: async () => {
         const content = this.files.get(path);
-        return content === undefined ? { state: "missing" } : { state: "exists", content, sha: (await sha256Hex(content)).slice(0, 40) };
+        return content === undefined ? { state: "missing" } : { state: "exists", content, sha: await blobSha(content) };
       },
       put: async (content, message): Promise<NotePutResult> => {
         this.puts++;
         this.files.set(path, content);
         this.commits.push(message);
-        return this.putModes.shift() === "unknown_after_apply" ? { kind: "unknown" } : { kind: "ok", fileSha: "f".repeat(40), url: null };
+        return this.putModes.shift() === "unknown_after_apply" ? { kind: "unknown" } : { kind: "ok", fileSha: await blobSha(content), url: null };
       },
       commitMessagesSince: async () => ({ complete: true, messages: [...this.commits] }),
       release: async () => {},

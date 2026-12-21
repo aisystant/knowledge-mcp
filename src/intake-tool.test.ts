@@ -4,9 +4,14 @@ import {
   type IntakeToolContext,
 } from "./intake-tool.js";
 import { createDestinationSnapshot, verifyOwner, type EnabledDestination, type VerifiedOwner } from "./layers/intake-destinations.js";
-import { INBOX, key, MemoryJournal, MemoryRepo, SOURCE, WP_INBOX } from "./test-support/intake-fakes.js";
+import { blobSha, INBOX, key, MemoryJournal, MemoryRepo, SOURCE, WP_INBOX } from "./test-support/intake-fakes.js";
 import type { MemoryNoteTestTarget } from "./layers/memory-note-intake.js";
-import { NOTE_ID, proposalText } from "./test-support/memory-note-fixtures.js";
+import { NOTE_ID, proposalText, storedNoteText } from "./test-support/memory-note-fixtures.js";
+
+/** The commit a fake listing was taken at; every read of that reading must ask for it. */
+const LISTED_AT = "c".repeat(40);
+/** A fake listing of names; the sha is a placeholder for names that are never read. */
+const listed = (names: string[]) => ({ commit: LISTED_AT, entries: names.map(name => ({ name, link: false, sha: "e".repeat(40) })) });
 
 vi.mock("./auth.js", async importOriginal => ({
   ...(await importOriginal<typeof import("./auth.js")>()),
@@ -57,6 +62,12 @@ function context(token = "token-1", principalAccountId = "account-1") {
       return journals.get(owner.accountId)!;
     },
     openFile: async target => repo.access(target.path),
+    // The repository's own listing: every file with the sha a read returns for it.
+    listFileNames: async directory => ({
+      commit: LISTED_AT,
+      entries: await Promise.all([...repo.files.entries()].filter(([path]) => path.startsWith(`${directory.path}/`))
+        .map(async ([path, content]) => ({ name: path.slice(directory.path.length + 1), link: false, sha: await blobSha(content) }))),
+    }),
     authorizeWrite: async () => null,
     memoryNoteTargets: [] as MemoryNoteTestTarget[],
     gatewayRequestId: "gw-1",
@@ -515,6 +526,215 @@ describe("handleIntakeToolCall: memory_note test path (WP-589 F29, I-48)", () =>
     const sourceLine = (text: string) => text.split("\n").find(line => line.startsWith("source: "));
     expect(sourceLine(after)).toBe(sourceLine(created));
     expect(after.endsWith("Уточнённый выдуманный факт.\n")).toBe(true);
+  });
+
+  const DERIVED = 'source: { kind: derived, ref: "mac:observation.md", session: "s", observation: { executor: "Кими", role: "критик", method: "сверка" } }';
+  const LEGACY = '{ channel: "import", ref: "tsekh-1:РП-73.md" }';
+
+  it("tells the person before the confirmation what provenance is declared and what is not stored", async () => {
+    const { tool, repo } = await enabled();
+    const derived = memory({ text: proposalText({ header: DERIVED }) });
+    expect(await handleIntakeToolCall(derived, tool)).toMatchObject({ payload: {
+      outcome: "confirmation_required", evidence_ref: "declared", provenance_ignored: ["session"], provenance_codes: ["PROV_DERIVED_UNKNOWN_CONTEXT"],
+    } });
+    await handleIntakeToolCall({ ...derived, action: "confirm" }, tool);
+    expect(repo.files.get(PATH)).toMatch(/ref: "mac:observation\.md".*operation: "intake-operation:[0-9a-f]{32}" \}/);
+  });
+
+  it("reviews the stored version after an edit and withholds the derived note from the startup preview", async () => {
+    const { tool, repo } = await enabled();
+    const derived = memory({ text: proposalText({ header: DERIVED }) });
+    await handleIntakeToolCall(derived, tool);
+    await handleIntakeToolCall({ ...derived, action: "confirm" }, tool);
+    const sha = (await repo.access(PATH).read() as { sha: string }).sha;
+    const edit = memory({ operation_id: "mem-op-2", expected_version: sha, text: proposalText({ body: "Правка." }) });
+    await handleIntakeToolCall(edit, tool);
+    expect(await handleIntakeToolCall({ ...edit, action: "confirm" }, tool)).toMatchObject({
+      payload: { outcome: "done", provenance_codes: ["PROV_DERIVED_UNKNOWN_CONTEXT"], provenance_ignored: [] },
+    });
+    const controlId = "mem_01M9GDD11C4H976P6ZR942YMD3";
+    repo.files.set(`notes/control--${controlId}.md`, storedNoteText({ source: LEGACY, name: "Контроль" }).replace(NOTE_ID, controlId));
+    const edited = (await repo.access(PATH).read() as { sha: string }).sha;
+    expect(await handleIntakeToolCall({ action: "review", source: MEMORY, note_id: NOTE_ID }, tool)).toEqual({ kind: "ok", payload: {
+      success: true, outcome: "ok", note_id: NOTE_ID, sha: edited, version: 2, legacy: false, kind: "derived", under_review: true,
+      stored_evidence: "present", provenance_codes: ["PROV_DERIVED_UNKNOWN_CONTEXT"],
+    } });
+    expect(await handleIntakeToolCall({ action: "startup_preview", source: MEMORY }, tool)).toEqual({ kind: "ok", payload: {
+      success: true, outcome: "ok", reading: "direct_test_stand", notes_read: 2, notes: [{ name: "Контроль", description: "Выдуманное описание" }],
+      omitted: 0, identifiers_found: 0, under_review: 1, unreadable: 0, accepted_conclusions: "not_available",
+    } });
+  });
+
+  it("never replaces a hot note's shown text through an edit without a kind, end to end", async () => {
+    const { tool, repo } = await enabled();
+    await handleIntakeToolCall(memory(), tool);
+    await handleIntakeToolCall(memory({ action: "confirm" }), tool);
+    const hot = repo.files.get(PATH)!.replace("horizon: warm", "horizon: hot");
+    repo.files.set(PATH, hot);
+    const sha = (await repo.access(PATH).read() as { sha: string }).sha;
+    const text = proposalText().replace(/^description: .*$/m, 'description: "Вывод под видом заметки"');
+    const edit = memory({ operation_id: "mem-op-2", expected_version: sha, text });
+    await handleIntakeToolCall(edit, tool);
+    expect(await handleIntakeToolCall({ ...edit, action: "confirm" }, tool)).toMatchObject({ payload: { outcome: "failed" } });
+    expect(repo.files.get(PATH)).toBe(hot);
+    const preview = await handleIntakeToolCall({ action: "startup_preview", source: MEMORY }, tool);
+    expect(JSON.stringify(preview)).toContain("Вымышленная заметка для пробы");
+    expect(JSON.stringify(preview)).not.toContain("Вывод под видом заметки");
+  });
+
+  it("gives an edit's codes only for the version the answer is about", async () => {
+    const { tool, repo } = await enabled();
+    const derived = memory({ text: proposalText({ header: DERIVED }) });
+    await handleIntakeToolCall(derived, tool);
+    await handleIntakeToolCall({ ...derived, action: "confirm" }, tool);
+    const sha = (await repo.access(PATH).read() as { sha: string }).sha;
+    const edit = memory({ operation_id: "mem-op-2", expected_version: sha, text: proposalText({ body: "Правка." }) });
+    const changeByOwner = () => repo.files.set(PATH, `${repo.files.get(PATH)}Строка владельца.\n`);
+    const shown = repo.files.get(PATH)!;
+
+    changeByOwner();
+    const stale = await handleIntakeToolCall(edit, tool);
+    expect(stale).toMatchObject({ payload: { outcome: "confirmation_required" } });
+    expect((stale as { payload: object }).payload).not.toHaveProperty("provenance_codes");
+
+    repo.files.set(PATH, shown);
+    expect(await handleIntakeToolCall(edit, tool)).toMatchObject({ payload: { provenance_codes: ["PROV_DERIVED_UNKNOWN_CONTEXT"] } });
+    await handleIntakeToolCall({ ...edit, action: "confirm" }, tool);
+    changeByOwner();
+    const replay = await handleIntakeToolCall({ ...edit, action: "confirm" }, tool);
+    expect(replay).toMatchObject({ payload: { outcome: "done", idempotent_replay: true } });
+    expect((replay as { payload: object }).payload).not.toHaveProperty("provenance_codes");
+  });
+
+  it("opens nothing for the codes of a refused edit, and keeps the receipt of a written one when reading them fails", async () => {
+    const { tool, repo } = await enabled();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await handleIntakeToolCall(memory(), tool);
+    await handleIntakeToolCall(memory({ action: "confirm" }), tool);
+    const sha = (await repo.access(PATH).read() as { sha: string }).sha;
+    const edit = memory({ operation_id: "mem-op-2", expected_version: sha, text: proposalText({ body: "Правка." }) });
+
+    const openFile = vi.fn(tool.openFile);
+    const denied = await handleIntakeToolCall(edit, { ...tool, openFile, authorizeWrite: async () => ({ code: -32003 }) });
+    expect(denied).toMatchObject({ kind: "denied" });
+    expect(openFile).not.toHaveBeenCalled();
+
+    await handleIntakeToolCall(edit, tool);
+    const failing: typeof tool.openFile = async target => {
+      if (repo.puts > 1) throw new TypeError("network");
+      return tool.openFile(target);
+    };
+    const written = await handleIntakeToolCall({ ...edit, action: "confirm" }, { ...tool, openFile: failing });
+    expect(written).toMatchObject({ payload: { success: true, outcome: "done" } });
+    expect((written as { payload: object }).payload).not.toHaveProperty("provenance_codes");
+    expect(repo.puts).toBe(2);
+  });
+
+  it("names no file, address or body of an unreadable note in the answer or the log", async () => {
+    const { tool, repo } = await enabled();
+    const logs = [vi.spyOn(console, "info"), vi.spyOn(console, "error")].map(spy => spy.mockImplementation(() => {}));
+    repo.files.set(`notes/РП-73--${NOTE_ID}.md`, storedNoteText({ source: '{ channel: "c", ref: "mac:secret.md"' }) + "секретное тело");
+    const answers = [
+      await handleIntakeToolCall({ action: "review", source: MEMORY, note_id: NOTE_ID }, tool),
+      await handleIntakeToolCall({ action: "startup_preview", source: MEMORY }, tool),
+    ];
+    expect(answers).toMatchObject([{ payload: { outcome: "unreadable" } }, { payload: { outcome: "ok", notes: [], unreadable: 1 } }]);
+    expect(JSON.stringify([answers, logs.map(log => log.mock.calls)])).not.toMatch(/РП-73|секретное|secret\.md/);
+  });
+
+  it("reads nothing outside the test destination, without the scope or with another repository", async () => {
+    const { tool, settings } = await enabled();
+    const list = vi.spyOn(tool, "listFileNames");
+    const calls = [{ action: "review", source: MEMORY, note_id: NOTE_ID }, { action: "startup_preview", source: MEMORY }];
+    for (const call of calls) {
+      expect(await handleIntakeToolCall({ ...call, source: "tester/PD-memory" }, tool)).toMatchObject({ payload: { outcome: "kind_not_available" } });
+      expect(await handleIntakeToolCall(call, { ...tool, authorizeWrite: async () => ({ code: -32003 }) })).toMatchObject({ kind: "denied" });
+      settings.writable = false;
+      expect(await handleIntakeToolCall(call, tool)).toMatchObject({ payload: { outcome: "no_access" } });
+      settings.writable = true;
+    }
+    expect(list).not.toHaveBeenCalled();
+    expect(await handleIntakeToolCall({ action: "review", source: MEMORY, note_id: "../x" }, tool)).toMatchObject({ kind: "invalid" });
+  });
+
+  it("reads every file of a review or a preview at the commit the list was taken at", async () => {
+    const { tool, repo } = await enabled();
+    repo.files.set(PATH, "x");
+    const refs: Array<string | undefined> = [];
+    const openFile: IntakeToolContext["openFile"] = async target => {
+      const file = repo.access(target.path);
+      return { ...file, read: async ref => { refs.push(ref); return file.read(ref); } };
+    };
+    await handleIntakeToolCall({ action: "review", source: MEMORY, note_id: NOTE_ID }, { ...tool, openFile });
+    await handleIntakeToolCall({ action: "startup_preview", source: MEMORY }, { ...tool, openFile });
+    expect(refs.length).toBeGreaterThanOrEqual(2);
+    expect(refs.every(ref => ref === LISTED_AT)).toBe(true);
+  });
+
+  it("lists the notes on the branch the target check accepted", async () => {
+    const { tool } = await enabled();
+    const list = vi.spyOn(tool, "listFileNames");
+    await handleIntakeToolCall({ action: "startup_preview", source: MEMORY }, tool);
+    await handleIntakeToolCall({ action: "review", source: MEMORY, note_id: NOTE_ID }, tool);
+    expect(list.mock.calls.map(call => call[1])).toEqual([TARGET.branch, TARGET.branch]);
+  });
+
+  it("refuses a review and a preview when a note file is a link, naming it by note id and never by file name", async () => {
+    const { tool, repo } = await enabled();
+    repo.files.set(PATH, storedNoteText({ source: '{ channel: "c", ref: "r" }' }));
+    const withLink = { ...tool, listFileNames: async () => ({ commit: LISTED_AT, entries: [
+      { name: `РП-73-ссылка--${NOTE_ID}.md`, link: true, sha: "f".repeat(40) },
+      { name: "без-id.md", link: true, sha: "f".repeat(40) },
+    ] }) };
+    const answers = [
+      await handleIntakeToolCall({ action: "startup_preview", source: MEMORY }, withLink),
+      await handleIntakeToolCall({ action: "review", source: MEMORY, note_id: NOTE_ID }, withLink),
+    ];
+    for (const answer of answers) expect(answer).toMatchObject({ payload: { success: false, outcome: "link_in_notes", links: 2, note_ids: [NOTE_ID] } });
+    expect(JSON.stringify(answers)).not.toMatch(/РП-73|ссылка--|без-id/);
+  });
+
+  it("refuses a file whose read at the listed commit is not the blob the listing recorded", async () => {
+    const { tool, repo } = await enabled();
+    repo.files.set(PATH, storedNoteText({ source: '{ channel: "c", ref: "r" }' }));
+    const name = PATH.slice("notes/".length);
+    const stale = { ...tool, listFileNames: async () => ({ commit: LISTED_AT, entries: [{ name, link: false, sha: "0".repeat(40) }] }) };
+    expect(await handleIntakeToolCall({ action: "startup_preview", source: MEMORY }, stale)).toMatchObject({ payload: { outcome: "github_unavailable" } });
+    expect(await handleIntakeToolCall({ action: "review", source: MEMORY, note_id: NOTE_ID }, stale)).toMatchObject({ payload: { outcome: "github_unavailable" } });
+  });
+
+  it("refuses a partial preview: an unlisted, oversized or unread store is not shown as an empty one", async () => {
+    const { tool, repo } = await enabled();
+    const preview = (over: Partial<IntakeToolContext> = {}) => handleIntakeToolCall({ action: "startup_preview", source: MEMORY }, { ...tool, ...over });
+    expect(await preview({ listFileNames: async () => null })).toMatchObject({ payload: { outcome: "github_unavailable" } });
+    expect(await preview({ listFileNames: async () => listed(["gone.md"]) })).toMatchObject({ payload: { outcome: "github_unavailable" } });
+    const answering = (read: unknown) => ({ read: async () => read, release: async () => {} }) as unknown as Awaited<ReturnType<IntakeToolContext["openFile"]>>;
+    repo.files.set(PATH, "x");
+    // GitHub's "too large" counts only for the blob the tree listed; about another blob it is a failed read.
+    const tooLarge = answering({ state: "too_large", sha: await blobSha("x") });
+    expect(await preview({ openFile: async () => tooLarge })).toMatchObject({ payload: { outcome: "file_too_large" } });
+    const review = { action: "review", source: MEMORY, note_id: NOTE_ID };
+    expect(await handleIntakeToolCall(review, { ...tool, openFile: async () => tooLarge })).toMatchObject({ payload: { outcome: "file_too_large" } });
+    // A large file and a failed read in one snapshot: the failed read is named, not hidden behind the size.
+    repo.files.set(`notes/zz--mem_01M9GDD11C4H976P6ZR942YMD3.md`, "y");
+    const mixed: IntakeToolContext["openFile"] = async target => (target.path === PATH ? tooLarge : answering({ state: "missing" }));
+    expect(await preview({ openFile: mixed })).toMatchObject({ payload: { outcome: "github_unavailable" } });
+    repo.files.delete(`notes/zz--mem_01M9GDD11C4H976P6ZR942YMD3.md`);
+    for (const failed of [answering({ state: "too_large", sha: "0".repeat(40) }), answering({ state: "too_large" }), answering({ state: "missing" })]) {
+      expect(await preview({ openFile: async () => failed })).toMatchObject({ payload: { outcome: "github_unavailable" } });
+      // A file the tree of this commit lists cannot be "not found": a failed read is not a missing note.
+      expect(await handleIntakeToolCall(review, { ...tool, openFile: async () => failed })).toMatchObject({ payload: { outcome: "github_unavailable" } });
+    }
+    repo.files.set(`notes/copy--${NOTE_ID}.md`, "x");
+    expect(await handleIntakeToolCall(review, tool)).toMatchObject({ payload: { outcome: "ambiguous" } });
+    expect(await preview()).toMatchObject({ payload: { outcome: "ambiguous" } });
+    // An id-like piece earlier in the name does not hide the duplicate.
+    const names = [`a--mem_A--${NOTE_ID}.md`, `b--${NOTE_ID}.md`];
+    expect(await preview({ listFileNames: async () => listed(names) })).toMatchObject({ payload: { outcome: "ambiguous" } });
+    expect(await handleIntakeToolCall(review, { ...tool, listFileNames: async () => listed(names) })).toMatchObject({ payload: { outcome: "ambiguous" } });
+    expect(await handleIntakeToolCall({ ...review, note_id: "mem_01M9GDD11C4H976P6ZR942YMD3" }, tool)).toMatchObject({ payload: { outcome: "not_found" } });
+    for (let i = 0; i < 21; i++) repo.files.set(`notes/${i}.md`, "x");
+    expect(await preview()).toMatchObject({ payload: { outcome: "too_many_notes" } });
   });
 
   it("re-checks the repository on every call, quarantines secrets, refuses hot and offers no undo", async () => {

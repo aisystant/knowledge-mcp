@@ -39,8 +39,10 @@ import { WP_INBOX_REMOVER, wpCardPath, wpInboxFormat } from "./wp-inbox-format.j
 import { isVerifiedOwner, spendConsumedIntake, type AdmittedIntake, type DestinationKind, type VerifiedOwner } from "./intake-destinations.js";
 import { INTAKE_SCREEN_RULES_VERSION } from "./intake-screen.js";
 import {
-  memoryNoteFormat, memoryNoteProvenanceCodes, type MemoryNoteProposal, type MemoryNoteWrite,
+  memoryNoteFormat, memoryNoteProvenanceNotice, newMemoryNoteProvenanceCodes, type MemoryNoteProposal, type MemoryNoteProvenanceNotice,
+  type MemoryNoteWrite,
 } from "./memory-note-intake.js";
+import { storedProvenanceWarnings } from "./memory-note-read.js";
 
 export const INTAKE_MAX_TEXT_CHARS = NOTE_MAX_TEXT_CHARS;
 export const INTAKE_FINGERPRINT_VERSION = "intake-fingerprint-2";
@@ -129,7 +131,7 @@ export interface IntakeDestinationRef {
   path: string;
 }
 
-export interface IntakeResult {
+export interface IntakeResult extends Partial<MemoryNoteProvenanceNotice> {
   success: boolean;
   outcome: IntakeOutcome;
   operation_id: string;
@@ -141,7 +143,7 @@ export interface IntakeResult {
   removed_after_write?: boolean;
   /** Only with outcome scope_denied: the guard's deny payload. */
   deny?: unknown;
-  /** memory_note only: provenance warnings of the source the note carries (warning mode). */
+  /** memory_note only: provenance warnings of the source the note carries (warning mode); absent when that version of an edited note could not be read. */
   provenance_codes?: string[];
   message: string;
 }
@@ -310,17 +312,47 @@ function memoryNoteWriteOf(
   memoryNote: NonNullable<StoreIntakeRequest["memoryNote"]>, route: IntakeRoute | null, markerId: string,
 ): MemoryNoteWrite {
   const via = route ?? "unknown";
-  return { ...memoryNote, channel: `platform-intake:${via}`, ref: `intake-operation:${markerId}`, authorAgent: `${via}-window` };
+  return { ...memoryNote, channel: `platform-intake:${via}`, operation: `intake-operation:${markerId}`, authorAgent: `${via}-window` };
 }
 
 /** The single storing entry for an admitted intake: inbox, wp_inbox and the memory_note test path. */
 export async function storeAdmittedIntake(deps: IntakeDependencies, request: StoreIntakeRequest): Promise<IntakeResult> {
   const result = await storeIntake(deps, request);
   if (result.destination?.kind !== "memory_note" || !request.memoryNote) return result;
-  const codes = memoryNoteProvenanceCodes(memoryNoteWriteOf(request.memoryNote, request.route, await noteMarkerId(request.owner.accountId, String(request.operationId))));
+  const codes = request.memoryNote.expectedVersion === null
+    ? newMemoryNoteProvenanceCodes(memoryNoteWriteOf(request.memoryNote, request.route, await noteMarkerId(request.owner.accountId, String(request.operationId))))
+    : await editedNoteCodes(deps, result.destination, editedVersion(result, request.memoryNote.expectedVersion));
   // Only known codes reach the log: no text, ids or paths.
-  if (codes.length) console.info(JSON.stringify({ event: "intake_memory_provenance", outcome: result.outcome, codes }));
-  return { ...result, provenance_codes: codes };
+  if (codes?.length) console.info(JSON.stringify({ event: "intake_memory_provenance", outcome: result.outcome, codes }));
+  return { ...result, ...(codes ? { provenance_codes: codes } : {}), ...memoryNoteProvenanceNotice(request.memoryNote) };
+}
+
+/** The file version an edit's answer is about; null when there is none (a refusal, an unknown outcome): nothing is opened or told about the note. */
+function editedVersion(result: IntakeResult, shownVersion: string): string | null {
+  if (result.outcome === "confirmation_required") return shownVersion;
+  return result.outcome === "done" ? result.sha ?? null : null;
+}
+
+/**
+ * An edit keeps the stored source line, so its warnings are those of the note in the repository,
+ * read only from that exact version: the owner may have changed the file in between.
+ * Never throws: the write may already have landed, and a warning must not cost its receipt.
+ */
+async function editedNoteCodes(deps: IntakeDependencies, target: NoteTargetRef, version: string | null): Promise<string[] | null> {
+  if (version === null) return null;
+  try {
+    const file = await deps.openFile({ source: target.source, path: target.path });
+    if (!file) return null;
+    try {
+      const read = await file.read();
+      return read.state === "exists" && read.sha === version ? storedProvenanceWarnings(read.content) : null;
+    } finally {
+      await file.release();
+    }
+  } catch (err) {
+    console.error(JSON.stringify({ event: "intake_memory_codes_failed", error: err instanceof Error ? err.name : "unknown" }));
+    return null;
+  }
 }
 
 async function storeIntake(deps: IntakeDependencies, request: StoreIntakeRequest): Promise<IntakeResult> {
