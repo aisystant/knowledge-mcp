@@ -155,8 +155,8 @@ export interface IntakeToolContext {
   openJournal(owner: VerifiedOwner): IntakeJournal;
   openAcceptances(owner: VerifiedOwner): AcceptanceStore;
   openFile(target: NoteTargetRef): Promise<NoteFileAccess | null>;
-  /** File names directly in a directory of the source; null when it cannot be listed in full. */
-  listFileNames(directory: NoteTargetRef): Promise<string[] | null>;
+  /** File names directly in a directory of the source, with the commit they were listed at; null when it cannot be listed in full. */
+  listFileNames(directory: NoteTargetRef): Promise<{ commit: string; names: string[] } | null>;
   /** The same write-scope check personal_write gets, on the destination; null = allowed. */
   authorizeWrite(target: NoteTargetRef): Promise<unknown | null>;
   /** The gateway's X-Request-Id, when it is a well-formed id. */
@@ -213,12 +213,12 @@ async function dispatch(action: IntakeAction | "other", args: Record<string, unk
     case "undo":
       return fromResult(await undoIntake(dependencies(tool, owner), { owner, operationId: args.operation_id as string }));
     case "review":
-      return withReadableNotes(tool, owner, args.source as string, names => reviewNote(tool, owner, args, names));
+      return withReadableNotes(tool, owner, args.source as string, (names, commit) => reviewNote(tool, owner, args, names, commit));
     case "startup_preview":
-      return withReadableNotes(tool, owner, args.source as string, names => startupPreview(tool, owner, args.source as string, names));
+      return withReadableNotes(tool, owner, args.source as string, (names, commit) => startupPreview(tool, owner, args.source as string, names, commit));
     case "accept":
     case "confirm_accept":
-      return withReadableNotes(tool, owner, args.source as string, names => acceptNote(tool, owner, args, names, action === "confirm_accept"));
+      return withReadableNotes(tool, owner, args.source as string, (names, commit) => acceptNote(tool, owner, args, names, commit, action === "confirm_accept"));
   }
 }
 
@@ -245,7 +245,7 @@ function readRefusal(outcome: string, message: string, extra: object = {}): Inta
  * exact repository and branch, and only then the list of note files, in file name order.
  */
 async function withReadableNotes(
-  tool: IntakeToolContext, owner: VerifiedOwner, source: string, read: (names: string[]) => Promise<IntakeToolResponse>,
+  tool: IntakeToolContext, owner: VerifiedOwner, source: string, read: (names: string[], commit: string) => Promise<IntakeToolResponse>,
 ): Promise<IntakeToolResponse> {
   const directory = { source, path: MEMORY_NOTES_DIRECTORY };
   if (!memoryNoteTestTarget(tool.memoryNoteTargets, owner.accountId, source)) {
@@ -257,21 +257,22 @@ async function withReadableNotes(
   if (target.kind !== "ok") {
     return readRefusal("no_access", SETTING_MESSAGES.not_ready, target.kind === "not_ready" ? { checks: target.checks } : {});
   }
-  const names = await tool.listFileNames(directory);
-  if (!names) return readRefusal("github_unavailable", NOTES_UNAVAILABLE);
-  return read(names.filter(name => name.endsWith(".md")).sort());
+  // Names and files come from one commit: a file added or changed after listing is not mixed in.
+  const listing = await tool.listFileNames(directory);
+  if (!listing) return readRefusal("github_unavailable", NOTES_UNAVAILABLE);
+  return read(listing.names.filter(name => name.endsWith(".md")).sort(), listing.commit);
 }
 
-const NOTES_UNAVAILABLE = "Папка заметок или файл в ней не читается: нет связи, доступа или самой папки.";
+const NOTES_UNAVAILABLE = "Папка заметок или файл в ней не читается: нет связи, доступа или самой папки, либо на месте заметки лежит ссылка, а не обычный файл.";
 const NOTE_NOT_FOUND = "Файла с этим id в имени (…--<id>.md) в папке заметок нет.";
 const NOTE_AMBIGUOUS = "В хранилище несколько файлов с одним id — владельцу нужно оставить один.";
 const NOTE_TOO_LARGE = "Файл заметки больше 1 МБ — служба его не читает.";
 
-async function readNoteFile(tool: IntakeToolContext, source: string, name: string): Promise<NoteFileRead> {
+async function readNoteFile(tool: IntakeToolContext, source: string, name: string, commit: string): Promise<NoteFileRead> {
   const file = await tool.openFile({ source, path: `${MEMORY_NOTES_DIRECTORY}/${name}` });
   if (!file) return { state: "unavailable" };
   try {
-    return await file.read();
+    return await file.read(commit);
   } finally {
     await file.release();
   }
@@ -279,12 +280,12 @@ async function readNoteFile(tool: IntakeToolContext, source: string, name: strin
 
 type FoundNote = { kind: "ok"; file: StoredFile } | { kind: "response"; response: IntakeToolResponse };
 
-async function findNote(tool: IntakeToolContext, source: string, noteId: string, names: string[]): Promise<FoundNote> {
+async function findNote(tool: IntakeToolContext, source: string, noteId: string, names: string[], commit: string): Promise<FoundNote> {
   const refused = (outcome: string, message: string): FoundNote => ({ kind: "response", response: readRefusal(outcome, message) });
   const matches = names.filter(name => noteIdOfFileName(name) === noteId);
   if (matches.length === 0) return refused("not_found", NOTE_NOT_FOUND);
   if (matches.length > 1) return refused("ambiguous", NOTE_AMBIGUOUS);
-  const file = await readNoteFile(tool, source, matches[0]);
+  const file = await readNoteFile(tool, source, matches[0], commit);
   if (file.state === "missing") return refused("not_found", NOTE_NOT_FOUND);
   if (file.state === "too_large") return refused("file_too_large", NOTE_TOO_LARGE);
   if (file.state !== "exists") return refused("github_unavailable", NOTES_UNAVAILABLE);
@@ -292,11 +293,11 @@ async function findNote(tool: IntakeToolContext, source: string, noteId: string,
 }
 
 async function reviewNote(
-  tool: IntakeToolContext, owner: VerifiedOwner, args: Record<string, unknown>, names: string[],
+  tool: IntakeToolContext, owner: VerifiedOwner, args: Record<string, unknown>, names: string[], commit: string,
 ): Promise<IntakeToolResponse> {
   const source = args.source as string;
   const noteId = args.note_id as string;
-  const found = await findNote(tool, source, noteId, names);
+  const found = await findNote(tool, source, noteId, names, commit);
   if (found.kind === "response") return found.response;
   const { file } = found;
   const accepted = (await tool.openAcceptances(owner).acceptedShas(source)).has(file.sha);
@@ -306,11 +307,11 @@ async function reviewNote(
 }
 
 async function acceptNote(
-  tool: IntakeToolContext, owner: VerifiedOwner, args: Record<string, unknown>, names: string[], confirming: boolean,
+  tool: IntakeToolContext, owner: VerifiedOwner, args: Record<string, unknown>, names: string[], commit: string, confirming: boolean,
 ): Promise<IntakeToolResponse> {
   const source = args.source as string;
   const noteId = args.note_id as string;
-  const found = await findNote(tool, source, noteId, names);
+  const found = await findNote(tool, source, noteId, names, commit);
   if (found.kind === "response") return found.response;
   return { kind: "ok", payload: await acceptConclusion(tool.openAcceptances(owner), {
     accountId: owner.accountId, operationId: args.operation_id as string, source, noteId,
@@ -318,14 +319,14 @@ async function acceptNote(
   }, found.file) };
 }
 
-async function startupPreview(tool: IntakeToolContext, owner: VerifiedOwner, source: string, names: string[]): Promise<IntakeToolResponse> {
+async function startupPreview(tool: IntakeToolContext, owner: VerifiedOwner, source: string, names: string[], commit: string): Promise<IntakeToolResponse> {
   // A partial reading would pass off a missing note as an excluded one, so it is refused whole.
   if (names.length > PREVIEW_MAX_FILES) {
     return readRefusal("too_many_notes", `На стенде больше ${PREVIEW_MAX_FILES} заметок — полная сводка прямым чтением не собирается.`);
   }
   const ids = names.map(noteIdOfFileName).filter(id => id !== null);
   if (new Set(ids).size < ids.length) return readRefusal("ambiguous", NOTE_AMBIGUOUS);
-  const files = await Promise.all(names.map(async name => ({ name, read: await readNoteFile(tool, source, name) })));
+  const files = await Promise.all(names.map(async name => ({ name, read: await readNoteFile(tool, source, name, commit) })));
   const stored: NoteFile[] = [];
   for (const { name, read: file } of files) {
     if (file.state === "too_large") return readRefusal("file_too_large", NOTE_TOO_LARGE);

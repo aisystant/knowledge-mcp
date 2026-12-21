@@ -1,11 +1,18 @@
-import { describe, expect, it } from "vitest";
-import { classifyNoteRead, directoryFileNames } from "./notes-github.js";
+import { describe, expect, it, vi } from "vitest";
+import { classifyNoteRead, createNoteFileAccessFactory, directoryFileNames } from "./notes-github.js";
+import type { PersonalEnv, UserContext } from "./personal.js";
+
+vi.mock("./personal.js", async importOriginal => ({
+  ...await importOriginal<typeof import("./personal.js")>(),
+  getInstallationToken: async () => "token",
+}));
 
 const entry = (name: string, type = "file") => ({ name, type });
 
 describe("directoryFileNames", () => {
-  it("keeps only files", async () => {
-    expect(await directoryFileNames(Response.json([entry("a.md"), entry("sub", "dir"), entry("link", "symlink"), entry("module", "submodule")]))).toEqual(["a.md"]);
+  it("keeps files and links, so a link is read and refused instead of quietly skipped", async () => {
+    expect(await directoryFileNames(Response.json([entry("a.md"), entry("sub", "dir"), entry("link.md", "symlink"), entry("module", "submodule")])))
+      .toEqual(["a.md", "link.md"]);
   });
 
   it("gives no list when GitHub fails or hides the directory, answers for a file, or may have cut the directory", async () => {
@@ -57,5 +64,67 @@ describe("classifyNoteRead", () => {
     ["no body", null],
   ])("does not read %s as the note", async (_case, body) => {
     expect(await classifyNoteRead(body, path)).toEqual({ state: "unavailable" });
+  });
+});
+
+describe("listFileNames of a note directory", () => {
+  const ctx = {
+    userId: "u1", sourceNames: ["PD-memory"],
+    sources: [{ source: "PD-memory", githubOwner: "tester", githubRepo: "PD-memory", pathPrefix: "" }],
+  } as unknown as UserContext;
+  const repo = "https://api.github.com/repos/tester/PD-memory";
+  const HEAD = "d".repeat(40);
+
+  function github(answers: Record<string, Response>): { fetch: typeof fetch; urls: string[] } {
+    const urls: string[] = [];
+    return {
+      urls,
+      fetch: (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        urls.push(url);
+        return answers[url]?.clone() ?? new Response("", { status: 404 });
+      }) as typeof fetch,
+    };
+  }
+
+  const answers = (): Record<string, Response> => ({
+    [repo]: Response.json({ default_branch: "main" }),
+    [`${repo}/branches/main`]: Response.json({ commit: { sha: HEAD } }),
+    [`${repo}/contents/notes?ref=${HEAD}`]: Response.json([entry("a.md")]),
+  });
+
+  async function list(over: Record<string, Response> = {}) {
+    const api = github({ ...answers(), ...over });
+    const open = createNoteFileAccessFactory({} as PersonalEnv, ctx, api.fetch);
+    const access = await open({ source: "PD-memory", path: "notes" });
+    try {
+      return { listing: await access!.listFileNames(), urls: api.urls };
+    } finally {
+      await access!.release();
+    }
+  }
+
+  it("lists the directory at the head commit of the default branch and returns that commit", async () => {
+    const { listing, urls } = await list();
+    expect(listing).toEqual({ commit: HEAD, names: ["a.md"] });
+    expect(urls).toEqual([repo, `${repo}/branches/main`, `${repo}/contents/notes?ref=${HEAD}`]);
+  });
+
+  it.each([
+    ["the repository is unreadable", { [repo]: new Response("", { status: 404 }) }],
+    ["the branch is unreadable", { [`${repo}/branches/main`]: new Response("", { status: 500 }) }],
+    ["the branch names no commit", { [`${repo}/branches/main`]: Response.json({ commit: {} }) }],
+    ["the directory at that commit is unreadable", { [`${repo}/contents/notes?ref=${HEAD}`]: new Response("", { status: 404 }) }],
+  ])("gives no list when %s", async (_case, over) => {
+    expect((await list(over)).listing).toBeNull();
+  });
+
+  it("reads a file at a given commit and on the default branch without one", async () => {
+    const api = github({});
+    const open = createNoteFileAccessFactory({} as PersonalEnv, ctx, api.fetch);
+    const file = (await open({ source: "PD-memory", path: "notes/a.md" }))!;
+    await file.read(HEAD);
+    await file.read();
+    expect(api.urls).toEqual([`${repo}/contents/notes/a.md?ref=${HEAD}`, `${repo}/contents/notes/a.md`]);
   });
 });
