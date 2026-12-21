@@ -8,7 +8,8 @@ vi.mock("./personal.js", async importOriginal => ({
 }));
 
 const SHA = "a".repeat(40);
-const item = (path: string, mode = "100644", sha = SHA) => ({ path, mode, type: mode === "040000" ? "tree" : "blob", sha });
+const TYPE: Record<string, string> = { "040000": "tree", "160000": "commit" };
+const item = (path: string, mode = "100644", sha = SHA) => ({ path, mode, type: TYPE[mode] ?? "blob", sha });
 const tree = (items: unknown[], truncated = false) => Response.json({ sha: SHA, tree: items, truncated });
 
 describe("treeEntries", () => {
@@ -27,6 +28,9 @@ describe("treeEntries", () => {
   it.each([
     ["null", null], ["a string", "a.md"], ["no path", { mode: "100644", sha: SHA }], ["an empty path", item("")], ["a blank path", item(" ")],
     ["a path with a slash", item("a/b.md")], ["the directory itself", item(".", "040000")], ["the parent directory", item("..", "040000")],
+    ["a directory that is a blob", { ...item("d", "040000"), type: "blob" }], ["a file that is a tree", { ...item("b.md"), type: "tree" }],
+    ["a submodule that is a blob", { ...item("m", "160000"), type: "blob" }], ["a submodule that is a tree", { ...item("m", "160000"), type: "tree" }], ["no type", { path: "b.md", mode: "100644", sha: SHA }],
+    ["a repeated name", item("a.md")], ["a repeated name as a directory", item("a.md", "040000")],
     ["no mode", { path: "b.md", sha: SHA }], ["an unknown mode", item("b.md", "100600")], ["no sha", { path: "b.md", mode: "100644" }], ["a short sha", item("b.md", "100644", "abc")],
   ])("gives no list when an entry is malformed: %s", async (_case, malformed) => {
     expect(await treeEntries(tree([item("a.md"), malformed]))).toBeNull();
@@ -45,7 +49,7 @@ describe("classifyNoteRead", () => {
 
   it("reads a regular file at the requested path", async () => {
     expect(await classifyNoteRead(file, path)).toEqual({ state: "exists", sha: NOTE_SHA, content: NOTE });
-    expect(await classifyNoteRead({ ...file, encoding: "none", content: "" }, path)).toEqual({ state: "too_large" });
+    expect(await classifyNoteRead({ ...file, encoding: "none", content: "" }, path)).toEqual({ state: "too_large", sha: NOTE_SHA });
   });
 
   it("reads the sha in upper case, and keeps CRLF and the BOM byte for byte", async () => {

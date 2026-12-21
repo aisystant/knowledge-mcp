@@ -711,11 +711,18 @@ describe("handleIntakeToolCall: memory_note test path (WP-589 F29, I-48)", () =>
     const preview = (over: Partial<IntakeToolContext> = {}) => handleIntakeToolCall({ action: "startup_preview", source: MEMORY }, { ...tool, ...over });
     expect(await preview({ listFileNames: async () => null })).toMatchObject({ payload: { outcome: "github_unavailable" } });
     expect(await preview({ listFileNames: async () => listed(["gone.md"]) })).toMatchObject({ payload: { outcome: "github_unavailable" } });
-    const tooLarge = { read: async () => ({ state: "too_large" as const }), release: async () => {} } as unknown as Awaited<ReturnType<IntakeToolContext["openFile"]>>;
+    const answering = (read: unknown) => ({ read: async () => read, release: async () => {} }) as unknown as Awaited<ReturnType<IntakeToolContext["openFile"]>>;
     repo.files.set(PATH, "x");
+    // GitHub's "too large" counts only for the blob the tree listed; about another blob it is a failed read.
+    const tooLarge = answering({ state: "too_large", sha: await blobSha("x") });
     expect(await preview({ openFile: async () => tooLarge })).toMatchObject({ payload: { outcome: "file_too_large" } });
     const review = { action: "review", source: MEMORY, note_id: NOTE_ID };
     expect(await handleIntakeToolCall(review, { ...tool, openFile: async () => tooLarge })).toMatchObject({ payload: { outcome: "file_too_large" } });
+    for (const failed of [answering({ state: "too_large", sha: "0".repeat(40) }), answering({ state: "too_large" }), answering({ state: "missing" })]) {
+      expect(await preview({ openFile: async () => failed })).toMatchObject({ payload: { outcome: "github_unavailable" } });
+      // A file the tree of this commit lists cannot be "not found": a failed read is not a missing note.
+      expect(await handleIntakeToolCall(review, { ...tool, openFile: async () => failed })).toMatchObject({ payload: { outcome: "github_unavailable" } });
+    }
     repo.files.set(`notes/copy--${NOTE_ID}.md`, "x");
     expect(await handleIntakeToolCall(review, tool)).toMatchObject({ payload: { outcome: "ambiguous" } });
     expect(await preview()).toMatchObject({ payload: { outcome: "ambiguous" } });
