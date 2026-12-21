@@ -93,7 +93,8 @@ export interface NoteStore {
 export type NoteFileRead =
   | { state: "exists"; content: string; sha: string }
   | { state: "missing" }
-  | { state: "too_large" }
+  /** GitHub's sha of the file it did not send, when it named one. */
+  | { state: "too_large"; sha?: string }
   | { state: "unavailable" };
 
 export type NotePutResult =

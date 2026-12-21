@@ -277,8 +277,14 @@ async function readNoteFile(tool: IntakeToolContext, source: string, name: strin
   if (!file) return { state: "unavailable" };
   try {
     const read = await file.read(listing.commit);
-    // The read must be the very blob the listing recorded for this name.
-    return read.state === "exists" && read.sha.toLowerCase() !== listing.shas.get(name) ? { state: "unavailable" } : read;
+    // The name is in the tree of this commit, so "not found" there is a failed read, not a missing note.
+    if (read.state === "missing") return { state: "unavailable" };
+    // The answer must be about the very blob the listing recorded for this name, also when it is too large.
+    const listed = listing.shas.get(name);
+    if ((read.state === "exists" || read.state === "too_large") && (listed === undefined || read.sha?.toLowerCase() !== listed)) {
+      return { state: "unavailable" };
+    }
+    return read;
   } finally {
     await file.release();
   }
@@ -289,7 +295,6 @@ async function reviewNote(tool: IntakeToolContext, source: string, noteId: strin
   if (matches.length === 0) return readRefusal("not_found", NOTE_NOT_FOUND);
   if (matches.length > 1) return readRefusal("ambiguous", NOTE_AMBIGUOUS);
   const file = await readNoteFile(tool, source, matches[0], listing);
-  if (file.state === "missing") return readRefusal("not_found", NOTE_NOT_FOUND);
   if (file.state === "too_large") return readRefusal("file_too_large", NOTE_TOO_LARGE);
   if (file.state !== "exists") return readRefusal("github_unavailable", NOTES_UNAVAILABLE);
   const review = reviewStoredNote(file.content, noteId);

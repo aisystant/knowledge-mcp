@@ -82,10 +82,11 @@ export async function classifyNotePut(response: Response): Promise<NotePutResult
   return { kind: "unknown" };
 }
 
-/** Git modes of a directory entry: a regular file, a link, and entries that are not files (directory, submodule). */
-const FILE_MODES: ReadonlySet<unknown> = new Set(["100644", "100755"]);
+/** The object type git records for each mode of a tree entry: files and a link are blobs. */
+const TYPE_OF_MODE: ReadonlyMap<unknown, string> = new Map([
+  ["100644", "blob"], ["100755", "blob"], ["120000", "blob"], ["040000", "tree"], ["160000", "commit"],
+]);
 const LINK_MODE = "120000";
-const NOT_FILE_MODES: ReadonlySet<unknown> = new Set(["040000", "160000"]);
 
 /**
  * Files and links of a git tree answer for one directory; null when the list is not certainly complete.
@@ -98,14 +99,18 @@ export async function treeEntries(response: Response): Promise<DirectoryEntry[] 
   const body = await response.json() as { tree?: unknown; truncated?: unknown };
   if (body.truncated !== false || !Array.isArray(body.tree)) return null;
   const entries: DirectoryEntry[] = [];
+  const seen = new Set<string>();
   for (const item of body.tree as unknown[]) {
     if (typeof item !== "object" || item === null) return null;
-    const { path: name, mode, sha } = item as Record<string, unknown>;
+    const { path: name, mode, type, sha } = item as Record<string, unknown>;
     // A dropped malformed entry could be a note, and the caller would take a partial reading for a full one.
     if (typeof name !== "string" || name.trim().length === 0 || name.includes("/") || name === "." || name === "..") return null;
     if (typeof sha !== "string" || !GIT_BLOB_SHA.test(sha)) return null;
-    if (NOT_FILE_MODES.has(mode)) continue;
-    if (!FILE_MODES.has(mode) && mode !== LINK_MODE) return null;
+    // A mode with another object type (a "directory" that is a blob) is not a tree git can hold.
+    if (!TYPE_OF_MODE.has(mode) || TYPE_OF_MODE.get(mode) !== type) return null;
+    if (seen.has(name)) return null;
+    seen.add(name);
+    if (type !== "blob") continue;
     entries.push({ name, link: mode === LINK_MODE, sha: sha.toLowerCase() });
   }
   return entries;
@@ -123,7 +128,7 @@ export async function classifyNoteRead(body: unknown, fullPath: string): Promise
   if (type !== "file" || path !== fullPath) return { state: "unavailable" };
   if (typeof sha !== "string" || !GIT_BLOB_SHA.test(sha)) return { state: "unavailable" };
   // Files over 1 MB come back without inline content (encoding "none"); never treat that as empty.
-  if (encoding === "none") return { state: "too_large" };
+  if (encoding === "none") return { state: "too_large", sha };
   if (encoding !== "base64" || typeof content !== "string") return { state: "unavailable" };
   const bytes = decodeBase64(content);
   if (await gitBlobSha(bytes) !== sha.toLowerCase()) return { state: "unavailable" };
