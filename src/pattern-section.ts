@@ -1,9 +1,8 @@
 /**
- * WP-608 F35 (K1): read one FPF pattern by its id from the whole-file rows of the FPF source.
+ * Read one identified section from whole-file rows of any platform source.
  *
- * A pattern is the text under a level-2 heading `## <ID> - <title>` (some headings use an em or
- * en dash instead of the hyphen) up to the next level-2 heading. The FPF source also carries the
- * DPF files, so the same lookup serves DPF patterns. The id is matched exactly after
+ * A section is the text under a level-2 heading `## <ID> - <title>` (some headings use an em or
+ * en dash instead of the hyphen) up to the next level-2 heading. The id is matched exactly after
  * normalization: `A.1` never returns `A.1.1` or `A.10`, because the heading must continue with
  * a space and a dash right after the id.
  *
@@ -13,7 +12,6 @@
  * versions.
  */
 
-export const FPF_PATTERN_SOURCE = "FPF";
 export const PATTERN_PAGE_CHARS = 40_000;
 export const NEAREST_PATTERN_LIMIT = 5;
 const CURSOR_VERSION = 1;

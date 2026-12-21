@@ -19,7 +19,7 @@ import {
   parseLimit,
   type ConceptListSqlRow,
 } from "./concept-list.js";
-import { FPF_PATTERN_SOURCE, NEXT_CHUNK_REGEX, PATTERN_ID_HEADING_REGEX, normalizePatternId, patternHeadingRegex, patternSectionRegex, patternTitle, patternPage, endsInsideFence, isPageBoundary, encodePatternCursor, decodePatternCursor, nearestPatternIds } from "./fpf-pattern.js";
+import { NEXT_CHUNK_REGEX, PATTERN_ID_HEADING_REGEX, normalizePatternId, patternHeadingRegex, patternSectionRegex, patternTitle, patternPage, endsInsideFence, isPageBoundary, encodePatternCursor, decodePatternCursor, nearestPatternIds } from "./pattern-section.js";
 import { buildPrivateDocumentResponse, buildPrivateSearchResponse, enforcePrivateReadBudget, privateReadError, privateReadIdError, validateDocumentPageRequest, type ContentField } from "./personal-response-bounds.js";
 export { normalizeSearchResultLimit } from "./search-limits.js";
 /**
@@ -1688,28 +1688,29 @@ async function getDocumentStructure(
   return { filename: doc.filename, headings: documentHeadings(doc.content) };
 }
 
-// --- WP-608 F35 (K1): one FPF pattern by id, paged (see fpf-pattern.ts) ---
+// --- One identified section by id, paged (see pattern-section.ts) ---
 
-interface PatternSectionRow { filename: string; revision: string; occurrences: number; section: string }
+interface PatternSectionRow { source: string; filename: string; revision: string; occurrences: number; section: string }
 
-/** Whole-file rows of the FPF source (chunk rows carry `::` in source_uri) that declare the
- * pattern heading. One regex pass per file cuts the section in the database, so only the
- * pattern leaves it (FPF-Spec.md alone is about 20 MB). Duplicate headings are counted only on
- * a first page: later pages are bound to the revision, which a new duplicate would change. */
-async function findPatternSections(env: Env, patternId: string, filename: string | undefined, countDuplicates: boolean, userId?: string): Promise<PatternSectionRow[]> {
+/** Whole-file platform rows (chunk rows carry `::` in source_uri) that declare the section heading.
+ * One regex pass per file cuts the section in the database, so only the section leaves it.
+ * Duplicate headings are counted only on a first page: later pages are bound to the revision,
+ * which a new duplicate would change. */
+async function findPatternSections(env: Env, patternId: string, source: string | undefined, filename: string | undefined, countDuplicates: boolean, userId?: string): Promise<PatternSectionRow[]> {
   const file = filename ?? null;
+  const requestedSource = source ?? null;
   const rows = await withUserContext(activeDsn(env), userId, (sql) => sql`
-    SELECT filename, revision, section,
+    SELECT source, filename, revision, section,
       CASE WHEN ${countDuplicates}::boolean
         THEN (SELECT count(*) FROM regexp_matches(content, ${patternHeadingRegex(patternId)}, 'g'))
         ELSE 1 END AS occurrences
     FROM (
-      SELECT source_uri AS filename, COALESCE(NULLIF(hash, ''), NULLIF(content_hash, ''), md5(content)) AS revision, content,
+      SELECT source, source_uri AS filename, COALESCE(NULLIF(hash, ''), NULLIF(content_hash, ''), md5(content)) AS revision, content,
         substring(content from ${patternSectionRegex(patternId)}) AS section
       FROM ${sql.unsafe(knowledgeChunkTable)}
-      WHERE source = ${FPF_PATTERN_SOURCE}
-        AND account_id IS NULL
+      WHERE account_id IS NULL
         AND source = ANY(${PLATFORM_ALLOWED_SOURCES_PARAM}::text[])
+        AND (${requestedSource}::text IS NULL OR source = ${requestedSource})
         AND strpos(source_uri, '::') = 0
         AND (${file}::text IS NULL OR source_uri = ${file})
     ) AS candidate
@@ -1717,6 +1718,7 @@ async function findPatternSections(env: Env, patternId: string, filename: string
     ORDER BY filename
   `);
   return rows.map((r) => ({
+    source: r.source as string,
     filename: r.filename as string,
     revision: (r.revision as string) || "",
     occurrences: Number(r.occurrences),
@@ -1724,14 +1726,15 @@ async function findPatternSections(env: Env, patternId: string, filename: string
   }));
 }
 
-/** Every pattern id declared in the FPF source; read only to suggest ids after a miss. */
-async function listPatternIds(env: Env, userId?: string): Promise<string[]> {
+/** Every section id declared in platform sources; read only to suggest ids after a miss. */
+async function listPatternIds(env: Env, source: string | undefined, userId?: string): Promise<string[]> {
+  const requestedSource = source ?? null;
   const rows = await withUserContext(activeDsn(env), userId, (sql) => sql`
     SELECT DISTINCT (regexp_matches(content, ${PATTERN_ID_HEADING_REGEX}, 'g'))[1] AS id
     FROM ${sql.unsafe(knowledgeChunkTable)}
-    WHERE source = ${FPF_PATTERN_SOURCE}
-      AND account_id IS NULL
+    WHERE account_id IS NULL
       AND source = ANY(${PLATFORM_ALLOWED_SOURCES_PARAM}::text[])
+      AND (${requestedSource}::text IS NULL OR source = ${requestedSource})
       AND strpos(source_uri, '::') = 0
   `);
   return rows.map((r) => r.id as string).filter((id) => normalizePatternId(id) === id);
@@ -1753,7 +1756,7 @@ async function completeFencedSection(env: Env, row: PatternSectionRow, userId?: 
           CASE WHEN starts_with(content, ${headingLine}) THEN 1 ELSE strpos(content, ${"\n" + headingLine}) + 1 END
             + ${consumedChars}::int) from ${NEXT_CHUNK_REGEX}) AS chunk
       FROM ${sql.unsafe(knowledgeChunkTable)}
-      WHERE source = ${FPF_PATTERN_SOURCE}
+      WHERE source = ${row.source}
         AND account_id IS NULL
         AND source = ANY(${PLATFORM_ALLOWED_SOURCES_PARAM}::text[])
         AND source_uri = ${row.filename}
@@ -1770,29 +1773,30 @@ async function completeFencedSection(env: Env, row: PatternSectionRow, userId?: 
 }
 
 function patternReadError(id: string | number, errorCode: ToolErrorCode, body: Record<string, unknown>): McpResponse {
-  console.log(JSON.stringify({ event: "fpf_pattern_read", status: body.error, pattern_id: body.pattern_id ?? null }));
+  console.log(JSON.stringify({ event: "pattern_section_read", status: body.error, pattern_id: body.pattern_id ?? null }));
   return toolError(id, body, errorCode);
 }
 
 function revisionChanged(id: string | number, patternId: string, filename: string): McpResponse {
-  return patternReadError(id, "validation", { error: "revision_changed", pattern_id: patternId, filename, message: "The FPF file was re-indexed or removed between pages. Discard the pages read so far and start again without cursor." });
+  return patternReadError(id, "validation", { error: "revision_changed", pattern_id: patternId, filename, message: "The file was re-indexed or removed between pages. Discard the pages read so far and start again without cursor." });
 }
 
-/** get_document(pattern_id[, filename][, cursor]) on the platform FPF source. */
-async function readFpfPattern(id: string | number, env: Env, args: Record<string, unknown>, userId?: string): Promise<McpResponse> {
+/** get_document(pattern_id[, source][, filename][, cursor]) on platform sources. */
+async function readPatternSection(id: string | number, env: Env, args: Record<string, unknown>, userId?: string): Promise<McpResponse> {
   const patternId = normalizePatternId(args.pattern_id);
   if (!patternId) {
-    return patternReadError(id, "validation", { error: "invalid_pattern_id", message: "pattern_id must be a pattern id such as A.1, E.11.PUR or FPF.Reference:12 (letters, digits, '.', ':', '_', '-')." });
+    return patternReadError(id, "validation", { error: "invalid_pattern_id", message: "pattern_id must contain only letters, digits, '.', ':', '_' and '-'." });
   }
   if ((args.format ?? "full") !== "full") {
     return patternReadError(id, "validation", { error: "invalid_argument", pattern_id: patternId, message: "pattern_id reads take no format; use format:'headings' only with filename." });
   }
   if (args.include_sha !== undefined || args.ref !== undefined) {
-    return patternReadError(id, "validation", { error: "invalid_argument", pattern_id: patternId, message: "pattern_id reads the indexed platform FPF; include_sha and ref apply to personal sources only." });
+    return patternReadError(id, "validation", { error: "invalid_argument", pattern_id: patternId, message: "pattern_id reads indexed platform sources; include_sha and ref apply to personal sources only." });
   }
-  if (args.source !== undefined && args.source !== FPF_PATTERN_SOURCE) {
-    return patternReadError(id, "validation", { error: "pattern_id_source_unsupported", pattern_id: patternId, message: `pattern_id reads only the ${FPF_PATTERN_SOURCE} source (FPF-Spec and DPFs); omit source or pass "${FPF_PATTERN_SOURCE}".` });
+  if (args.source !== undefined && (typeof args.source !== "string" || !(PLATFORM_ALLOWED_SOURCES as readonly string[]).includes(args.source))) {
+    return patternReadError(id, "validation", { error: "pattern_id_source_unsupported", pattern_id: patternId, message: "source must name an indexed platform source." });
   }
+  const source = args.source as string | undefined;
   const filename = typeof args.filename === "string" && args.filename ? args.filename : undefined;
   const cursor = args.cursor === undefined ? null : decodePatternCursor(args.cursor);
   if (args.cursor !== undefined && !cursor) {
@@ -1802,26 +1806,26 @@ async function readFpfPattern(id: string | number, env: Env, args: Record<string
     return patternReadError(id, "validation", { error: "cursor_mismatch", pattern_id: patternId, message: "next_cursor belongs to another pattern_id or filename; pass the same pattern_id (and filename) it was issued for." });
   }
 
-  const rows = await findPatternSections(env, patternId, cursor?.filename ?? filename, cursor === null, userId);
+  const rows = await findPatternSections(env, patternId, source, cursor?.filename ?? filename, cursor === null, userId);
   if (cursor && (rows.length !== 1 || rows[0].revision !== cursor.revision)) {
     return revisionChanged(id, patternId, cursor.filename);
   }
   if (rows.length === 0) {
-    const nearest = nearestPatternIds(patternId, await listPatternIds(env, userId));
+    const nearest = nearestPatternIds(patternId, await listPatternIds(env, source, userId));
     const caseOnly = nearest[0]?.toLowerCase() === patternId.toLowerCase() ? ` Ids are case-sensitive: did you mean ${nearest[0]}?` : "";
-    return patternReadError(id, "not_found", { error: "pattern_not_found", pattern_id: patternId, ...(filename ? { filename } : {}), nearest, message: nearest.length ? `No pattern ${patternId}.${caseOnly} Closest ids: ${nearest.join(", ")}.` : `No pattern ${patternId} in ${FPF_PATTERN_SOURCE}.` });
+    return patternReadError(id, "not_found", { error: "pattern_not_found", pattern_id: patternId, ...(source ? { source } : {}), ...(filename ? { filename } : {}), nearest, message: nearest.length ? `No pattern ${patternId}.${caseOnly} Closest ids: ${nearest.join(", ")}.` : `No pattern ${patternId} in the requested platform sources.` });
   }
   if (rows.length > 1 || rows[0].occurrences > 1) {
     const message = rows.length > 1
-      ? "The id heads a section in more than one file; pass filename to choose one."
-      : "The id heads more than one section inside one file; filename cannot choose between them. The FPF source needs fixing.";
-    return patternReadError(id, "validation", { error: "pattern_ambiguous", pattern_id: patternId, candidates: rows.map((r) => ({ filename: r.filename, occurrences: r.occurrences })), message });
+      ? "The id heads a section in more than one file; pass source or filename to choose one."
+      : "The id heads more than one section inside one file; filename cannot choose between them. The source needs fixing.";
+    return patternReadError(id, "validation", { error: "pattern_ambiguous", pattern_id: patternId, candidates: rows.map((r) => ({ source: r.source, filename: r.filename, occurrences: r.occurrences })), message });
   }
 
   const completed = await completeFencedSection(env, rows[0], userId);
   if (completed === "revision_changed") return revisionChanged(id, patternId, rows[0].filename);
   if (completed === "fence_unclosed") {
-    return patternReadError(id, "upstream", { error: "pattern_unreadable", pattern_id: patternId, filename: rows[0].filename, message: `The pattern holds a code block that does not close within ${MAX_FENCE_CONTINUATIONS} heading-like lines; its end cannot be found. The FPF source needs fixing.` });
+    return patternReadError(id, "upstream", { error: "pattern_unreadable", pattern_id: patternId, filename: rows[0].filename, message: `The pattern holds a code block that does not close within ${MAX_FENCE_CONTINUATIONS} heading-like lines; its end cannot be found. The source needs fixing.` });
   }
   const row = completed;
   const offset = cursor?.offset ?? 0;
@@ -1830,7 +1834,7 @@ async function readFpfPattern(id: string | number, env: Env, args: Record<string
   }
   const page = patternPage(row.section, offset);
   const nextCursor = page.nextOffset === null ? null : encodePatternCursor({ patternId, filename: row.filename, revision: row.revision, offset: page.nextOffset });
-  console.log(JSON.stringify({ event: "fpf_pattern_read", status: "ok", pattern_id: patternId, offset, complete: nextCursor === null }));
+  console.log(JSON.stringify({ event: "pattern_section_read", status: "ok", pattern_id: patternId, source: row.source, offset, complete: nextCursor === null }));
   return {
     jsonrpc: "2.0",
     id,
@@ -1840,10 +1844,10 @@ async function readFpfPattern(id: string | number, env: Env, args: Record<string
         text: JSON.stringify({
           pattern_id: patternId,
           title: patternTitle(row.section, patternId),
-          source: FPF_PATTERN_SOURCE,
+          source: row.source,
           filename: row.filename,
           revision: row.revision,
-          github_url: resolveGithubUrl(FPF_PATTERN_SOURCE, row.filename),
+          github_url: resolveGithubUrl(row.source, row.filename),
           total_chars: row.section.length,
           offset,
           complete: nextCursor === null,
@@ -3254,7 +3258,7 @@ export const TOOLS = [
   {
     name: "get_document",
     description:
-      "Get a specific document by filename, or extract its heading structure (table of contents). To read one FPF or DPF pattern whole, pass pattern_id (e.g. \"E.11.PUR\") instead of filename: the answer is JSON {pattern_id, title, filename, revision, total_chars, offset, complete, next_cursor?, content}; while complete is false, call again with the same pattern_id and cursor: next_cursor. Use format=headings to see the outline without reading the full content. For a personal-source document you intend to edit and write back, pass include_sha: true — the returned sha is what write's expected_sha needs to detect a concurrent edit. To read a PRIOR version instead of the current one, pass ref (a commit sha from personal_history, or any git ref GitHub accepts) — this implies a live read the same way include_sha does.",
+      "Get a specific document by filename, or extract its heading structure (table of contents). To read one identified level-2 section whole, pass pattern_id instead of filename; optionally pass source to search only that platform source. The answer is JSON {pattern_id, title, source, filename, revision, total_chars, offset, complete, next_cursor?, content}; while complete is false, call again with the same pattern_id and cursor: next_cursor. Use format=headings to see the outline without reading the full content. For a personal-source document you intend to edit and write back, pass include_sha: true — the returned sha is what write's expected_sha needs to detect a concurrent edit. To read a PRIOR version instead of the current one, pass ref (a commit sha from personal_history, or any git ref GitHub accepts) — this implies a live read the same way include_sha does.",
     inputSchema: {
       type: "object",
       properties: {
@@ -4762,7 +4766,7 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
         }
 
         if (toolName === "get_document") {
-          if (args.pattern_id !== undefined) return await readFpfPattern(id, env, args, userId);
+          if (args.pattern_id !== undefined) return await readPatternSection(id, env, args, userId);
           if (args.cursor !== undefined) {
             return toolError(id, { error: "invalid_argument", message: "cursor continues a pattern_id read; pass it together with pattern_id." }, "validation");
           }

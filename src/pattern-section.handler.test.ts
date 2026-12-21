@@ -2,7 +2,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { handleMcpRequest, TOOLS } from "./index.js";
 import type { Env } from "./index.js";
-import { encodePatternCursor } from "./fpf-pattern.js";
+import { encodePatternCursor } from "./pattern-section.js";
 import { withUserContext } from "./rls.js";
 
 const queries: unknown[][] = [];
@@ -43,7 +43,7 @@ describe("get_document(pattern_id) arguments", () => {
   it.each([
     [{ pattern_id: "A.%" }, "invalid_pattern_id"],
     [{ pattern_id: "A.1", format: "headings" }, "invalid_argument"],
-    [{ pattern_id: "A.1", source: "SPF" }, "pattern_id_source_unsupported"],
+    [{ pattern_id: "A.1", source: "not-a-platform-source" }, "pattern_id_source_unsupported"],
     [{ pattern_id: "A.1", include_sha: true }, "invalid_argument"],
     [{ pattern_id: "A.1", ref: "main" }, "invalid_argument"],
     [{ pattern_id: "A.1", cursor: "start" }, "invalid_cursor"],
@@ -65,7 +65,7 @@ describe("get_document(pattern_id) arguments", () => {
 
 describe("get_document(pattern_id) answers", () => {
   it("returns a short pattern whole, with title, revision and no cursor", async () => {
-    queued = [[{ filename: "FPF-Spec.md", revision: "rev1", occurrences: 1, section: section("E.13", "body") }]];
+    queued = [[{ source: "FPF", filename: "FPF-Spec.md", revision: "rev1", occurrences: 1, section: section("E.13", "body") }]];
     const { isError, body } = await getDocument({ pattern_id: " `E.13` " });
     expect(isError).toBe(false);
     expect(body).toEqual(expect.objectContaining({
@@ -76,16 +76,24 @@ describe("get_document(pattern_id) answers", () => {
     expect(body.github_url).toBe("https://github.com/ailev/FPF/blob/main/FPF-Spec.md");
   });
 
+  it("reads an identified section from any platform source selected by the caller", async () => {
+    queued = [[{ source: "PACK-ecosystem", filename: "ontology.md", revision: "rev1", occurrences: 1, section: section("U.System", "body") }]];
+    const { isError, body } = await getDocument({ pattern_id: "U.System", source: "PACK-ecosystem" });
+    expect(isError).toBe(false);
+    expect(body).toEqual(expect.objectContaining({ pattern_id: "U.System", source: "PACK-ecosystem", filename: "ontology.md" }));
+    expect(queries[0]).toContain("PACK-ecosystem");
+  });
+
   it("pages a long pattern and accepts its own cursor only while the revision holds", async () => {
     const long = section("E.10", Array.from({ length: 30 }, (_, i) => `${i} ${"x".repeat(3000)}`).join("\n\n"));
-    queued = [[{ filename: "FPF-Spec.md", revision: "rev1", occurrences: 1, section: long }]];
+    queued = [[{ source: "FPF", filename: "FPF-Spec.md", revision: "rev1", occurrences: 1, section: long }]];
     const first = (await getDocument({ pattern_id: "E.10" })).body;
     expect(first.complete).toBe(false);
     expect(first.total_chars).toBe(long.length);
 
     const pages = [first];
     while (!pages.at(-1).complete) {
-      queued = [[{ filename: "FPF-Spec.md", revision: "rev1", occurrences: 1, section: long }]];
+      queued = [[{ source: "FPF", filename: "FPF-Spec.md", revision: "rev1", occurrences: 1, section: long }]];
       pages.push((await getDocument({ pattern_id: "E.10", cursor: pages.at(-1).next_cursor })).body);
     }
     expect(pages.length).toBe(3);
@@ -95,14 +103,14 @@ describe("get_document(pattern_id) answers", () => {
     expect(queries.at(-1)).toContain("FPF-Spec.md");
     expect(queries.at(-1)).toContain(false);
 
-    queued = [[{ filename: "FPF-Spec.md", revision: "rev2", occurrences: 1, section: long }]];
+    queued = [[{ source: "FPF", filename: "FPF-Spec.md", revision: "rev2", occurrences: 1, section: long }]];
     const stale = await getDocument({ pattern_id: "E.10", cursor: first.next_cursor });
     expect(stale.body.error).toBe("revision_changed");
   });
 
   it("refuses a well-formed cursor whose offset is not a page boundary", async () => {
     const long = section("E.10", Array.from({ length: 30 }, (_, i) => `${i} ${"x".repeat(3000)}`).join("\n\n"));
-    queued = [[{ filename: "FPF-Spec.md", revision: "rev1", occurrences: 1, section: long }]];
+    queued = [[{ source: "FPF", filename: "FPF-Spec.md", revision: "rev1", occurrences: 1, section: long }]];
     const forged = encodePatternCursor({ patternId: "E.10", filename: "FPF-Spec.md", revision: "rev1", offset: 17 });
     expect((await getDocument({ pattern_id: "E.10", cursor: forged })).body.error).toBe("invalid_cursor");
   });
@@ -110,27 +118,27 @@ describe("get_document(pattern_id) answers", () => {
   it("continues a section the database cut inside a code fence", async () => {
     const cut = "## E.11.PFP - Profile\nintro\n```text\n";
     const rest = "## <Code>.Reference:<n> - <Title>\n```\nafter the example\n";
-    queued = [[{ filename: "FPF-Spec.md", revision: "rev1", occurrences: 1, section: cut }], [{ revision: "rev1", chunk: rest }]];
+    queued = [[{ source: "FPF", filename: "FPF-Spec.md", revision: "rev1", occurrences: 1, section: cut }], [{ revision: "rev1", chunk: rest }]];
     const { body } = await getDocument({ pattern_id: "E.11.PFP" });
     expect(body.content).toBe(cut + rest);
     expect(body.total_chars).toBe((cut + rest).length);
     // the continuation starts after the code points already read, in the same file
     expect(queries[1]).toEqual(expect.arrayContaining([[...cut].length, "FPF-Spec.md", "## E.11.PFP - Profile"]));
 
-    queued = [[{ filename: "FPF-Spec.md", revision: "rev1", occurrences: 1, section: cut }], [{ revision: "rev2", chunk: rest }]];
+    queued = [[{ source: "FPF", filename: "FPF-Spec.md", revision: "rev1", occurrences: 1, section: cut }], [{ revision: "rev2", chunk: rest }]];
     expect((await getDocument({ pattern_id: "E.11.PFP" })).body.error).toBe("revision_changed");
   });
 
   it("returns the text up to the end of the file when a fence never closes there", async () => {
     const cut = "## X.1 - Broken\n```\n";
-    queued = [[{ filename: "DPFs/X.md", revision: "r", occurrences: 1, section: cut }], [{ revision: "r", chunk: "## inside - fence\nlast line" }], [{ revision: "r", chunk: null }]];
+    queued = [[{ source: "FPF", filename: "DPFs/X.md", revision: "r", occurrences: 1, section: cut }], [{ revision: "r", chunk: "## inside - fence\nlast line" }], [{ revision: "r", chunk: null }]];
     const { body } = await getDocument({ pattern_id: "X.1" });
     expect(body.content).toBe(`${cut}## inside - fence\nlast line`);
   });
 
   it("refuses to pass a partial pattern off as whole when the fence outlasts the step limit", async () => {
     const cut = "## X.1 - Endless\n```\n";
-    queued = [[{ filename: "DPFs/X.md", revision: "r", occurrences: 1, section: cut }], ...Array.from({ length: 64 }, (_, i) => [{ revision: "r", chunk: `## line ${i} - in fence\n` }])];
+    queued = [[{ source: "FPF", filename: "DPFs/X.md", revision: "r", occurrences: 1, section: cut }], ...Array.from({ length: 64 }, (_, i) => [{ revision: "r", chunk: `## line ${i} - in fence\n` }])];
     const { isError, errorCode, body } = await getDocument({ pattern_id: "X.1" });
     expect(isError).toBe(true);
     expect(errorCode).toBe("upstream");
@@ -139,14 +147,14 @@ describe("get_document(pattern_id) answers", () => {
 
   it("reports ambiguity across files and within one file", async () => {
     queued = [[
-      { filename: "DPFs/X.md", revision: "a", occurrences: 1, section: section("A.1", "dpf") },
-      { filename: "FPF-Spec.md", revision: "b", occurrences: 1, section: section("A.1", "spec") },
+      { source: "FPF", filename: "DPFs/X.md", revision: "a", occurrences: 1, section: section("A.1", "dpf") },
+      { source: "FPF", filename: "FPF-Spec.md", revision: "b", occurrences: 1, section: section("A.1", "spec") },
     ]];
     const across = (await getDocument({ pattern_id: "A.1" })).body;
     expect(across.error).toBe("pattern_ambiguous");
     expect(across.candidates.map((c: any) => c.filename)).toEqual(["DPFs/X.md", "FPF-Spec.md"]);
 
-    queued = [[{ filename: "FPF-Spec.md", revision: "b", occurrences: 2, section: section("A.1", "spec") }]];
+    queued = [[{ source: "FPF", filename: "FPF-Spec.md", revision: "b", occurrences: 2, section: section("A.1", "spec") }]];
     const within = (await getDocument({ pattern_id: "A.1" })).body;
     expect(within.error).toBe("pattern_ambiguous");
     expect(within.message).toContain("filename cannot choose");

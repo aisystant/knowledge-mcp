@@ -13,7 +13,7 @@ import {
   isPageBoundary,
   NEXT_CHUNK_REGEX,
   PATTERN_PAGE_CHARS,
-} from "./fpf-pattern.js";
+} from "./pattern-section.js";
 
 describe("normalizePatternId", () => {
   it("keeps plain, nested, DPF and reference ids", () => {
