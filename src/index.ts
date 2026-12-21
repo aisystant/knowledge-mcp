@@ -1712,10 +1712,11 @@ async function findPatternSections(env: Env, patternId: string, source: string |
         AND source = ANY(${PLATFORM_ALLOWED_SOURCES_PARAM}::text[])
         AND (${requestedSource}::text IS NULL OR source = ${requestedSource})
         AND strpos(source_uri, '::') = 0
+        AND content ~ ${patternHeadingRegex(patternId)}
         AND (${file}::text IS NULL OR source_uri = ${file})
     ) AS candidate
     WHERE section IS NOT NULL
-    ORDER BY filename
+    ORDER BY source, filename
   `);
   return rows.map((r) => ({
     source: r.source as string,
@@ -1801,6 +1802,9 @@ async function readPatternSection(id: string | number, env: Env, args: Record<st
   const cursor = args.cursor === undefined ? null : decodePatternCursor(args.cursor);
   if (args.cursor !== undefined && !cursor) {
     return patternReadError(id, "validation", { error: "invalid_cursor", pattern_id: patternId, message: "cursor must be a next_cursor returned by a previous pattern_id read; to start, omit cursor." });
+  }
+  if (cursor?.source && !(PLATFORM_ALLOWED_SOURCES as readonly string[]).includes(cursor.source)) {
+    return patternReadError(id, "validation", { error: "invalid_cursor", pattern_id: patternId, message: "cursor names a source outside the platform allowlist; start again without cursor." });
   }
   if (cursor && (cursor.patternId !== patternId || (filename && filename !== cursor.filename) || (source && cursor.source && source !== cursor.source))) {
     return patternReadError(id, "validation", { error: "cursor_mismatch", pattern_id: patternId, message: "next_cursor belongs to another pattern_id, source or filename; pass the same arguments it was issued for." });
@@ -3264,8 +3268,8 @@ export const TOOLS = [
       type: "object",
       properties: {
         filename: { type: "string", description: "Document filename (relative path). Required unless pattern_id is given; with pattern_id it only picks a file when the id is ambiguous." },
-        source: { type: "string", description: "Source name to disambiguate" },
-        pattern_id: { type: "string", maxLength: 64, description: "Platform reads only: the id of one FPF pattern (FPF-Spec or a DPF file), e.g. \"A.1\", \"E.11.PUR\", \"FPF.Reference:12\". Matched exactly: A.1 never returns A.1.1 or A.10. Returns the text from the pattern heading to the next pattern, in pages of up to 40000 characters cut at paragraph boundaries. Errors: pattern_not_found (with nearest ids), pattern_ambiguous (pass filename), pattern_id_source_unsupported (source other than FPF). Not combinable with format=headings." },
+        source: { type: "string", description: "Source name to disambiguate a document, or to restrict a pattern_id read to one platform source" },
+        pattern_id: { type: "string", maxLength: 64, description: "Platform reads only: the id of one identified level-2 section. Matched exactly: A.1 never returns A.1.1 or A.10. Returns the text from the section heading to the next level-2 heading, in pages of up to 40000 characters cut at paragraph boundaries. Errors: pattern_not_found (with nearest ids), pattern_ambiguous (pass source or filename), pattern_id_source_unsupported (source outside the platform allowlist). Not combinable with format=headings." },
         cursor: { type: "string", maxLength: 1024, description: "Platform pattern reads only: next_cursor from the previous pattern_id page, passed with the same pattern_id. On revision_changed the file was re-indexed: discard the pages and start again without cursor." },
         format: {
           type: "string",
@@ -4584,7 +4588,7 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
 
           if (toolName === "get_document") {
             if (args.pattern_id !== undefined) {
-              return privateReadError(id, "invalid_arguments", "pattern_id reads the platform FPF source; call the platform get_document (knowledge_get_document) with pattern_id instead.");
+              return privateReadError(id, "invalid_arguments", "pattern_id reads platform sources; call the platform get_document (knowledge_get_document) with pattern_id instead.");
             }
             const pageError = validateDocumentPageRequest(args);
             if (pageError) return privateReadError(id, pageError.code, pageError.message);
@@ -4772,7 +4776,7 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
             return toolError(id, { error: "invalid_argument", message: "cursor continues a pattern_id read; pass it together with pattern_id." }, "validation");
           }
           if (typeof args.filename !== "string" || !args.filename) {
-            return toolError(id, { error: "invalid_argument", message: "Pass filename, or pattern_id to read one FPF pattern." }, "validation");
+            return toolError(id, { error: "invalid_argument", message: "Pass filename, or pattern_id to read one identified section." }, "validation");
           }
           const format = (args.format as string) || "full";
           if (format === "headings") {

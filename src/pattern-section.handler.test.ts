@@ -6,12 +6,14 @@ import { encodePatternCursor } from "./pattern-section.js";
 import { withUserContext } from "./rls.js";
 
 const queries: unknown[][] = [];
+const queryTexts: string[] = [];
 let queued: unknown[][] = [];
 
 vi.mock("./rls.js", () => ({
   createRequestPool: vi.fn(() => ({ end: async () => undefined })),
   withUserContext: vi.fn(async (_dsn: string, _userId: unknown, fn: (sql: unknown) => Promise<unknown>) => {
     const sql: any = (_strings: TemplateStringsArray, ...values: unknown[]) => {
+      queryTexts.push(_strings.join("?"));
       queries.push(values);
       return Promise.resolve(queued.shift() ?? []);
     };
@@ -34,6 +36,7 @@ const section = (id: string, body: string) => `## ${id} - Title of ${id}\n${body
 
 beforeEach(() => {
   queries.length = 0;
+  queryTexts.length = 0;
   queued = [];
   vi.mocked(withUserContext).mockClear();
   vi.spyOn(console, "log").mockImplementation(() => undefined);
@@ -48,6 +51,8 @@ describe("get_document(pattern_id) arguments", () => {
     [{ pattern_id: "A.1", ref: "main" }, "invalid_argument"],
     [{ pattern_id: "A.1", cursor: "start" }, "invalid_cursor"],
     [{ pattern_id: "A.1", cursor: encodePatternCursor({ patternId: "A.2", filename: "FPF-Spec.md", revision: "r", offset: 5 }) }, "cursor_mismatch"],
+    [{ pattern_id: "A.1", source: "FPF", cursor: encodePatternCursor({ patternId: "A.1", source: "PACK-ecosystem", filename: "shared.md", revision: "r", offset: 5 }) }, "cursor_mismatch"],
+    [{ pattern_id: "A.1", cursor: encodePatternCursor({ patternId: "A.1", source: "not-a-platform-source", filename: "shared.md", revision: "r", offset: 5 }) }, "invalid_cursor"],
   ])("refuses %j with %s before touching the database", async (args, error) => {
     const { isError, errorCode, body } = await getDocument(args);
     expect(isError).toBe(true);
@@ -169,6 +174,26 @@ describe("get_document(pattern_id) answers", () => {
     const within = (await getDocument({ pattern_id: "A.1" })).body;
     expect(within.error).toBe("pattern_ambiguous");
     expect(within.message).toContain("filename cannot choose");
+  });
+
+  it("reports ambiguity between sources and resolves it with source", async () => {
+    queued = [[
+      { source: "FPF", filename: "shared.md", revision: "a", occurrences: 1, section: section("A.1", "first") },
+      { source: "PACK-ecosystem", filename: "shared.md", revision: "b", occurrences: 1, section: section("A.1", "second") },
+    ]];
+    const across = (await getDocument({ pattern_id: "A.1" })).body;
+    expect(across.error).toBe("pattern_ambiguous");
+    expect(across.candidates.map((c: any) => c.source)).toEqual(["FPF", "PACK-ecosystem"]);
+
+    queued = [[{ source: "PACK-ecosystem", filename: "shared.md", revision: "b", occurrences: 1, section: section("A.1", "second") }]];
+    const chosen = (await getDocument({ pattern_id: "A.1", source: "PACK-ecosystem" })).body;
+    expect(chosen.content).toBe(section("A.1", "second"));
+  });
+
+  it("orders candidate sections by source and filename", async () => {
+    queued = [[{ source: "FPF", filename: "a.md", revision: "r", occurrences: 1, section: section("A.1", "body") }]];
+    await getDocument({ pattern_id: "A.1" });
+    expect(queryTexts[0]).toContain("ORDER BY source, filename");
   });
 
   it("answers an unknown id with not_found and the nearest known ids", async () => {
