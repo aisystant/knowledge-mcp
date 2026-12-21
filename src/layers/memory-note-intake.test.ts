@@ -6,6 +6,7 @@ import {
   readPreviousNote, type MemoryNoteProposal,
 } from "./memory-note-intake.js";
 import { parseMemorySource } from "./memory-provenance.js";
+import { previewStartupSection } from "./memory-note-read.js";
 import { NOTE_ID, proposalText } from "../test-support/memory-note-fixtures.js";
 
 function proposal(text = proposalText()): MemoryNoteProposal {
@@ -234,10 +235,27 @@ describe("memoryNoteFormat", () => {
 
   it.each([
     ["horizon", /^horizon: .*$/m, "horizon: Hot"], ["status", /^status: .*$/m, "status: actve"], ["id", /^id: .*$/m, 'id: "mem_123"'],
-  ])("does not edit a note whose %s is outside the format, as the reader does not read it", (_field, line, broken) => {
-    const created = memoryNoteFormat(write(), startedAt, "[t]").insert(null).content;
+    ["author", /^author: .*\n/m, ""], ["created_at", /^created_at: .*\n/m, ""],
+  ])("does not edit a note whose %s is outside the format, and the startup section does not show it either", (_field, line, broken) => {
+    const created = memoryNoteFormat(write(), startedAt, "[t]").insert(null).content.replace("horizon: warm", "horizon: hot");
+    const shown = (content: string) => previewStartupSection([{ name: memoryNotePath("x", NOTE_ID).slice("notes/".length), content }]);
     expect(readPreviousNote(created)).not.toBeNull();
-    expect(readPreviousNote(created.replace(line, broken))).toBeNull();
+    expect(shown(created)).toMatchObject({ notes: [expect.anything()], unreadable: 0 });
+    const damaged = created.replace(line, broken);
+    expect(damaged).not.toBe(created);
+    expect(readPreviousNote(damaged)).toBeNull();
+    expect(shown(damaged)).toMatchObject({ notes: [], unreadable: 1 });
+  });
+
+  it("refuses an edit of a note at the largest safe version before writing, and takes the version below it", async () => {
+    const created = memoryNoteFormat(write(), startedAt, "[t]").insert(null).content;
+    const edit = memoryNoteFormat(write({ expectedVersion: "b".repeat(40) }), new Date("2026-12-19T08:00:00.000Z"), "[t]");
+    const at = (version: number) => created.replace(/^version: .*$/m, `version: ${version}`);
+    expect(await edit.mayReplace!({ content: at(Number.MAX_SAFE_INTEGER), sha: "b".repeat(40) }))
+      .toMatchObject({ kind: "refused", message: expect.stringContaining("наибольший допустимый номер") });
+    expect(await edit.mayReplace!({ content: at(Number.MAX_SAFE_INTEGER - 1), sha: "b".repeat(40) })).toEqual({ kind: "ok" });
+    expect(readPreviousNote(edit.insert(at(Number.MAX_SAFE_INTEGER - 1)).content)).toMatchObject({ version: Number.MAX_SAFE_INTEGER });
+    expect(() => edit.insert(at(Number.MAX_SAFE_INTEGER))).toThrow("largest safe version");
   });
 
   it("does not take a previous version whose created_at is not a timestamp", () => {

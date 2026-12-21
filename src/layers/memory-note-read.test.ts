@@ -50,9 +50,10 @@ describe("previewStartupSection", () => {
     ["an empty id", `id: ${NOTE_ID}`, 'id: ""'], ["a malformed id", NOTE_ID, "mem_123"], ["no id", `id: ${NOTE_ID}\n`, ""],
     ["an unknown horizon", "horizon: hot", "horizon: Hot"], ["an unknown status", "status: active", "status: actve"],
     ["a null status", "status: active", "status: null"], ["an empty status", "status: active", 'status: ""'],
+    ["no author", /^author: .*\n/m, ""], ["no created_at", /^created_at: .*\n/m, ""], ["a created_at that is not a timestamp", /^created_at: .*$/m, "created_at: вчера"],
   ])("counts a hot note with %s as unreadable instead of showing or silently skipping it", (_case, valid, broken) => {
     const text = storedNoteText({ source: PLAIN });
-    expect(text).toContain(valid);
+    expect(text).toMatch(valid);
     expect(previewStartupSection([text])).toMatchObject({ notes: [expect.anything()], unreadable: 0 });
     expect(previewStartupSection([text.replace(valid, broken)])).toMatchObject({ notes: [], unreadable: 1 });
   });

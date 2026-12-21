@@ -23,10 +23,19 @@ const DIRECTORY_MAX_ENTRIES = 1000;
 const COMMIT_SINCE_MARGIN_MS = 10 * 60 * 1000;
 const GIT_BLOB_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 
-/** Strict: invalid UTF-8 throws and the BOM is kept, so a write never silently rewrites such a file. */
-function decodeBase64Utf8(value: string): string {
+function decodeBase64(value: string): Uint8Array {
   const binary = atob(value.replace(/\s/g, ""));
-  return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Uint8Array.from(binary, char => char.charCodeAt(0)));
+  return Uint8Array.from(binary, char => char.charCodeAt(0));
+}
+
+/** The SHA-1 git object id of a blob with these bytes; a repository with SHA-256 ids is never matched, so its files are not read. */
+async function gitBlobSha(bytes: Uint8Array): Promise<string> {
+  const head = new TextEncoder().encode(`blob ${bytes.length}\0`);
+  const object = new Uint8Array(head.length + bytes.length);
+  object.set(head);
+  object.set(bytes, head.length);
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-1", object));
+  return [...digest].map(byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
 function encodeBase64Utf8(value: string): string {
@@ -76,6 +85,26 @@ export async function directoryFileNames(response: Response): Promise<string[] |
   return entries.filter(entry => entry.type === "file").map(entry => entry.name);
 }
 
+/**
+ * Classify a GitHub contents GET answer for one note file. Only a regular file at the requested path
+ * counts. GitHub follows a link to a file and answers as for a file at the requested path, with the
+ * linked file's content but the link's own sha (checked live, 21.12.2026): content whose git blob sha
+ * differs from the answer's sha is never read as the note, so a link put in place of a note between
+ * listing and reading is refused.
+ */
+export async function classifyNoteRead(body: unknown, fullPath: string): Promise<NoteFileRead> {
+  const { type, path, sha, content, encoding } = (typeof body === "object" && body !== null ? body : {}) as Record<string, unknown>;
+  if (type !== "file" || path !== fullPath) return { state: "unavailable" };
+  if (typeof sha !== "string" || !GIT_BLOB_SHA.test(sha)) return { state: "unavailable" };
+  // Files over 1 MB come back without inline content (encoding "none"); never treat that as empty.
+  if (encoding === "none") return { state: "too_large" };
+  if (encoding !== "base64" || typeof content !== "string") return { state: "unavailable" };
+  const bytes = decodeBase64(content);
+  if (await gitBlobSha(bytes) !== sha.toLowerCase()) return { state: "unavailable" };
+  // Strict: invalid UTF-8 throws and the BOM is kept, so a write never silently rewrites such a file.
+  return { state: "exists", sha, content: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes) };
+}
+
 export function createNoteFileAccessFactory(
   env: PersonalEnv,
   ctx: UserContext,
@@ -114,12 +143,7 @@ export function createNoteFileAccessFactory(
         if (response.status === 404) return { state: "missing" };
         if (!response.ok) return { state: "unavailable" };
         try {
-          const body = await response.json() as { sha?: unknown; content?: unknown; encoding?: unknown };
-          if (typeof body.sha !== "string" || !GIT_BLOB_SHA.test(body.sha)) return { state: "unavailable" };
-          // Files over 1 MB come back without inline content (encoding "none"); never treat that as empty.
-          if (body.encoding === "none") return { state: "too_large" };
-          if (body.encoding !== "base64" || typeof body.content !== "string") return { state: "unavailable" };
-          return { state: "exists", sha: body.sha, content: decodeBase64Utf8(body.content) };
+          return await classifyNoteRead(await response.json(), fullPath);
         } catch {
           return { state: "unavailable" };
         }

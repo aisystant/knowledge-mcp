@@ -130,6 +130,16 @@ export function storedStatus(value: unknown): string | null {
   return typeof value === "string" && STATUSES.has(value) ? value : null;
 }
 
+/**
+ * created_at and the author line every note v2 carries; null when either is missing or malformed.
+ * Reading, showing and editing take the same notes: an edit keeps both, so it cannot work without them.
+ */
+export function storedStamp(header: string, values: Record<string, unknown>): { createdAt: string; authorLine: string } | null {
+  const createdAt = values.created_at;
+  const authorLine = rawHeaderLine(header, "author");
+  return typeof createdAt === "string" && ISO_STAMP.test(createdAt) && authorLine ? { createdAt, authorLine } : null;
+}
+
 export function isBlobSha(value: unknown): value is string {
   return typeof value === "string" && BLOB_SHA.test(value);
 }
@@ -359,13 +369,13 @@ export function readPreviousNote(markdown: string): PreviousNote | null {
   const values = headerValues(parts.header);
   if (!values || values.schema_version !== 2 || !isMemoryNoteId(values.id)) return null;
   const version = values.version;
-  const createdAt = values.created_at;
+  const stamp = storedStamp(parts.header, values);
   const horizon = storedHorizon(values.horizon);
   const status = storedStatus(values.status);
-  const authorLine = rawHeaderLine(parts.header, "author");
   const sourceLine = rawHeaderLine(parts.header, "source");
-  if (!Number.isSafeInteger(version) || (version as number) < 1 || typeof createdAt !== "string" || !ISO_STAMP.test(createdAt) ||
-      !authorLine || !sourceLine || horizon === null || status === null || typeof values.name !== "string" || typeof values.description !== "string") return null;
+  if (!Number.isSafeInteger(version) || (version as number) < 1 || !stamp ||
+      !sourceLine || horizon === null || status === null || typeof values.name !== "string" || typeof values.description !== "string") return null;
+  const { createdAt, authorLine } = stamp;
   let source: MemorySource;
   try {
     source = parseMemorySource(sourceLine);
@@ -424,6 +434,7 @@ const CONFLICT_MISSING = "Правка: заметки по этому пути 
 const CONFLICT_OWNER_FIELDS = "Правка: в шапке заметки есть поля владельца, которые испытательный путь не сохраняет — не трогаю её.";
 const CONFLICT_NEW_CONCLUSION = "Правка: вывод нельзя записать поверх заметки, которая выводом не была, — оформите его новой заметкой.";
 const CONFLICT_HOT_SHOWN = "Правка: название, описание и состояние горячей заметки попадают в сводку при старте — их меняет сам владелец. Правка из окна должна повторять их дословно; если у заметки нет состояния или описание в несколько строк, сначала поправьте её в файле.";
+const CONFLICT_LAST_VERSION = "Правка: у заметки наибольший допустимый номер версии — следующую записать нельзя, не трогаю её.";
 const CONFLICT_UNREADABLE = "Правка: текущая версия заметки не читается как заметка v2 с происхождением — не трогаю её.";
 
 /**
@@ -454,6 +465,7 @@ export function memoryNoteFormat(write: MemoryNoteWrite, startedAt: Date, commit
     }
     const previous = readPreviousNote(current);
     if (!previous) throw new Error("memory note edit without a readable previous version");
+    if (previous.version >= Number.MAX_SAFE_INTEGER) throw new Error("memory note edit past the largest safe version");
     // A window never sets "hot", but it does not take it away either; omitted fields stay as the owner left them.
     const proposal: MemoryNoteProposal = {
       ...write.proposal,
@@ -491,6 +503,8 @@ export function memoryNoteFormat(write: MemoryNoteWrite, startedAt: Date, commit
       const previous = readPreviousNote(current.content);
       if (!previous || previous.id !== write.proposal.id) return refused(CONFLICT_UNREADABLE);
       if (previous.hasUnknownKeys) return refused(CONFLICT_OWNER_FIELDS);
+      // The next version would be past the safe integers, and no reader would read it back.
+      if (previous.version >= Number.MAX_SAFE_INTEGER) return refused(CONFLICT_LAST_VERSION);
       if (write.proposal.kind === "derived" && !previous.derived) return refused(CONFLICT_NEW_CONCLUSION);
       if (changesHotShown(write.proposal, previous)) return refused(CONFLICT_HOT_SHOWN);
       return { kind: "ok" };
