@@ -51,6 +51,11 @@ describe("previewStartupSection", () => {
     ["an unknown horizon", "horizon: hot", "horizon: Hot"], ["an unknown status", "status: active", "status: actve"],
     ["a null status", "status: active", "status: null"], ["an empty status", "status: active", 'status: ""'],
     ["no author", /^author: .*\n/m, ""], ["no created_at", /^created_at: .*\n/m, ""], ["a created_at that is not a timestamp", /^created_at: .*$/m, "created_at: вчера"],
+    ["an impossible created_at", /^created_at: .*$/m, "created_at: 2026-02-31T07:00:00.000Z"], ["a null author", /^author: .*$/m, "author: null"],
+    ["an author on the next lines", /^author: .*$/m, "author: # owner\n  agent: test-window\n  host: platform"],
+    ["an author without a host", /^author: .*$/m, 'author: { agent: "test-window" }'],
+    ["an author in braces over two lines", /^author: .*$/m, "author: { agent: test-window,\n  host: platform }"],
+    ["an author whose braces open the next line", /^author: .*$/m, "author: {\n  agent: test-window, host: platform }"],
   ])("counts a hot note with %s as unreadable instead of showing or silently skipping it", (_case, valid, broken) => {
     const text = storedNoteText({ source: PLAIN });
     expect(text).toMatch(valid);

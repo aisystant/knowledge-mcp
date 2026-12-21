@@ -107,7 +107,8 @@ export type NoteCommitScan = { complete: true; messages: string[] } | { complete
 
 /** GitHub access bound to one resolved file (owner, repository, full path, token). */
 export interface NoteFileAccess {
-  read(): Promise<NoteFileRead>;
+  /** The file on the default branch, or at `ref` (a commit sha) to read one snapshot of the repository. */
+  read(ref?: string): Promise<NoteFileRead>;
   put(content: string, message: string, sha: string | undefined): Promise<NotePutResult>;
   commitMessagesSince(since: Date): Promise<NoteCommitScan>;
   /** Return the repository token lease (team sources hold a real lease). */

@@ -2,15 +2,24 @@
 // Same token path as personal_write: the aisystant-knowledge installation token narrowed to
 // one repository, or a team lease for "owner/repo" sources (repositoryToken).
 
-import { githubCommitsApiUrl, githubContentsApiUrl, resolveSourcePath } from "../repository-path.js";
+import { githubBranchApiUrl, githubCommitsApiUrl, githubContentsApiUrl, resolveSourcePath } from "../repository-path.js";
 import type { NoteCommitScan, NoteFileAccess, NoteFileRead, NotePutResult, NoteTargetRef } from "./notes.js";
 
 /** File access plus the repository's default branch, used by the readiness check.
  *  defaultBranch() is null when the repository cannot be read or takes no writes (archived). */
 export interface NoteRepositoryAccess extends NoteFileAccess {
   defaultBranch(): Promise<string | null>;
-  /** Names of the files directly in the target directory; null when it cannot be listed in full. */
-  listFileNames(): Promise<string[] | null>;
+  /**
+   * Names of the files directly in the target directory at the default branch's current commit,
+   * with that commit, so the files are read from the same snapshot; null when it cannot be listed in full.
+   */
+  listFileNames(): Promise<DirectorySnapshot | null>;
+}
+
+export interface DirectorySnapshot {
+  /** The commit the list was taken at; pass it to read(). */
+  commit: string;
+  names: string[];
 }
 import { getInstallationToken, type PersonalEnv, type UserContext } from "./personal.js";
 import { repositoryToken } from "./team-github.js";
@@ -74,7 +83,12 @@ function isDirectoryEntry(entry: unknown): entry is { type: string; name: string
   return DIRECTORY_ENTRY_TYPES.has(type) && typeof name === "string" && name.trim().length > 0 && !name.includes("/") && name !== "." && name !== "..";
 }
 
-/** File names of a GitHub contents answer for a directory; null when the list is not certainly complete. */
+/**
+ * File names of a GitHub contents answer for a directory; null when the list is not certainly complete.
+ * GitHub lists a link to a file as a file, but a link to a directory or a broken link as "symlink":
+ * such a name is kept too, its read is refused, and the caller refuses the whole reading instead of
+ * quietly skipping a name.
+ */
 export async function directoryFileNames(response: Response): Promise<string[] | null> {
   // 404 is also GitHub's answer without access, so a missing directory is never read as an empty one.
   if (!response.ok) return null;
@@ -82,7 +96,7 @@ export async function directoryFileNames(response: Response): Promise<string[] |
   if (!Array.isArray(entries) || entries.length >= DIRECTORY_MAX_ENTRIES) return null;
   // A dropped malformed entry could be a note, and the caller would take a partial reading for a full one.
   if (!entries.every(isDirectoryEntry)) return null;
-  return entries.filter(entry => entry.type === "file").map(entry => entry.name);
+  return entries.filter(entry => entry.type === "file" || entry.type === "symlink").map(entry => entry.name);
 }
 
 /**
@@ -103,6 +117,10 @@ export async function classifyNoteRead(body: unknown, fullPath: string): Promise
   if (await gitBlobSha(bytes) !== sha.toLowerCase()) return { state: "unavailable" };
   // Strict: invalid UTF-8 throws and the BOM is kept, so a write never silently rewrites such a file.
   return { state: "exists", sha, content: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes) };
+}
+
+function atRef(url: string, ref: string | undefined): string {
+  return ref === undefined ? url : `${url}?ref=${encodeURIComponent(ref)}`;
 }
 
 export function createNoteFileAccessFactory(
@@ -133,10 +151,10 @@ export function createNoteFileAccessFactory(
     const repositoryUrl = `https://api.github.com/repos/${encodeURIComponent(userSource.githubOwner)}/${encodeURIComponent(userSource.githubRepo)}`;
 
     return {
-      async read(): Promise<NoteFileRead> {
+      async read(ref?: string): Promise<NoteFileRead> {
         let response: Response;
         try {
-          response = await githubFetch(contentsUrl, { headers, redirect: "manual", signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS) });
+          response = await githubFetch(atRef(contentsUrl, ref), { headers, redirect: "manual", signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS) });
         } catch {
           return { state: "unavailable" };
         }
@@ -204,10 +222,20 @@ export function createNoteFileAccessFactory(
         }
       },
 
-      async listFileNames(): Promise<string[] | null> {
+      async listFileNames(): Promise<DirectorySnapshot | null> {
         try {
-          const response = await githubFetch(contentsUrl, { headers, redirect: "manual", signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS) });
-          return await directoryFileNames(response);
+          const repository = await githubFetch(repositoryUrl, { headers, redirect: "manual", signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS) });
+          if (!repository.ok) return null;
+          const { default_branch: branch } = await repository.json() as { default_branch?: unknown };
+          if (typeof branch !== "string" || branch.length === 0) return null;
+          const head = await githubFetch(githubBranchApiUrl(userSource.githubOwner, userSource.githubRepo, branch),
+            { headers, redirect: "manual", signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS) });
+          if (!head.ok) return null;
+          const commit = ((await head.json()) as { commit?: { sha?: unknown } }).commit?.sha;
+          if (typeof commit !== "string" || !GIT_BLOB_SHA.test(commit)) return null;
+          const names = await directoryFileNames(await githubFetch(atRef(contentsUrl, commit),
+            { headers, redirect: "manual", signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS) }));
+          return names ? { commit, names } : null;
         } catch {
           return null;
         }

@@ -130,6 +130,25 @@ export function storedStatus(value: unknown): string | null {
   return typeof value === "string" && STATUSES.has(value) ? value : null;
 }
 
+/** A UTC timestamp of the note format that names a real moment (not 2026-02-31). */
+function isRealStamp(value: unknown): value is string {
+  if (typeof value !== "string" || !ISO_STAMP.test(value)) return false;
+  const time = Date.parse(value);
+  return !Number.isNaN(time) && new Date(time).toISOString().slice(0, 19) === value.slice(0, 19);
+}
+
+/**
+ * The author the platform writes, `{ agent: …, host: … }` complete on its own line. An edit copies
+ * that line as it is, so the line itself is parsed: an author spread over the next lines is refused.
+ */
+function isAuthorLine(line: string): boolean {
+  if (!line.startsWith("{")) return false;
+  const document = parseDocument(line, { uniqueKeys: true });
+  if (document.errors.length || document.warnings.length || !isMap(document.contents)) return false;
+  const { agent, host } = document.toJS() as Record<string, unknown>;
+  return typeof agent === "string" && agent.trim().length > 0 && typeof host === "string" && host.trim().length > 0;
+}
+
 /**
  * created_at and the author line every note v2 carries; null when either is missing or malformed.
  * Reading, showing and editing take the same notes: an edit keeps both, so it cannot work without them.
@@ -137,7 +156,7 @@ export function storedStatus(value: unknown): string | null {
 export function storedStamp(header: string, values: Record<string, unknown>): { createdAt: string; authorLine: string } | null {
   const createdAt = values.created_at;
   const authorLine = rawHeaderLine(header, "author");
-  return typeof createdAt === "string" && ISO_STAMP.test(createdAt) && authorLine ? { createdAt, authorLine } : null;
+  return isRealStamp(createdAt) && authorLine !== null && isAuthorLine(authorLine) ? { createdAt, authorLine } : null;
 }
 
 export function isBlobSha(value: unknown): value is string {

@@ -236,6 +236,10 @@ describe("memoryNoteFormat", () => {
   it.each([
     ["horizon", /^horizon: .*$/m, "horizon: Hot"], ["status", /^status: .*$/m, "status: actve"], ["id", /^id: .*$/m, 'id: "mem_123"'],
     ["author", /^author: .*\n/m, ""], ["created_at", /^created_at: .*\n/m, ""],
+    ["null author", /^author: .*$/m, "author: null"], ["author on the next lines", /^author: .*$/m, "author: # owner\n  agent: owner-window\n  host: platform"],
+    ["impossible created_at", /^created_at: .*$/m, "created_at: 2026-02-31T07:00:00.000Z"],
+    ["author in braces over two lines", /^author: .*$/m, "author: { agent: owner-window,\n  host: platform }"],
+    ["author whose braces open the next line", /^author: .*$/m, "author: {\n  agent: owner-window, host: platform }"],
   ])("does not edit a note whose %s is outside the format, and the startup section does not show it either", (_field, line, broken) => {
     const created = memoryNoteFormat(write(), startedAt, "[t]").insert(null).content.replace("horizon: warm", "horizon: hot");
     const shown = (content: string) => previewStartupSection([{ name: memoryNotePath("x", NOTE_ID).slice("notes/".length), content }]);

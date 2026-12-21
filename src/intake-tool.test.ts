@@ -8,6 +8,10 @@ import { INBOX, key, MemoryJournal, MemoryRepo, SOURCE, WP_INBOX } from "./test-
 import type { MemoryNoteTestTarget } from "./layers/memory-note-intake.js";
 import { NOTE_ID, proposalText, storedNoteText } from "./test-support/memory-note-fixtures.js";
 
+/** The commit a fake listing was taken at; every read of that reading must ask for it. */
+const LISTED_AT = "c".repeat(40);
+const listed = (names: string[]) => ({ commit: LISTED_AT, names });
+
 vi.mock("./auth.js", async importOriginal => ({
   ...(await importOriginal<typeof import("./auth.js")>()),
   verifyJwtLocally: vi.fn(async (_oryUrl: string, token: string) =>
@@ -57,8 +61,8 @@ function context(token = "token-1", principalAccountId = "account-1") {
       return journals.get(owner.accountId)!;
     },
     openFile: async target => repo.access(target.path),
-    listFileNames: async directory => [...repo.files.keys()]
-      .filter(path => path.startsWith(`${directory.path}/`)).map(path => path.slice(directory.path.length + 1)),
+    listFileNames: async directory => listed([...repo.files.keys()]
+      .filter(path => path.startsWith(`${directory.path}/`)).map(path => path.slice(directory.path.length + 1))),
     authorizeWrite: async () => null,
     memoryNoteTargets: [] as MemoryNoteTestTarget[],
     gatewayRequestId: "gw-1",
@@ -648,11 +652,25 @@ describe("handleIntakeToolCall: memory_note test path (WP-589 F29, I-48)", () =>
     expect(await handleIntakeToolCall({ action: "review", source: MEMORY, note_id: "../x" }, tool)).toMatchObject({ kind: "invalid" });
   });
 
+  it("reads every file of a review or a preview at the commit the list was taken at", async () => {
+    const { tool, repo } = await enabled();
+    repo.files.set(PATH, "x");
+    const refs: Array<string | undefined> = [];
+    const openFile: IntakeToolContext["openFile"] = async target => {
+      const file = repo.access(target.path);
+      return { ...file, read: async ref => { refs.push(ref); return file.read(ref); } };
+    };
+    await handleIntakeToolCall({ action: "review", source: MEMORY, note_id: NOTE_ID }, { ...tool, openFile });
+    await handleIntakeToolCall({ action: "startup_preview", source: MEMORY }, { ...tool, openFile });
+    expect(refs.length).toBeGreaterThanOrEqual(2);
+    expect(refs.every(ref => ref === LISTED_AT)).toBe(true);
+  });
+
   it("refuses a partial preview: an unlisted, oversized or unread store is not shown as an empty one", async () => {
     const { tool, repo } = await enabled();
     const preview = (over: Partial<IntakeToolContext> = {}) => handleIntakeToolCall({ action: "startup_preview", source: MEMORY }, { ...tool, ...over });
     expect(await preview({ listFileNames: async () => null })).toMatchObject({ payload: { outcome: "github_unavailable" } });
-    expect(await preview({ listFileNames: async () => ["gone.md"] })).toMatchObject({ payload: { outcome: "github_unavailable" } });
+    expect(await preview({ listFileNames: async () => listed(["gone.md"]) })).toMatchObject({ payload: { outcome: "github_unavailable" } });
     const tooLarge = { read: async () => ({ state: "too_large" as const }), release: async () => {} } as unknown as Awaited<ReturnType<IntakeToolContext["openFile"]>>;
     repo.files.set(PATH, "x");
     expect(await preview({ openFile: async () => tooLarge })).toMatchObject({ payload: { outcome: "file_too_large" } });
@@ -663,8 +681,8 @@ describe("handleIntakeToolCall: memory_note test path (WP-589 F29, I-48)", () =>
     expect(await preview()).toMatchObject({ payload: { outcome: "ambiguous" } });
     // An id-like piece earlier in the name does not hide the duplicate.
     const names = [`a--mem_A--${NOTE_ID}.md`, `b--${NOTE_ID}.md`];
-    expect(await preview({ listFileNames: async () => names })).toMatchObject({ payload: { outcome: "ambiguous" } });
-    expect(await handleIntakeToolCall(review, { ...tool, listFileNames: async () => names })).toMatchObject({ payload: { outcome: "ambiguous" } });
+    expect(await preview({ listFileNames: async () => listed(names) })).toMatchObject({ payload: { outcome: "ambiguous" } });
+    expect(await handleIntakeToolCall(review, { ...tool, listFileNames: async () => listed(names) })).toMatchObject({ payload: { outcome: "ambiguous" } });
     expect(await handleIntakeToolCall({ ...review, note_id: "mem_01M9GDD11C4H976P6ZR942YMD3" }, tool)).toMatchObject({ payload: { outcome: "not_found" } });
     for (let i = 0; i < 21; i++) repo.files.set(`notes/${i}.md`, "x");
     expect(await preview()).toMatchObject({ payload: { outcome: "too_many_notes" } });
