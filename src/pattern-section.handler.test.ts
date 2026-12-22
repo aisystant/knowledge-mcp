@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { handleMcpRequest, TOOLS } from "./index.js";
 import type { Env } from "./index.js";
 import { encodePatternCursor } from "./pattern-section.js";
+import { licenseFooter } from "./source-licenses.js";
 import { withUserContext } from "./rls.js";
 
 const queries: unknown[][] = [];
@@ -211,11 +212,11 @@ describe("get_document(pattern_id) answers", () => {
     expect(body.message).toContain("case-sensitive: did you mean E.11.PUR?");
   });
 
-  it("keeps the plain filename read unchanged", async () => {
+  it("keeps the plain filename read whole and closes it with the source license", async () => {
     queued = [[{ filename: "FPF-Spec.md", content: "whole file", source: "FPF", source_type: "pack" }]];
     const { isError, body } = await getDocument({ filename: "FPF-Spec.md" });
     expect(isError).toBe(false);
-    expect(body).toBe("whole file");
+    expect(body).toBe("whole file" + licenseFooter("FPF"));
   });
 });
 

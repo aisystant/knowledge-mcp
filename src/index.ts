@@ -1,4 +1,5 @@
 import { ReadFailure, withReadDeadline, readJson, createReadTrace, type ReadTrace } from "./read-failure.js";
+import { licenseFieldsOf, licenseFooter, type LicenseFields } from "./source-licenses.js";
 import { SAFE_REQUEST_ID_RE, SAFE_CF_RAY_RE, safeHeaderValue, containsSensitiveFragment } from "./provider-ids.js";
 import { normalizeSearchResultLimit, SEARCH_RESULT_LIMIT_MAX } from "./search-limits.js";
 import {
@@ -549,6 +550,14 @@ export function isPlatformAllowedSource(source: string | null | undefined): bool
 const PLATFORM_ALLOWED_SOURCES_PARAM: string[] = [...PLATFORM_ALLOWED_SOURCES];
 
 /**
+ * Add the license of a platform source to one answer entry (search hit, document,
+ * source, pattern section). Entries of other sources are returned unchanged.
+ */
+export function withPlatformLicense<T extends { source: string }>(entry: T): T | (T & LicenseFields) {
+  return isPlatformAllowedSource(entry.source) ? { ...entry, ...licenseFieldsOf(entry.source) } : entry;
+}
+
+/**
  * Pure size-admission check for reindexFiles(), split out so the policy is
  * unit-testable without the DB/GitHub/embedding side effects of the caller.
  * Returns a human-readable reason when the file is rejected, null when it's
@@ -934,6 +943,7 @@ export function buildSearchToolResponse(
         type: "text",
         text: JSON.stringify(
           compactSearchResultsForResponse(boundedResults.slice(0, resultCount), characterCap)
+            .map(withPlatformLicense)
             .map(hit => observationId ? { ...hit, observation_id: observationId } : hit),
           null,
           2,
@@ -1853,6 +1863,7 @@ async function readPatternSection(id: string | number, env: Env, args: Record<st
           filename: row.filename,
           revision: row.revision,
           github_url: resolveGithubUrl(row.source, row.filename),
+          ...licenseFieldsOf(row.source),
           total_chars: row.section.length,
           offset,
           complete: nextCursor === null,
@@ -4727,7 +4738,8 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
             userId,
           );
           const status = classifyDocumentResolution(matches);
-          const match = status === "resolved" ? matches[0] : null;
+          const licensed = matches.map(withPlatformLicense);
+          const match = status === "resolved" ? licensed[0] : null;
           return {
             jsonrpc: "2.0",
             id,
@@ -4740,7 +4752,7 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
                   status,
                   match_found: match !== null,
                   match,
-                  alternatives: status === "resolved" ? matches.slice(1) : matches,
+                  alternatives: status === "resolved" ? licensed.slice(1) : licensed,
                   next_action: status === "resolved"
                     ? "read_document"
                     : status === "ambiguous" ? "ask_clarification" : "answer_not_found",
@@ -4803,7 +4815,12 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
           return {
             jsonrpc: "2.0",
             id,
-            result: { content: [{ type: "text", text: doc.content }] },
+            result: {
+              content: [{
+                type: "text",
+                text: isPlatformAllowedSource(doc.source) ? doc.content + licenseFooter(doc.source) : doc.content,
+              }],
+            },
           };
         }
 
@@ -4812,7 +4829,7 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
           return {
             jsonrpc: "2.0",
             id,
-            result: { content: [{ type: "text", text: JSON.stringify(sources, null, 2) }] },
+            result: { content: [{ type: "text", text: JSON.stringify(sources.map(withPlatformLicense), null, 2) }] },
           };
         }
 
@@ -4827,7 +4844,7 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
           return {
             jsonrpc: "2.0",
             id,
-            result: { content: [{ type: "text", text: JSON.stringify(docs, null, 2) }] },
+            result: { content: [{ type: "text", text: JSON.stringify(docs.map(withPlatformLicense), null, 2) }] },
           };
         }
 
