@@ -526,10 +526,11 @@ describe("resolveGithubUrl", () => {
     expect(url).toContain("pack/digital-platform/02-domain-entities/DP.AGENT.001.md");
   });
 
-  it("links PACK-ecosystem to its English edition", () => {
-    expect(resolveGithubUrl("PACK-ecosystem", "ecosystem/00-pack-manifest.md")).toBe(
-      "https://github.com/aisystant/PACK-ecosystem/blob/main/pack/ecosystem/00-pack-manifest.md"
-    );
+  it.each([
+    ["PACK-ecosystem", "ecosystem/00-pack-manifest.md"],
+    ["PACK-personal", "personal-development/03-methods/PD.METHOD.072-work-product-per-task.md"],
+  ])("links %s to its English edition", (source, file) => {
+    expect(resolveGithubUrl(source, file)).toBe(`https://github.com/aisystant/${source}/blob/main/pack/${file}`);
   });
 
   it("strips chunk suffix from filename", () => {
@@ -544,8 +545,8 @@ describe("resolveGithubUrl", () => {
 });
 
 describe("conceptGraphBase", () => {
-  it("keeps the concept graph of PACK-ecosystem on the Russian original", () => {
-    expect(conceptGraphBase("PACK-ecosystem")).toBe("https://github.com/MimEcoSys/PACK-ecosystem/blob/main");
+  it.each(["PACK-ecosystem", "PACK-personal"])("keeps the concept graph of %s on the Russian original", (source) => {
+    expect(conceptGraphBase(source)).toBe(`https://github.com/MimEcoSys/${source}/blob/main`);
   });
 
   it("uses the text repository for a source without an exception and nothing for an unknown one", () => {
@@ -1657,15 +1658,18 @@ describe("reindexFiles replacement safety", () => {
     expect(writes.slice(2).every((text) => text.includes("[0.1,0.2]"))).toBe(true);
   });
 
-  it("leaves PACK-ecosystem texts alone on a push: they change only with the English edition", async () => {
+  it.each([
+    ["PACK-ecosystem", "ecosystem"],
+    ["PACK-personal", "personal-development"],
+  ])("leaves %s texts alone on a push: they change only with the English edition", async (source, folder) => {
     const { calls } = mockReindexSql();
     mockReindexFetch("replacement text", 200);
 
     const result = await reindexFiles(
       { KNOWLEDGE_DATABASE_URL: "postgres://example", OPENROUTER_API_KEY: "test-key" } as Env,
-      { source: "PACK-ecosystem", files: [
-        { path: "pack/ecosystem/not-translated-yet.md", action: "added" },
-        { path: "pack/ecosystem/00-pack-manifest.md", action: "removed" },
+      { source, files: [
+        { path: `pack/${folder}/not-translated-yet.md`, action: "added" },
+        { path: `pack/${folder}/00-pack-manifest.md`, action: "removed" },
       ] },
     );
 

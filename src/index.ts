@@ -579,7 +579,8 @@ const RERANK_LLM_WEIGHT = 0.7;
 // Enables clickable source links in search results.
 const SOURCE_GITHUB_BASE: Record<string, { base: string; pathPrefix: string }> = {
   "PACK-digital-platform": { base: "https://github.com/MimEcoSys/PACK-digital-platform/blob/main", pathPrefix: "pack/" },
-  "PACK-personal": { base: "https://github.com/MimEcoSys/PACK-personal/blob/main", pathPrefix: "pack/" },
+  // English edition, generated from MimEcoSys/PACK-personal (WP-581, owner decision 2026-12-20).
+  "PACK-personal": { base: "https://github.com/aisystant/PACK-personal/blob/main", pathPrefix: "pack/" },
   "PACK-MIM": { base: "https://github.com/MimEcoSys/PACK-MIM/blob/main", pathPrefix: "pack/" },
   "SPF": { base: "https://github.com/TserenTserenov/SPF/blob/main", pathPrefix: "" },
   "FPF": { base: "https://github.com/ailev/FPF/blob/main", pathPrefix: "" },
@@ -612,6 +613,7 @@ const SOURCE_GITHUB_BASE: Record<string, { base: string; pathPrefix: string }> =
 // has no Russian names. Remove an entry once the glossary takes those pairs from elsewhere.
 const CONCEPT_GRAPH_GITHUB_BASE: Record<string, string> = {
   "PACK-ecosystem": "https://github.com/MimEcoSys/PACK-ecosystem/blob/main",
+  "PACK-personal": "https://github.com/MimEcoSys/PACK-personal/blob/main",
 };
 
 /** Where the concept graph of a source is read from: the Russian original when the texts are English. */

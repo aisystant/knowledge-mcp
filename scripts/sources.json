@@ -24,7 +24,8 @@
   {
     "source": "PACK-personal",
     "source_type": "pack",
-    "path": "~/IWE/PACK-personal-index/pack",
+    "path": "~/IWE/PACK-personal-en-index/pack",
+    "prune_missing": true,
     "exclude": [
       "images/",
       "assets/"
