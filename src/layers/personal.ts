@@ -2791,7 +2791,8 @@ export async function connectSource(
       if (((docRows[0]?.cnt as number) ?? 0) > 0) rebindReason = "legacy_unverified_with_documents";
     } else if (storedRepositoryId !== repositoryId) {
       rebindReason = "fingerprint_mismatch";
-    } else if (indexState !== "ready") {
+    }
+    if (!rebindReason && indexState !== "ready") {
       // Same repository, but the index is not ready. If a job is genuinely alive (recent
       // heartbeat / just created) this is a reconnect DURING a reindex — bumping the
       // generation would fence that job out and restart from zero on every retry. Only when
@@ -2926,14 +2927,21 @@ function inferSourceType(source: string): "pack" | "guides" | "ds" {
 export interface DisconnectResult {
   source: string;
   status: "disconnected" | "already_disconnected";
+  /** Always 0 now: no source keeps its index past a disconnect. Kept for existing clients. */
   documents_kept: number;
+  /** Document rows (chunks with their vectors) this call deleted; a repeat call on an inactive source cleans what is left. */
+  documents_deleted: number;
   error?: string;
 }
 
 /**
- * Lazy disconnect: UPDATE user_sources.active=false. Documents/embeddings kept —
- * re-activate via connectSource does not require a full reindex.
- * Faithful port of personal-knowledge-mcp/src/index.ts:2825 disconnectSource.
+ * Disconnect a source and delete its index: documents with their vectors, file statuses and live jobs.
+ *
+ * The chunks of a personal repository are the person's data (DP.ARCH.015 §3.4 and §8, WP-589 F31), so
+ * they go with the connection, as team sources already did. One transaction also marks the index
+ * 'failed' and bumps its generation: a running job is fenced out of writing after the delete, and a
+ * reconnect rebuilds the index instead of trusting an empty one. The row itself stays (purge_source
+ * removes it), so a reconnect keeps the verified repository binding.
  */
 export async function disconnectSource(
   env: PersonalEnv,
@@ -2962,36 +2970,30 @@ export async function disconnectSource(
     ]);
     const wasActive = statements[0][0]?.active === true;
     return { source, status: wasActive ? "disconnected" : "already_disconnected",
-      documents_kept: 0 };
+      documents_kept: 0, documents_deleted: (statements[1][0]?.cnt as number | undefined) ?? 0 };
   }
 
-  const currentRows = await sql`
-    SELECT active FROM ${sql.unsafe(userSourcesTable)}
-    WHERE user_id = ${userId} AND source = ${source}
-    LIMIT 1
-  `;
-  if (currentRows.length === 0) {
-    return { source, status: "already_disconnected", documents_kept: 0,
+  const statusTable = KNOWLEDGE_TABLES.file_index_status(schema);
+  const jobsTable = KNOWLEDGE_TABLES.reindex_jobs(schema);
+  const [locked, , deleted] = await sql.transaction([
+    sql`SELECT active FROM ${sql.unsafe(userSourcesTable)} WHERE user_id = ${userId} AND source = ${source} FOR UPDATE`,
+    sql`UPDATE ${sql.unsafe(userSourcesTable)} SET active = false, index_state = 'failed',
+          index_generation = index_generation + 1
+        WHERE user_id = ${userId} AND source = ${source}`,
+    sql`WITH gone AS (
+          DELETE FROM ${sql.unsafe(documentsTable)} WHERE user_id = ${userId} AND source = ${source} RETURNING 1
+        ) SELECT COUNT(*)::int AS cnt FROM gone`,
+    sql`DELETE FROM ${sql.unsafe(statusTable)} WHERE user_id = ${userId} AND source = ${source}`,
+    sql`UPDATE ${sql.unsafe(jobsTable)} SET status = 'cancelled' WHERE user_id = ${userId}
+          AND source = ${source} AND status IN ('pending', 'running')`,
+  ]) as [Array<{ active: boolean }>, unknown, Array<{ cnt: number }>, unknown, unknown];
+  const documentsDeleted = deleted[0]?.cnt ?? 0;
+  if (locked.length === 0) {
+    return { source, status: "already_disconnected", documents_kept: 0, documents_deleted: documentsDeleted,
       error: `Source '${source}' не подключён. Проверь list_sources.` };
   }
-  const wasActive = currentRows[0].active as boolean;
-  if (!wasActive) {
-    const docRows = await sql`
-      SELECT COUNT(*)::int AS cnt FROM ${sql.unsafe(documentsTable)}
-      WHERE user_id = ${userId} AND source = ${source}
-    `;
-    return { source, status: "already_disconnected", documents_kept: (docRows[0].cnt as number) ?? 0 };
-  }
-
-  await sql`
-    UPDATE ${sql.unsafe(userSourcesTable)} SET active = false
-    WHERE user_id = ${userId} AND source = ${source}
-  `;
-  const docRows = await sql`
-    SELECT COUNT(*)::int AS cnt FROM ${sql.unsafe(documentsTable)}
-    WHERE user_id = ${userId} AND source = ${source}
-  `;
-  return { source, status: "disconnected", documents_kept: (docRows[0].cnt as number) ?? 0 };
+  return { source, status: locked[0].active === true ? "disconnected" : "already_disconnected",
+    documents_kept: 0, documents_deleted: documentsDeleted };
 }
 
 /** Index tables purgeSource deletes from and then re-counts to prove the deletion (WP-554). */

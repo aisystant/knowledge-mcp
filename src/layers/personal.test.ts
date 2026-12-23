@@ -2423,6 +2423,20 @@ describe("connectSource — review fixes (WP-560 Ф3, cold review 02.09)", () =>
     expect(sqlTexts().some((s) => s.includes("index_generation = index_generation + 1"))).toBe(true);
   });
 
+  it("legacy row without a binding, disconnected (index 'failed', no documents) → rebuilds instead of a plain reactivation", async () => {
+    queryQueue.push([INSTALL_ROW]);
+    queryQueue.push([{ id: 17, index_generation: 2, active: false, github_repository_id: null, index_state: "failed" }]);
+    queryQueue.push([{ cnt: 0 }]); // no documents
+    queryQueue.push([]); // findLiveReindexJob → nothing alive
+    queryQueue.push([{ index_generation: 3 }]);
+    queryQueue.push([{ id: "job-legacy-reconnect", generation: 3 }]);
+    const result = await connectSource(ENV, "user-1", "DS-my-strategy", deps(Number(REPO_ID)));
+    expect(result.status).toBe("rebound");
+    expect(result.rebind_reason).toBe("stuck_index_recovery");
+    expect(result.reindex_job_id).toBe("job-legacy-reconnect");
+    expect(sqlTexts().some((s) => s.includes("COALESCE(github_repository_id"))).toBe(false);
+  });
+
   it("same repository, index 'failed' → same recovery path", async () => {
     queryQueue.push([INSTALL_ROW]);
     queryQueue.push([{ id: 17, index_generation: 1, active: true, github_repository_id: REPO_ID, index_state: "failed" }]);
@@ -2528,29 +2542,47 @@ describe("resolveUserContext read gate (WP-560 Ф3)", () => {
 // Деплой-2 группа А (peer-session 2026-07-01-29): faithful port from
 // personal-knowledge-mcp/src/index.ts disconnectSource/purgeSource.
 describe("disconnectSource", () => {
-  it("reports already_disconnected with 0 kept docs when the source was never connected", async () => {
-    queryQueue.push([]); // currentRows — no row found
+  // DP.ARCH.015 §3.4 (WP-589 F31): the index of a personal repository goes with the connection.
+  function disconnectStatements(): string[] {
+    return sqlCalls.map(([template]) => (template as TemplateStringsArray).join(" "));
+  }
+
+  it("reports already_disconnected when the source was never connected", async () => {
+    queryQueue.push([]); // SELECT ... FOR UPDATE — no row found
+    queryQueue.push([]); // UPDATE user_sources
+    queryQueue.push([{ cnt: 0 }]); // DELETE documents
+    queryQueue.push([]); // DELETE file_index_status
+    queryQueue.push([]); // cancel jobs
     const result = await disconnectSource(ENV, "user-1", "DS-my-strategy");
-    expect(result.status).toBe("already_disconnected");
-    expect(result.documents_kept).toBe(0);
+    expect(result).toMatchObject({ status: "already_disconnected", documents_kept: 0, documents_deleted: 0 });
     expect(result.error).toContain("не подключён");
   });
 
-  it("reports already_disconnected with kept doc count when the source is already inactive", async () => {
-    queryQueue.push([{ active: false }]); // currentRows
-    queryQueue.push([{ cnt: 4 }]); // documents count
+  it("deletes the index of an active source with its statuses and live jobs, fencing it in the same transaction", async () => {
+    queryQueue.push([{ active: true }]);
+    queryQueue.push([]);
+    queryQueue.push([{ cnt: 12 }]);
+    queryQueue.push([]);
+    queryQueue.push([]);
     const result = await disconnectSource(ENV, "user-1", "DS-my-strategy");
-    expect(result.status).toBe("already_disconnected");
-    expect(result.documents_kept).toBe(4);
+    expect(result).toEqual({ source: "DS-my-strategy", status: "disconnected", documents_kept: 0, documents_deleted: 12 });
+    const statements = disconnectStatements();
+    expect(statements[0]).toContain("FOR UPDATE");
+    expect(statements[1]).toMatch(/active = false, index_state = 'failed',\s+index_generation = index_generation \+ 1/);
+    const deletes = sqlCalls.filter(([template]) => (template as TemplateStringsArray).join(" ").includes("DELETE FROM"));
+    expect(deletes.map(([, table]) => table)).toEqual(["knowledge.documents", "knowledge.file_index_status"]);
+    expect(statements[4]).toContain("SET status = 'cancelled'");
   });
 
-  it("flips active=false and keeps documents when disconnecting an active source", async () => {
-    queryQueue.push([{ active: true }]); // currentRows
-    queryQueue.push([]); // UPDATE user_sources
-    queryQueue.push([{ cnt: 12 }]); // documents count after update
+  it("cleans what an earlier soft disconnect left when called again on an inactive source", async () => {
+    queryQueue.push([{ active: false }]);
+    queryQueue.push([]);
+    queryQueue.push([{ cnt: 4 }]);
+    queryQueue.push([]);
+    queryQueue.push([]);
     const result = await disconnectSource(ENV, "user-1", "DS-my-strategy");
-    expect(result.status).toBe("disconnected");
-    expect(result.documents_kept).toBe(12);
+    expect(result).toMatchObject({ status: "already_disconnected", documents_kept: 0, documents_deleted: 4 });
+    expect(result.error).toBeUndefined();
   });
 });
 

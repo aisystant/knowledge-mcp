@@ -13,6 +13,7 @@
 // ADR-mcp-unification-q1, inbox/WP-410/WP-410.md, sessions/2026-07/2026-07-01-34-wp410-slice2b-deploy2-groupb.
 
 import { getKnowledgeSchema, KNOWLEDGE_TABLES } from "../utils/db.js";
+import { isClosedToPlatform } from "./platform-closed.js";
 import {
   resolveUserContext,
   personalDb,
@@ -526,6 +527,17 @@ export async function personalReindexFiles(
         await sql.transaction(fenced(() => [
           buildDeleteDocumentQuery(sql, documentsTable, req.source, userId, normalizedPath),
           buildIndexStatusSuccessQuery(sql, statusTable, req.source, userId, normalizedPath, emptyHash),
+        ]));
+        result.skipped++;
+        continue;
+      }
+
+      // Closed by its owner (DP.ARCH.015 §3.4): checked before the hash skip, so a file closed after it
+      // was indexed loses its chunks and its status row on the next run, as if it had been removed.
+      if (isClosedToPlatform(content)) {
+        await sql.transaction(fenced(() => [
+          buildDeleteDocumentQuery(sql, documentsTable, req.source, userId, normalizedPath),
+          buildDeleteIndexStatusQuery(sql, statusTable, req.source, userId, normalizedPath),
         ]));
         result.skipped++;
         continue;

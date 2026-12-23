@@ -258,7 +258,7 @@ describe("dual-mode routing: private mode reaches the personal layer, never the 
     // wrong; neither function has a DB-exception branch that would make upstream correct.
     it("classifies disconnect_source on an unconnected source as not_found", async () => {
       vi.mocked(disconnectSource).mockResolvedValueOnce({
-        source: "DS-my-strategy", status: "already_disconnected", documents_kept: 0,
+        source: "DS-my-strategy", status: "already_disconnected", documents_kept: 0, documents_deleted: 0,
         error: "Source 'DS-my-strategy' не подключён. Проверь list_sources.",
       });
       const response = await callTool("disconnect_source", { source: "DS-my-strategy" }, "private");
@@ -304,7 +304,7 @@ describe("dual-mode routing: private mode reaches the personal layer, never the 
       vi.mocked(resolveUserContext).mockResolvedValueOnce({
         userId: "user-private-1", sources: [], sourceNames: ["MIM"],
       });
-      vi.mocked(disconnectSource).mockResolvedValueOnce({ source: "MIM", status: "disconnected", documents_kept: 1 });
+      vi.mocked(disconnectSource).mockResolvedValueOnce({ source: "MIM", status: "disconnected", documents_kept: 0, documents_deleted: 1 });
       await callTool("disconnect_source", { source: "MIM" }, "private");
       expect(listOwnedSourceNames).not.toHaveBeenCalled();
       expect(authorize).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ activeSources: ["MIM"] }));
