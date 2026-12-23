@@ -65,7 +65,7 @@ export const INTAKE_TOOL = {
     "agrees repeat the same call with action:'confirm_accept'. Never accept on your own, least of all a conclusion you wrote. Any later edit ends the acceptance. person_confirmation: not_verified — the platform cannot prove that a person confirmed (say so). " +
     "publishable: false (with unpublishable_reasons: internal_identifier_in_title, internal_identifier_in_description, internal_identifier_across_title_and_description) — " +
     "the name or description carries an internal identifier (a work product number, a file path, a note or session id), so the accepted conclusion will not appear " +
-    "in the output: tell the person before they confirm. No publishable field is no promise of output: status and the output size limit are not checked.",
+    "in the output: tell the person before they confirm. No publishable field is no promise of output: status, single-line name and description and the output size limit are not checked.",
   inputSchema: {
     type: "object",
     properties: {

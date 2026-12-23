@@ -113,7 +113,7 @@ function hasIdentifiers({ name, description }: MemoryWindowNote): boolean {
   return unpublishableReasons(name, description).length > 0;
 }
 
-/** Why an accepted version of this stored note would still stay out of the output; empty when it would show. */
+/** Why an accepted version of this stored note would still stay out of the output; empty when no internal identifier is found (no promise of output). */
 export function storedNoteUnpublishableReasons(markdown: string): UnpublishableReason[] {
   const note = readStoredNote(markdown);
   return note ? unpublishableReasons(note.name, note.description) : [];

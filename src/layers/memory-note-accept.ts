@@ -73,7 +73,7 @@ const MESSAGES = {
 } as const;
 
 /** Added to the message of an answer about a version the output will not show. */
-const UNPUBLISHABLE_WARNING = "Внимание: в названии или описании вывода внутренний идентификатор: номер РП, адрес файла, id заметки или сессии (unpublishable_reasons), поэтому в выдачу принятых выводов он не попадёт, хотя будет принят. Чтобы он показывался, владельцу нужно убрать идентификатор из названия и описания и принять новую версию.";
+const UNPUBLISHABLE_WARNING = "Внимание: в названии или описании вывода внутренний идентификатор, например номер РП, адрес файла, id заметки или сессии (unpublishable_reasons), поэтому в выдачу принятых выводов он не попадёт, хотя будет принят. Чтобы он показывался, владельцу нужно убрать идентификатор из названия и описания и принять новую версию.";
 
 /** Outcomes that show the version to accept or report it accepted: they carry the publication check. */
 const SHOWS_PUBLICATION: ReadonlySet<string> = new Set(["confirmation_required", "accepted", "already_accepted"]);
@@ -94,8 +94,8 @@ export interface AcceptanceResult {
   note_text?: string;
   /**
    * Set to false (never true) with confirmation_required, accepted and already_accepted when an internal
-   * identifier keeps this version out of the output. Its absence is no promise: status and the size limit
-   * of the output are not checked here.
+   * identifier keeps this version out of the output. Its absence is no promise: status, single-line name and
+   * description and the size limit of the output are not checked here.
    */
   publishable?: false;
   unpublishable_reasons?: UnpublishableReason[];
