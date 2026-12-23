@@ -2446,6 +2446,29 @@ describe("connectSource — review fixes (WP-560 Ф3, cold review 02.09)", () =>
     expect(sqlTexts().filter((s) => s.includes("DELETE FROM"))).toHaveLength(2);
   });
 
+  it("reconnect after disconnect (verified binding, inactive, index 'failed') → rebuild without deletes, own message, info log", async () => {
+    queryQueue.push([INSTALL_ROW]);
+    queryQueue.push([{ id: 17, index_generation: 4, active: false, github_repository_id: REPO_ID, index_state: "failed" }]);
+    queryQueue.push([]); // findLiveReindexJob → nothing alive
+    queryQueue.push([{ index_generation: 5 }]);
+    queryQueue.push([{ id: "job-reconnect", generation: 5 }]);
+    const info = vi.spyOn(console, "log").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const result = await connectSource(ENV, "user-1", "DS-my-strategy", deps(Number(REPO_ID)));
+      expect(result.status).toBe("rebound");
+      expect(result.reindex_job_id).toBe("job-reconnect");
+      expect(result.message).toContain("был отключён");
+      expect(sqlTexts().some((s) => s.includes("DELETE FROM"))).toBe(false);
+      const phases = (spy: typeof info) => spy.mock.calls.map(([line]) => String(line)).filter((line) => line.includes("connect_source_"));
+      expect(phases(info).some((line) => line.includes('"phase":"connect_source_reconnected"'))).toBe(true);
+      expect(phases(warn)).toEqual([]);
+    } finally {
+      info.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
   it("same repository, index 'failed' → same recovery path", async () => {
     queryQueue.push([INSTALL_ROW]);
     queryQueue.push([{ id: 17, index_generation: 1, active: true, github_repository_id: REPO_ID, index_state: "failed" }]);
