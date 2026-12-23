@@ -488,6 +488,7 @@ describe("startReindexJob", () => {
 
   it("looks up and segment-encodes the repository default branch before reading its tree", async () => {
     queryQueue.push([]); // no recent job
+    queryQueue.push([]); // UPDATE failed → reindexing: no match, the source is not failed
     queryQueue.push([{ id: "job-branch" }]); // INSERT reindex job
     queryQueue.push([sourceRow("docs/")]); // resolveUserContext
     queryQueue.push([]); // UPDATE running
@@ -532,6 +533,7 @@ describe("startReindexJob", () => {
 
   it("stops tree lookup when repository metadata has no default branch", async () => {
     queryQueue.push([]); // no recent job
+    queryQueue.push([]); // UPDATE failed → reindexing: no match, the source is not failed
     queryQueue.push([{ id: "job-no-default" }]); // INSERT reindex job
     queryQueue.push([sourceRow("docs")]); // resolveUserContext
     queryQueue.push([]); // UPDATE running
@@ -556,6 +558,7 @@ describe("startReindexJob", () => {
 
   it("rejects an invalid tree prefix before token acquisition or GitHub fetch", async () => {
     queryQueue.push([]); // no recent job
+    queryQueue.push([]); // UPDATE failed → reindexing: no match, the source is not failed
     queryQueue.push([{ id: "job-invalid-prefix" }]); // INSERT reindex job
     queryQueue.push([sourceRow("../outside")]); // resolveUserContext
     queryQueue.push([]); // UPDATE running with zero files
@@ -597,7 +600,7 @@ describe("reindex enumeration failures", () => {
     { name: "malformed tree", responses: [repository, branch, { tree: {} }] },
     { name: "truncated tree", responses: [repository, branch, { tree: [entry], truncated: true }] },
   ])("fails $name without publishing an empty or partial successful index", async ({ responses }) => {
-    queryQueue.push([], [{ id: "job-enumeration", generation: 3 }], [sourceRow()]);
+    queryQueue.push([], [], [{ id: "job-enumeration", generation: 3 }], [sourceRow()]);
     const fetchMock = vi.fn();
     for (const response of responses) {
       fetchMock.mockResolvedValueOnce(typeof response === "number"
@@ -618,7 +621,7 @@ describe("reindex enumeration failures", () => {
   });
 
   it("fails when no installation token is available", async () => {
-    queryQueue.push([], [{ id: "job-token", generation: 3 }], [sourceRow()]);
+    queryQueue.push([], [], [{ id: "job-token", generation: 3 }], [sourceRow()]);
     vi.mocked(getInstallationToken).mockResolvedValueOnce(null);
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
@@ -630,7 +633,7 @@ describe("reindex enumeration failures", () => {
   });
 
   it("still accepts a successfully enumerated empty repository", async () => {
-    queryQueue.push([], [{ id: "job-empty", generation: 3 }], [sourceRow()]);
+    queryQueue.push([], [], [{ id: "job-empty", generation: 3 }], [sourceRow()]);
     vi.stubGlobal("fetch", emptyRepositoryFetch());
     const sendBatch = vi.fn();
     const result = await startReindexJob({ ...ENV, REINDEX_QUEUE: { sendBatch } as unknown as Queue<ReindexBatchMessage> }, USER_ID, "DS-my-strategy");
@@ -648,7 +651,7 @@ describe("reindex enumeration failures", () => {
       .mockResolvedValueOnce({ ok: true, json: async () => ({ tree: [], truncated: false }) });
     const env = { ...ENV, REINDEX_NOTIFY_TELEGRAM_TOKEN: "tok", REINDEX_NOTIFY_CHAT_ID: "42", REINDEX_QUEUE: { sendBatch: vi.fn() } as unknown as Queue<ReindexBatchMessage> };
 
-    queryQueue.push([], [{ id: "job-won", generation: 3 }], [sourceRow()], [], [{ source: "DS-my-strategy", kind: "full", errors: null }]);
+    queryQueue.push([], [], [{ id: "job-won", generation: 3 }], [sourceRow()], [], [{ source: "DS-my-strategy", kind: "full", errors: null }]);
     vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) =>
       String(url).startsWith("https://api.telegram.org/") ? fetchMock(url, init) : github(url)));
     await startReindexJob(env, USER_ID, "DS-my-strategy");
@@ -657,7 +660,7 @@ describe("reindex enumeration failures", () => {
   });
 
   it("accepts a new repository whose default branch has not been created yet", async () => {
-    queryQueue.push([], [{ id: "job-uninitialized", generation: 3 }], [sourceRow()]);
+    queryQueue.push([], [], [{ id: "job-uninitialized", generation: 3 }], [sourceRow()]);
     const fetchMock = vi.fn()
       .mockResolvedValueOnce({ ok: true, json: async () => ({ default_branch: "main", size: 0 }) })
       .mockResolvedValueOnce({ ok: false, status: 404 })
@@ -921,6 +924,7 @@ describe("generation fencing (WP-560 Ф3)", () => {
 
   it("new jobs carry the source's current generation", async () => {
     queryQueue.push([]); // no recent job
+    queryQueue.push([]); // UPDATE failed → reindexing: no match, the source is not failed
     queryQueue.push([{ id: "job-new", generation: 7 }]); // INSERT ... SELECT index_generation ... RETURNING
     queryQueue.push([sourceRow()]); // resolveUserContext
     queryQueue.push([]); // UPDATE running (0 files)
@@ -934,6 +938,13 @@ describe("generation fencing (WP-560 Ф3)", () => {
     expect((insert[0] as TemplateStringsArray).join(" ")).toContain("SELECT");
     expect((insert[0] as TemplateStringsArray).join(" ")).toContain("index_generation");
     expect((insert[0] as TemplateStringsArray).join(" ")).toContain("FOR UPDATE");
+    // A source left 'failed' (disconnected and cleaned, then reactivated by the GitHub app) is moved
+    // to 'reindexing' with a new generation before the job reads it, so the rebuild can end 'ready'.
+    const texts = sqlCalls.map(([t]) => (t as TemplateStringsArray).join(" "));
+    const recover = texts.findIndex((t) => t.includes("SET index_state = 'reindexing', index_generation = index_generation + 1"));
+    expect(recover).toBeGreaterThan(-1);
+    expect(texts[recover]).toContain("active = true AND index_state = 'failed'");
+    expect(recover).toBeLessThan(texts.findIndex((t) => t.includes("(user_id, source, status, generation)")));
     globalThis.fetch = originalFetch;
   });
 });

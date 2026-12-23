@@ -893,14 +893,24 @@ export async function startReindexJob(
           WHERE id = ${options.jobId}::uuid AND user_id = ${userId} AND source = ${source}
           LIMIT 1
         `
-      : await sql`
-          INSERT INTO ${sql.unsafe(reindexJobsTable)} (user_id, source, status, generation)
-          SELECT ${userId}, ${source}, 'pending', index_generation
-          FROM ${sql.unsafe(userSourcesTable)}
-          WHERE user_id = ${userId} AND source = ${source}
-          FOR UPDATE
-          RETURNING id, generation, status
-        `;
+      : (await sql.transaction([
+          // An active source whose index is 'failed' (disconnected and cleaned, then reactivated
+          // outside connect_source, e.g. by the GitHub app) would be rebuilt but never become
+          // 'ready': only 'reindexing' may turn 'ready'. Start it as a recovery: new generation.
+          sql`
+            UPDATE ${sql.unsafe(userSourcesTable)}
+            SET index_state = 'reindexing', index_generation = index_generation + 1
+            WHERE user_id = ${userId} AND source = ${source} AND active = true AND index_state = 'failed'
+          `,
+          sql`
+            INSERT INTO ${sql.unsafe(reindexJobsTable)} (user_id, source, status, generation)
+            SELECT ${userId}, ${source}, 'pending', index_generation
+            FROM ${sql.unsafe(userSourcesTable)}
+            WHERE user_id = ${userId} AND source = ${source}
+            FOR UPDATE
+            RETURNING id, generation, status
+          `,
+        ]))[1];
   } catch (err) {
     const msg = err instanceof Error ? err.message : "unknown error";
     await failPreCreatedJob(msg);
@@ -930,6 +940,7 @@ export async function startReindexJob(
     const ctx = await resolveUserContext(env, userId, { includeReindexing: true });
     if (!ctx.sourceNames.includes(source)) {
       await finishJob(sql, reindexJobsTable, jobId, "failed", { env, errors: [`Unknown source: ${source}`] });
+      await setSourceIndexState(sql, userSourcesTable, reindexJobsTable, userId, source, generation, "failed", jobId);
       return { job_id: jobId, status: "failed", message: `Unknown source: ${source}`, source };
     }
 
