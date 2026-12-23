@@ -2648,13 +2648,16 @@ const LIVE_REINDEX_JOB_WINDOW_MINUTES = 30;
 
 /** Id of a reindex job that is still alive for (user, source): running with a recent
  * heartbeat, or pending and created recently (pending→running happens within one request). */
-async function findLiveReindexJob(sql: PersonalSql, reindexJobsTable: string, userId: string, source: string): Promise<string | null> {
+async function findLiveReindexJob(
+  sql: PersonalSql, reindexJobsTable: string, userId: string, source: string, generation: number,
+): Promise<string | null> {
   // kind='full' only (WP-545 Ф13): this check exists to detect "a full rebuild is already in
   // flight" (e.g. to avoid double-triggering connectSource's rebind rebuild); an incremental
   // webhook-push job running concurrently is unrelated and must not be mistaken for one.
   const rows = await sql`
     SELECT id FROM ${sql.unsafe(reindexJobsTable)}
     WHERE user_id = ${userId} AND source = ${source} AND kind = 'full'
+      AND (generation IS NULL OR generation = ${generation})
       AND (
         (status = 'running' AND last_heartbeat_at > NOW() - (${LIVE_REINDEX_JOB_WINDOW_MINUTES} * INTERVAL '1 minute'))
         OR (status = 'pending' AND started_at > NOW() - (${LIVE_REINDEX_JOB_WINDOW_MINUTES} * INTERVAL '1 minute'))
@@ -2749,6 +2752,7 @@ export async function connectSource(
   let resultStatus: ConnectSourceResult["status"] | undefined;
   let rebindReason: ConnectSourceResult["rebind_reason"];
   let rebindJobId: string | undefined;
+  let reconnectAfterDisconnect = false;
   let indexGeneration: number | undefined;
 
   if (!current) {
@@ -2777,6 +2781,7 @@ export async function connectSource(
       };
     }
     const wasActive = current.active as boolean;
+    reconnectAfterDisconnect = !wasActive;
     const storedRepositoryId = bigintColumnAsString(current.github_repository_id);
     const indexState = (current.index_state as string | undefined) ?? "ready";
     let liveJobId: string | undefined;
@@ -2791,14 +2796,15 @@ export async function connectSource(
       if (((docRows[0]?.cnt as number) ?? 0) > 0) rebindReason = "legacy_unverified_with_documents";
     } else if (storedRepositoryId !== repositoryId) {
       rebindReason = "fingerprint_mismatch";
-    } else if (indexState !== "ready") {
+    }
+    if (!rebindReason && indexState !== "ready") {
       // Same repository, but the index is not ready. If a job is genuinely alive (recent
       // heartbeat / just created) this is a reconnect DURING a reindex — bumping the
       // generation would fence that job out and restart from zero on every retry. Only when
       // nothing is alive (job lost between the purge transaction and its start, worker crash,
       // watchdog-failed) is a reconnect the recovery path: new generation + fresh job, no
       // purge — the documents that exist belong to this very repository.
-      const liveJob = await findLiveReindexJob(sql, reindexJobsTable, userId, source);
+      const liveJob = await findLiveReindexJob(sql, reindexJobsTable, userId, source, Number(current.index_generation));
       if (liveJob) {
         liveJobId = liveJob;
       } else {
@@ -2811,7 +2817,8 @@ export async function connectSource(
       // DB, never read-modify-write), and create the reindex job carrying that generation.
       // A crash between any two of these can't leave a purged source without a job, and the
       // consumer fences every document write on the generation (see reindex.ts).
-      const purge = () => rebindReason === "stuck_index_recovery" ? [] : [
+      // Recovery keeps the documents only under a verified binding; a legacy row is cleaned up anyway.
+      const purge = () => rebindReason === "stuck_index_recovery" && storedRepositoryId !== null ? [] : [
         sql`DELETE FROM ${sql.unsafe(documentsTable)} WHERE user_id = ${userId} AND source = ${source}`,
         sql`DELETE FROM ${sql.unsafe(statusTable)} WHERE user_id = ${userId} AND source = ${source}`,
       ];
@@ -2880,9 +2887,10 @@ export async function connectSource(
     }
   }
 
+  const reconnected = resultStatus === "rebound" && rebindReason === "stuck_index_recovery" && reconnectAfterDisconnect;
   if (resultStatus === "rebound") {
-    console.warn(JSON.stringify({
-      phase: "connect_source_rebound",
+    (reconnected ? console.log : console.warn)(JSON.stringify({
+      phase: reconnected ? "connect_source_reconnected" : "connect_source_rebound",
       user_id_prefix: userId.slice(0, 8),
       source,
       reason: rebindReason,
@@ -2907,7 +2915,9 @@ export async function connectSource(
       : rebindJobId && resultStatus !== "rebound"
         ? `индекс источника сейчас перестраивается (job ${rebindJobId}) — дождись завершения (personal_reindex_status), до этого источник недоступен для чтения.`
       : resultStatus === "rebound"
-        ? (rebindReason === "stuck_index_recovery"
+        ? (reconnected
+          ? "источник был отключён — индекс строится заново, до завершения переиндексации источник недоступен для чтения."
+          : rebindReason === "stuck_index_recovery"
           ? "индекс источника не был завершён ранее — запущена повторная переиндексация, до её завершения источник недоступен для чтения."
           : "имя источника указывает на другой GitHub-репозиторий — старый индекс удалён, до завершения переиндексации источник недоступен для чтения.")
         : "репо подключено, права на запись выданы.",
@@ -2926,14 +2936,21 @@ function inferSourceType(source: string): "pack" | "guides" | "ds" {
 export interface DisconnectResult {
   source: string;
   status: "disconnected" | "already_disconnected";
+  /** Always 0 now: no source keeps its index past a disconnect. Kept for existing clients. */
   documents_kept: number;
+  /** Document rows (chunks with their vectors) this call deleted; a repeat call on an inactive source cleans what is left. */
+  documents_deleted: number;
   error?: string;
 }
 
 /**
- * Lazy disconnect: UPDATE user_sources.active=false. Documents/embeddings kept —
- * re-activate via connectSource does not require a full reindex.
- * Faithful port of personal-knowledge-mcp/src/index.ts:2825 disconnectSource.
+ * Disconnect a source and delete its index: documents with their vectors, file statuses and live jobs.
+ *
+ * The chunks of a personal repository are the person's data (DP.ARCH.015 §3.4 and §8, WP-589 F31), so
+ * they go with the connection, as team sources already did. One transaction also marks the index
+ * 'failed' and bumps its generation: a running job is fenced out of writing after the delete, and a
+ * reconnect rebuilds the index instead of trusting an empty one. The row itself stays (purge_source
+ * removes it), so a reconnect keeps the verified repository binding.
  */
 export async function disconnectSource(
   env: PersonalEnv,
@@ -2962,36 +2979,30 @@ export async function disconnectSource(
     ]);
     const wasActive = statements[0][0]?.active === true;
     return { source, status: wasActive ? "disconnected" : "already_disconnected",
-      documents_kept: 0 };
+      documents_kept: 0, documents_deleted: (statements[1][0]?.cnt as number | undefined) ?? 0 };
   }
 
-  const currentRows = await sql`
-    SELECT active FROM ${sql.unsafe(userSourcesTable)}
-    WHERE user_id = ${userId} AND source = ${source}
-    LIMIT 1
-  `;
-  if (currentRows.length === 0) {
-    return { source, status: "already_disconnected", documents_kept: 0,
+  const statusTable = KNOWLEDGE_TABLES.file_index_status(schema);
+  const jobsTable = KNOWLEDGE_TABLES.reindex_jobs(schema);
+  const [locked, , deleted] = await sql.transaction([
+    sql`SELECT active FROM ${sql.unsafe(userSourcesTable)} WHERE user_id = ${userId} AND source = ${source} FOR UPDATE`,
+    sql`UPDATE ${sql.unsafe(userSourcesTable)} SET active = false, index_state = 'failed',
+          index_generation = index_generation + 1
+        WHERE user_id = ${userId} AND source = ${source}`,
+    sql`WITH gone AS (
+          DELETE FROM ${sql.unsafe(documentsTable)} WHERE user_id = ${userId} AND source = ${source} RETURNING 1
+        ) SELECT COUNT(*)::int AS cnt FROM gone`,
+    sql`DELETE FROM ${sql.unsafe(statusTable)} WHERE user_id = ${userId} AND source = ${source}`,
+    sql`UPDATE ${sql.unsafe(jobsTable)} SET status = 'cancelled' WHERE user_id = ${userId}
+          AND source = ${source} AND status IN ('pending', 'running')`,
+  ]) as [Array<{ active: boolean }>, unknown, Array<{ cnt: number }>, unknown, unknown];
+  const documentsDeleted = deleted[0]?.cnt ?? 0;
+  if (locked.length === 0) {
+    return { source, status: "already_disconnected", documents_kept: 0, documents_deleted: documentsDeleted,
       error: `Source '${source}' не подключён. Проверь list_sources.` };
   }
-  const wasActive = currentRows[0].active as boolean;
-  if (!wasActive) {
-    const docRows = await sql`
-      SELECT COUNT(*)::int AS cnt FROM ${sql.unsafe(documentsTable)}
-      WHERE user_id = ${userId} AND source = ${source}
-    `;
-    return { source, status: "already_disconnected", documents_kept: (docRows[0].cnt as number) ?? 0 };
-  }
-
-  await sql`
-    UPDATE ${sql.unsafe(userSourcesTable)} SET active = false
-    WHERE user_id = ${userId} AND source = ${source}
-  `;
-  const docRows = await sql`
-    SELECT COUNT(*)::int AS cnt FROM ${sql.unsafe(documentsTable)}
-    WHERE user_id = ${userId} AND source = ${source}
-  `;
-  return { source, status: "disconnected", documents_kept: (docRows[0].cnt as number) ?? 0 };
+  return { source, status: locked[0].active === true ? "disconnected" : "already_disconnected",
+    documents_kept: 0, documents_deleted: documentsDeleted };
 }
 
 /** Index tables purgeSource deletes from and then re-counts to prove the deletion (WP-554). */
