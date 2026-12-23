@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { checkMemorySource, isLegacyMemorySource, parseMemorySource, InvalidMemorySource } from "./memory-provenance.js";
-import { buildExternalMemorySection, findMemoryIdentifiers } from "./memory-window.js";
+import { buildExternalMemorySection, findMemoryIdentifiers, unpublishableReasons } from "./memory-window.js";
 import { createMemoryWriteReviewer } from "./memory-write-review.js";
 import { createMemoryQueue, type MemoryQueueStore, type MemoryWrite } from "./memory-queue.js";
 
@@ -148,5 +148,20 @@ describe("external memory profile", () => {
   it("finds nested addresses and leaves ordinary links and time alone", () => {
     expect(findMemoryIdentifiers("см. узел:каталог/глубже/запись.md")).toEqual(["host_file"]);
     expect(findMemoryIdentifiers("https://example.com/folder/example.md, time 10:30")).toEqual([]);
+  });
+});
+
+describe("unpublishableReasons", () => {
+  it("names the field that carries an internal identifier and agrees with the output filter", () => {
+    expect(unpublishableReasons("Пример формы", "Наблюдение записано отдельно.")).toEqual([]);
+    expect(unpublishableReasons("Вывод по РП-73", "Описание")).toEqual(["internal_identifier_in_title"]);
+    expect(unpublishableReasons("Вывод", "см. mem_01M9GDD11C4H976P6ZR942YMD2")).toEqual(["internal_identifier_in_description"]);
+    expect(unpublishableReasons("WP 5", "notes/a.md")).toEqual(["internal_identifier_in_title", "internal_identifier_in_description"]);
+    // "РП" at the end of the name and a number at the start of the description: the joined check of the
+    // output drops the note, so the reason must not be empty.
+    expect(unpublishableReasons("Вывод про РП", "5 шагов")).toEqual(["internal_identifier_across_title_and_description"]);
+    const note = (name: string, description: string) => ({ name, description, horizon: "hot", status: "active" });
+    expect(buildExternalMemorySection([note("Вывод про РП", "5 шагов"), note("Пример", "Описание")], 7000).notes)
+      .toEqual([{ name: "Пример", description: "Описание" }]);
   });
 });

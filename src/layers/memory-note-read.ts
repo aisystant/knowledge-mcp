@@ -13,7 +13,7 @@
 
 import { headerValues, isMemoryNoteId, noteIdOfFileName, rawHeaderLine, splitHeader, storedHorizon, storedStamp, storedStatus, stringField } from "./memory-note-intake.js";
 import { checkMemorySource, InvalidMemorySource, isLegacyMemorySource, parseMemorySource, type MemorySource } from "./memory-provenance.js";
-import { buildExternalMemorySection, findMemoryIdentifiers, type MemoryWindowNote } from "./memory-window.js";
+import { buildExternalMemorySection, unpublishableReasons, type MemoryWindowNote, type UnpublishableReason } from "./memory-window.js";
 
 /** The limit of the whole startup core (DP.ARCH.015 §3.3); the real core also fits the persona card and its frame in it. */
 export const STARTUP_SECTION_MAX_CHARS = 7000;
@@ -110,7 +110,13 @@ export interface StoredFile {
 }
 
 function hasIdentifiers({ name, description }: MemoryWindowNote): boolean {
-  return findMemoryIdentifiers(`${name} ${description}`).length > 0;
+  return unpublishableReasons(name, description).length > 0;
+}
+
+/** Why an accepted version of this stored note would still stay out of the output; empty when it would show. */
+export function storedNoteUnpublishableReasons(markdown: string): UnpublishableReason[] {
+  const note = readStoredNote(markdown);
+  return note ? unpublishableReasons(note.name, note.description) : [];
 }
 
 /** A file of the notes directory. */

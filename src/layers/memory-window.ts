@@ -16,6 +16,21 @@ export function findMemoryIdentifiers(value: string) {
   return Object.entries(INTERNAL).filter(([, pattern]) => pattern.test(value)).map(([kind]) => kind).sort();
 }
 
+export type UnpublishableReason =
+  | "internal_identifier_in_title" | "internal_identifier_in_description" | "internal_identifier_across_title_and_description";
+
+/**
+ * Why the external output drops a note by its name and description; empty when it passes. The output
+ * checks the two joined, so an identifier split between them is caught there and named here too.
+ */
+export function unpublishableReasons(name: string, description: string): UnpublishableReason[] {
+  if (findMemoryIdentifiers(name + " " + description).length === 0) return [];
+  const reasons: UnpublishableReason[] = [];
+  if (findMemoryIdentifiers(name).length > 0) reasons.push("internal_identifier_in_title");
+  if (findMemoryIdentifiers(description).length > 0) reasons.push("internal_identifier_in_description");
+  return reasons.length > 0 ? reasons : ["internal_identifier_across_title_and_description"];
+}
+
 export interface MemoryWindowNote {
   name: string;
   description: string;
@@ -32,7 +47,7 @@ export function buildExternalMemorySection(notesByFilename: readonly MemoryWindo
   const safe = notesByFilename
     .filter(note => note.horizon === "hot" && note.status === "active" &&
       (note.kind !== "derived" || note.versionAccepted === true))
-    .filter(note => !findMemoryIdentifiers(note.name + " " + note.description).length)
+    .filter(note => unpublishableReasons(note.name, note.description).length === 0)
     .map(({ name, description }) => ({ name, description }));
 
   let used = 0;
