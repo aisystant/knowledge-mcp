@@ -236,7 +236,8 @@ fi
 # checker scans its whole root, so an empty list must never reach it.
 # The checker is looked up the same way the Pack hook finds this script
 # (${IWE_ROOT:-$HOME/IWE}); a missing checker or python3 only warns — the GitHub
-# check pack-persons.yml is the second layer. Any other checker failure blocks.
+# check pack-persons.yml is planned as a second layer but is not in the Packs yet
+# (WP-526 Ф21), so today this hook is the only layer. Any other checker failure blocks.
 PERSONS_CHECK="${PACK_PERSONS_CHECK:-${IWE_ROOT:-$HOME/IWE}/SPF/scripts/check-pack-persons.py}"
 R8_FILES=()
 while IFS= read -r -d '' r8_path; do
@@ -256,7 +257,7 @@ r8_block() {
 
 if [ "${#R8_FILES[@]}" -gt 0 ]; then
   if [ ! -f "$PERSONS_CHECK" ] || ! command -v python3 >/dev/null 2>&1; then
-    echo "⚠️  pack-lint [R8]: persons check skipped — checker not found ($PERSONS_CHECK) or python3 missing; the GitHub check still runs."
+    echo "⚠️  pack-lint [R8]: persons check skipped — checker not found ($PERSONS_CHECK) or python3 missing. No other layer checks persons yet: install SPF and python3."
   else
     R8_TREE=$(mktemp -d) || r8_block "cannot create a temporary directory for the staged content."
     trap 'rm -rf -- "$R8_TREE"' EXIT
