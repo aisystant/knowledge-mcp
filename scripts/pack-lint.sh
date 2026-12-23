@@ -226,6 +226,63 @@ if $r7_critical; then
   echo "   Причина текстом — неформальное свидетельство ('прошёл /verify pack, seedOnly' и т.п.), не крипто-доказательство."
 fi
 
+# --- [R8] Persons ban: names and contacts of concrete people (BLOCKING, WP-526 Ф21) ---
+# A Pack holds what is true for a role, not for a person (SPF/CLAUDE.md §5.4,
+# pilot decision 2026-12-21). The checker lives in SPF (scripts/check-pack-persons.py,
+# SPF#6); its exceptions file `.pack-persons-allow` sits at the Pack root.
+# The staged content is checked, not the working tree: staged added/copied/modified/
+# renamed .md/.yaml/.yml files (and the staged or committed .pack-persons-allow) are
+# exported from the index into a temporary tree. Called with no file arguments the
+# checker scans its whole root, so an empty list must never reach it.
+# The checker is looked up the same way the Pack hook finds this script
+# (${IWE_ROOT:-$HOME/IWE}); a missing checker or python3 only warns — the GitHub
+# check pack-persons.yml is the second layer. Any other checker failure blocks.
+PERSONS_CHECK="${PACK_PERSONS_CHECK:-${IWE_ROOT:-$HOME/IWE}/SPF/scripts/check-pack-persons.py}"
+R8_FILES=()
+while IFS= read -r -d '' r8_path; do
+  case "$r8_path" in
+    *.md|*.yaml|*.yml) R8_FILES+=("$r8_path") ;;
+  esac
+done < <(git diff --cached -z --name-only --diff-filter=ACMR 2>/dev/null || true)
+
+r8_block() {
+  echo ""
+  echo "❌ pack-lint [R8]: $1 Commit blocked."
+  shift
+  local line
+  for line in "$@"; do echo "   $line"; done
+  exit 1
+}
+
+if [ "${#R8_FILES[@]}" -gt 0 ]; then
+  if [ ! -f "$PERSONS_CHECK" ] || ! command -v python3 >/dev/null 2>&1; then
+    echo "⚠️  pack-lint [R8]: persons check skipped — checker not found ($PERSONS_CHECK) or python3 missing; the GitHub check still runs."
+  else
+    R8_TREE=$(mktemp -d) || r8_block "cannot create a temporary directory for the staged content."
+    trap 'rm -rf -- "$R8_TREE"' EXIT
+    r8_export=("${R8_FILES[@]}")
+    if git ls-files --error-unmatch -- .pack-persons-allow >/dev/null 2>&1; then
+      r8_export+=(".pack-persons-allow")
+    fi
+    printf '%s\0' "${r8_export[@]}" | git checkout-index -z --stdin --prefix="$R8_TREE/" \
+      || r8_block "cannot export the staged files for the persons check."
+    r8_rc=0
+    python3 "$PERSONS_CHECK" --root "$R8_TREE" -- "${R8_FILES[@]}" || r8_rc=$?
+    case "$r8_rc" in
+      0) ;;
+      1)
+        r8_block "names or contacts of concrete people in the staged content (list above)." \
+          "Write the role instead of the name; rosters and meeting attributions go to the governance repo;" \
+          "deliberate exceptions (source authors, public figures, fictional personas) go to .pack-persons-allow."
+        ;;
+      *)
+        r8_block "the persons checker failed with code $r8_rc ($PERSONS_CHECK)." \
+          "Fix or update the SPF checkout; the check is not skipped silently."
+        ;;
+    esac
+  fi
+fi
+
 # --- [R5] Загрузка disjointness registry (если есть) ---
 DISJOINTNESS_FILE=""
 DISJOINT_PAIRS=""
