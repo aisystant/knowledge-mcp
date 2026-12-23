@@ -242,7 +242,7 @@ describe("memoryNoteFormat", () => {
     ["author whose braces open the next line", /^author: .*$/m, "author: {\n  agent: owner-window, host: platform }"],
   ])("does not edit a note whose %s is outside the format, and the startup section does not show it either", (_field, line, broken) => {
     const created = memoryNoteFormat(write(), startedAt, "[t]").insert(null).content.replace("horizon: warm", "horizon: hot");
-    const shown = (content: string) => previewStartupSection([{ name: memoryNotePath("x", NOTE_ID).slice("notes/".length), content }]);
+    const shown = (content: string) => previewStartupSection([{ name: memoryNotePath("x", NOTE_ID).slice("notes/".length), content, sha: "a".repeat(40) }], new Set());
     expect(readPreviousNote(created)).not.toBeNull();
     expect(shown(created)).toMatchObject({ notes: [expect.anything()], unreadable: 0 });
     const damaged = created.replace(line, broken);

@@ -4,6 +4,7 @@ import { sha256Hex } from "../layers/notes-format.js";
 import { NOTE_LEASE_MS, NOTE_RETRY_WINDOW_MS, type NoteFileAccess, type NoteFinish, type NotePutResult } from "../layers/notes.js";
 import type { IntakeJournal, IntakeOperationInput, IntakeOperationRow } from "../layers/intake-write.js";
 import { inboxDestinationFromNoteInbox } from "../layers/intake-destinations.js";
+import type { AcceptanceRequest, AcceptanceStore } from "../layers/memory-note-accept.js";
 
 export const SOURCE = "example/strategy";
 export const INBOX = "inbox/fleeting-notes.md";
@@ -133,5 +134,30 @@ export class MemoryRepo {
       commitMessagesSince: async () => ({ complete: true, messages: [...this.commits] }),
       release: async () => {},
     };
+  }
+}
+
+/** The acceptance table of migration 041 for one account. */
+export class MemoryAcceptances implements AcceptanceStore {
+  rows = new Map<string, AcceptanceRequest & { acceptedAt: Date | null; route: string | null }>();
+
+  async acceptedShas(source: string) {
+    return new Set([...this.rows.values()].filter(row => row.source === source && row.acceptedAt).map(row => row.fileSha));
+  }
+
+  async getRequest(markerId: string) {
+    return this.rows.get(markerId) ?? null;
+  }
+
+  async request(input: AcceptanceRequest) {
+    if (!this.rows.has(input.markerId)) this.rows.set(input.markerId, { ...input, acceptedAt: null, route: null });
+    return this.rows.get(input.markerId)!;
+  }
+
+  async accept(markerId: string, route: string | null, now: Date) {
+    const row = this.rows.get(markerId);
+    if (!row || row.acceptedAt || now.getTime() - row.requestedAt.getTime() > NOTE_RETRY_WINDOW_MS) return false;
+    Object.assign(row, { acceptedAt: now < row.requestedAt ? row.requestedAt : now, route });
+    return true;
   }
 }

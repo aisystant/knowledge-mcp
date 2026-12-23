@@ -48,6 +48,7 @@ import {
   createPgDestinationStore, createSyncedNoteInboxSetter, loadDestinationSnapshot, withRevokeFallback,
 } from "./layers/intake-destinations-store.js";
 import { createPgIntakeJournal } from "./layers/intake-journal-store.js";
+import { createPgAcceptanceStore } from "./layers/memory-note-accept-store.js";
 import { isRequestId } from "./layers/intake-write.js";
 import { parseMemoryNoteTestTargets } from "./layers/memory-note-intake.js";
 import {
@@ -4105,6 +4106,7 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
                 memoryNoteTargets: parseMemoryNoteTestTargets(env.INTAKE_MEMORY_NOTE_TEST),
                 readNoteInbox: () => createPgNoteStore(env, principal.userId, intakePool).getInbox(),
                 openJournal: owner => createPgIntakeJournal(env, owner, intakePool),
+                openAcceptances: owner => createPgAcceptanceStore(env, owner, intakePool),
                 openFile: intakeOpenFile,
                 listFileNames: async (directory, branch) => {
                   const access = await intakeOpenFile(directory);
