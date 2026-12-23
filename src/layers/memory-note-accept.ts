@@ -73,7 +73,7 @@ const MESSAGES = {
 } as const;
 
 /** Added to the message of an answer about a version the output will not show. */
-const UNPUBLISHABLE_WARNING = "Внимание: в названии или описании вывода внутренний номер (unpublishable_reasons), поэтому в выдачу принятых выводов он не попадёт, хотя будет принят. Чтобы он показывался, владельцу нужно убрать номер из названия и описания и принять новую версию.";
+const UNPUBLISHABLE_WARNING = "Внимание: в названии или описании вывода внутренний идентификатор: номер РП, адрес файла, id заметки или сессии (unpublishable_reasons), поэтому в выдачу принятых выводов он не попадёт, хотя будет принят. Чтобы он показывался, владельцу нужно убрать идентификатор из названия и описания и принять новую версию.";
 
 /** Outcomes that show the version to accept or report it accepted: they carry the publication check. */
 const SHOWS_PUBLICATION: ReadonlySet<string> = new Set(["confirmation_required", "accepted", "already_accepted"]);
@@ -92,9 +92,12 @@ export interface AcceptanceResult {
   sha?: string;
   /** First step only: the whole stored file, for the person to read. */
   note_text?: string;
-  /** With confirmation_required, accepted and already_accepted: whether the output will show this version. */
-  publishable?: boolean;
-  /** Only with publishable: false. */
+  /**
+   * Set to false (never true) with confirmation_required, accepted and already_accepted when an internal
+   * identifier keeps this version out of the output. Its absence is no promise: status and the size limit
+   * of the output are not checked here.
+   */
+  publishable?: false;
   unpublishable_reasons?: UnpublishableReason[];
   /** Only with an accepted version. */
   person_confirmation?: typeof PERSON_CONFIRMATION;
@@ -112,8 +115,8 @@ export async function acceptConclusion(
 ): Promise<AcceptanceResult> {
   const unpublishable = storedNoteUnpublishableReasons(file.content);
   const answer = (outcome: AcceptanceOutcome, extra: Partial<AcceptanceResult> = {}): AcceptanceResult => {
-    const publication: Pick<AcceptanceResult, "publishable" | "unpublishable_reasons"> = !SHOWS_PUBLICATION.has(outcome) ? {}
-      : unpublishable.length === 0 ? { publishable: true } : { publishable: false, unpublishable_reasons: unpublishable };
+    const publication: Pick<AcceptanceResult, "publishable" | "unpublishable_reasons"> =
+      SHOWS_PUBLICATION.has(outcome) && unpublishable.length > 0 ? { publishable: false, unpublishable_reasons: unpublishable } : {};
     const granted = outcome === "accepted" || outcome === "already_accepted";
     return {
       success: granted, outcome, operation_id: call.operationId, note_id: call.noteId,

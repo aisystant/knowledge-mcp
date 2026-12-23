@@ -778,13 +778,15 @@ describe("handleIntakeToolCall: memory_note test path (WP-589 F29, I-48)", () =>
       expect(await call({ action: "startup_preview", source: MEMORY })).toMatchObject({ payload: { notes: [], under_review: 1 } });
       expect(await call(accept(sha))).toEqual({ kind: "ok", payload: {
         success: false, outcome: "confirmation_required", operation_id: "acc-1", note_id: NOTE_ID, version: 1, sha, provenance_codes: [], stored_evidence: "present",
-        publishable: true, note_text: repo.files.get(PATH),
+        note_text: repo.files.get(PATH),
         message: expect.stringContaining("confirm_accept"),
       } });
       expect(await call({ action: "review", source: MEMORY, note_id: NOTE_ID })).toMatchObject({ payload: { under_review: true } });
 
       tool.clientRoute = "window";
-      expect(await call(accept(sha, { action: "confirm_accept" }))).toMatchObject({ payload: { success: true, outcome: "accepted", sha, person_confirmation: "not_verified" } });
+      const confirmed = await call(accept(sha, { action: "confirm_accept" }));
+      expect(confirmed).toMatchObject({ payload: { success: true, outcome: "accepted", sha, person_confirmation: "not_verified" } });
+      expect((confirmed as { payload: object }).payload).not.toHaveProperty("publishable");
       expect([...acceptances.rows.values()]).toMatchObject([{ fileSha: sha, noteVersion: 1, route: "window" }]);
       expect(await call({ action: "review", source: MEMORY, note_id: NOTE_ID })).toMatchObject({ payload: { kind: "derived", under_review: false } });
       const shown = { name: "Выдуманная заметка", description: "Выдуманное описание" };
@@ -818,7 +820,10 @@ describe("handleIntakeToolCall: memory_note test path (WP-589 F29, I-48)", () =>
       // A refusal is about something else, so it carries no publication check.
       const refused = await call(accept(sha, { operation_id: "acc-3" }));
       expect(refused).toMatchObject({ payload: { outcome: "version_conflict" } });
-      expect((refused as { payload: object }).payload).not.toHaveProperty("publishable");
+      const refusal = (refused as { payload: { message: string } }).payload;
+      expect(refusal).not.toHaveProperty("publishable");
+      expect(refusal).not.toHaveProperty("unpublishable_reasons");
+      expect(refusal.message).not.toContain("не попадёт");
     });
 
     it("accepts only what was shown: no first step, another version, another note or a late confirmation", async () => {
