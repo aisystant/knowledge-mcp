@@ -511,6 +511,17 @@ export async function personalReindexFiles(
       }
       const content = read.content;
 
+      // Closed by its owner (DP.ARCH.015 §3.4): checked before the size check and the hash skip, so a file closed after it
+      // was indexed loses its chunks and its status row on the next run, as if it had been removed.
+      if (isClosedToPlatform(content)) {
+        await sql.transaction(fenced(() => [
+          buildDeleteDocumentQuery(sql, documentsTable, req.source, userId, normalizedPath),
+          buildDeleteIndexStatusQuery(sql, statusTable, req.source, userId, normalizedPath),
+        ]));
+        result.skipped++;
+        continue;
+      }
+
       if (content.length > MAX_FILE_SIZE) {
         result.skipped++;
         // Unlike the hash-match skip below, this file will never become
@@ -527,17 +538,6 @@ export async function personalReindexFiles(
         await sql.transaction(fenced(() => [
           buildDeleteDocumentQuery(sql, documentsTable, req.source, userId, normalizedPath),
           buildIndexStatusSuccessQuery(sql, statusTable, req.source, userId, normalizedPath, emptyHash),
-        ]));
-        result.skipped++;
-        continue;
-      }
-
-      // Closed by its owner (DP.ARCH.015 §3.4): checked before the hash skip, so a file closed after it
-      // was indexed loses its chunks and its status row on the next run, as if it had been removed.
-      if (isClosedToPlatform(content)) {
-        await sql.transaction(fenced(() => [
-          buildDeleteDocumentQuery(sql, documentsTable, req.source, userId, normalizedPath),
-          buildDeleteIndexStatusQuery(sql, statusTable, req.source, userId, normalizedPath),
         ]));
         result.skipped++;
         continue;

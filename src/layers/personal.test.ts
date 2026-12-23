@@ -2419,6 +2419,7 @@ describe("connectSource — review fixes (WP-560 Ф3, cold review 02.09)", () =>
     expect(result.reindex_job_id).toBe("job-recover");
     expect(result.index_generation).toBe(9);
     expect(result.message).toContain("повторная переиндексация");
+    expect(result.message).not.toContain("был отключён");
     expect(sqlTexts().some((s) => s.includes("DELETE FROM"))).toBe(false);
     expect(sqlTexts().some((s) => s.includes("index_generation = index_generation + 1"))).toBe(true);
   });
@@ -2428,13 +2429,21 @@ describe("connectSource — review fixes (WP-560 Ф3, cold review 02.09)", () =>
     queryQueue.push([{ id: 17, index_generation: 2, active: false, github_repository_id: null, index_state: "failed" }]);
     queryQueue.push([{ cnt: 0 }]); // no documents
     queryQueue.push([]); // findLiveReindexJob → nothing alive
-    queryQueue.push([{ index_generation: 3 }]);
+    queryQueue.push([{ index_generation: 3 }]); // UPDATE ... RETURNING
+    queryQueue.push([]); // DELETE documents: a row without a verified binding is cleaned up anyway
+    queryQueue.push([]); // DELETE file_index_status
     queryQueue.push([{ id: "job-legacy-reconnect", generation: 3 }]);
     const result = await connectSource(ENV, "user-1", "DS-my-strategy", deps(Number(REPO_ID)));
     expect(result.status).toBe("rebound");
     expect(result.rebind_reason).toBe("stuck_index_recovery");
     expect(result.reindex_job_id).toBe("job-legacy-reconnect");
+    expect(result.message).toContain("был отключён");
     expect(sqlTexts().some((s) => s.includes("COALESCE(github_repository_id"))).toBe(false);
+    const lookup = sqlCalls.find(([t]) => (t as TemplateStringsArray).join(" ").includes("kind = 'full'"));
+    expect(lookup?.slice(1)).toContain(2); // only a job of the current generation counts as alive
+    const bind = sqlCalls.find(([t]) => (t as TemplateStringsArray).join(" ").includes("SET github_repository_id"));
+    expect(bind?.slice(1)).toContain(REPO_ID); // the verified repository id is written
+    expect(sqlTexts().filter((s) => s.includes("DELETE FROM"))).toHaveLength(2);
   });
 
   it("same repository, index 'failed' → same recovery path", async () => {

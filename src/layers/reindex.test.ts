@@ -312,13 +312,16 @@ describe("personalReindexFiles", () => {
     globalThis.fetch = originalFetch;
   });
 
-  it("drops a file its owner closed with `platform: closed`: no embedding, old chunks and status deleted", async () => {
+  it.each([
+    ["a small file", ""],
+    ["a file over the size limit", "x".repeat(100_001)],
+  ])("drops %s its owner closed with `platform: closed`: no embedding, old chunks and status deleted", async (_case, padding) => {
     const path = "persona/contacts.md";
     queryQueue.push([sourceRow()]); // resolveUserContext
     queryQueue.push([{ index_generation: 3 }]); // generation pre-check
 
     const originalFetch = globalThis.fetch;
-    const closed = "---\nname: Контакты\nplatform: closed\n---\nВыдуманный телефон.\n";
+    const closed = `---\nname: Контакты\nplatform: closed\n---\nВыдуманный телефон.\n${padding}`;
     const fetchMock = vi.fn().mockResolvedValueOnce({ ok: true, text: async () => closed });
     globalThis.fetch = fetchMock;
 

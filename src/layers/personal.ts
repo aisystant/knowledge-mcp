@@ -2648,13 +2648,16 @@ const LIVE_REINDEX_JOB_WINDOW_MINUTES = 30;
 
 /** Id of a reindex job that is still alive for (user, source): running with a recent
  * heartbeat, or pending and created recently (pending→running happens within one request). */
-async function findLiveReindexJob(sql: PersonalSql, reindexJobsTable: string, userId: string, source: string): Promise<string | null> {
+async function findLiveReindexJob(
+  sql: PersonalSql, reindexJobsTable: string, userId: string, source: string, generation: number,
+): Promise<string | null> {
   // kind='full' only (WP-545 Ф13): this check exists to detect "a full rebuild is already in
   // flight" (e.g. to avoid double-triggering connectSource's rebind rebuild); an incremental
   // webhook-push job running concurrently is unrelated and must not be mistaken for one.
   const rows = await sql`
     SELECT id FROM ${sql.unsafe(reindexJobsTable)}
     WHERE user_id = ${userId} AND source = ${source} AND kind = 'full'
+      AND (generation IS NULL OR generation = ${generation})
       AND (
         (status = 'running' AND last_heartbeat_at > NOW() - (${LIVE_REINDEX_JOB_WINDOW_MINUTES} * INTERVAL '1 minute'))
         OR (status = 'pending' AND started_at > NOW() - (${LIVE_REINDEX_JOB_WINDOW_MINUTES} * INTERVAL '1 minute'))
@@ -2749,6 +2752,7 @@ export async function connectSource(
   let resultStatus: ConnectSourceResult["status"] | undefined;
   let rebindReason: ConnectSourceResult["rebind_reason"];
   let rebindJobId: string | undefined;
+  let reconnectAfterDisconnect = false;
   let indexGeneration: number | undefined;
 
   if (!current) {
@@ -2777,6 +2781,7 @@ export async function connectSource(
       };
     }
     const wasActive = current.active as boolean;
+    reconnectAfterDisconnect = !wasActive;
     const storedRepositoryId = bigintColumnAsString(current.github_repository_id);
     const indexState = (current.index_state as string | undefined) ?? "ready";
     let liveJobId: string | undefined;
@@ -2799,7 +2804,7 @@ export async function connectSource(
       // nothing is alive (job lost between the purge transaction and its start, worker crash,
       // watchdog-failed) is a reconnect the recovery path: new generation + fresh job, no
       // purge — the documents that exist belong to this very repository.
-      const liveJob = await findLiveReindexJob(sql, reindexJobsTable, userId, source);
+      const liveJob = await findLiveReindexJob(sql, reindexJobsTable, userId, source, Number(current.index_generation));
       if (liveJob) {
         liveJobId = liveJob;
       } else {
@@ -2812,7 +2817,8 @@ export async function connectSource(
       // DB, never read-modify-write), and create the reindex job carrying that generation.
       // A crash between any two of these can't leave a purged source without a job, and the
       // consumer fences every document write on the generation (see reindex.ts).
-      const purge = () => rebindReason === "stuck_index_recovery" ? [] : [
+      // Recovery keeps the documents only under a verified binding; a legacy row is cleaned up anyway.
+      const purge = () => rebindReason === "stuck_index_recovery" && storedRepositoryId !== null ? [] : [
         sql`DELETE FROM ${sql.unsafe(documentsTable)} WHERE user_id = ${userId} AND source = ${source}`,
         sql`DELETE FROM ${sql.unsafe(statusTable)} WHERE user_id = ${userId} AND source = ${source}`,
       ];
@@ -2881,9 +2887,10 @@ export async function connectSource(
     }
   }
 
+  const reconnected = resultStatus === "rebound" && rebindReason === "stuck_index_recovery" && reconnectAfterDisconnect;
   if (resultStatus === "rebound") {
-    console.warn(JSON.stringify({
-      phase: "connect_source_rebound",
+    (reconnected ? console.log : console.warn)(JSON.stringify({
+      phase: reconnected ? "connect_source_reconnected" : "connect_source_rebound",
       user_id_prefix: userId.slice(0, 8),
       source,
       reason: rebindReason,
@@ -2908,7 +2915,9 @@ export async function connectSource(
       : rebindJobId && resultStatus !== "rebound"
         ? `индекс источника сейчас перестраивается (job ${rebindJobId}) — дождись завершения (personal_reindex_status), до этого источник недоступен для чтения.`
       : resultStatus === "rebound"
-        ? (rebindReason === "stuck_index_recovery"
+        ? (reconnected
+          ? "источник был отключён — индекс строится заново, до завершения переиндексации источник недоступен для чтения."
+          : rebindReason === "stuck_index_recovery"
           ? "индекс источника не был завершён ранее — запущена повторная переиндексация, до её завершения источник недоступен для чтения."
           : "имя источника указывает на другой GitHub-репозиторий — старый индекс удалён, до завершения переиндексации источник недоступен для чтения.")
         : "репо подключено, права на запись выданы.",
