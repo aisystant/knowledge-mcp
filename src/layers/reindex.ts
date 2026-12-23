@@ -940,6 +940,7 @@ export async function startReindexJob(
     const ctx = await resolveUserContext(env, userId, { includeReindexing: true });
     if (!ctx.sourceNames.includes(source)) {
       await finishJob(sql, reindexJobsTable, jobId, "failed", { env, errors: [`Unknown source: ${source}`] });
+      await setSourceIndexState(sql, userSourcesTable, reindexJobsTable, userId, source, generation, "failed", jobId);
       return { job_id: jobId, status: "failed", message: `Unknown source: ${source}`, source };
     }
 
