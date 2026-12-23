@@ -226,6 +226,44 @@ if $r7_critical; then
   echo "   Причина текстом — неформальное свидетельство ('прошёл /verify pack, seedOnly' и т.п.), не крипто-доказательство."
 fi
 
+# --- [R8] Persons ban: names and contacts of concrete people (BLOCKING, WP-526 Ф21) ---
+# A Pack holds what is true for a role, not for a person (SPF/CLAUDE.md §5.4,
+# pilot decision 2026-12-21). The checker lives in SPF (scripts/check-pack-persons.py,
+# SPF#6); its exceptions file `.pack-persons-allow` sits at the Pack root.
+# Only staged added/copied/modified .md/.yaml/.yml files are passed: called with no
+# file arguments the checker scans the whole repository, so an empty list must
+# never reach it. A missing checker or python3 only warns — the GitHub check
+# pack-persons.yml is the second layer.
+PERSONS_CHECK="${PACK_PERSONS_CHECK:-${IWE_ROOT:-$HOME/IWE}/SPF/scripts/check-pack-persons.py}"
+R8_FILES=()
+while IFS= read -r -d '' r8_path; do
+  case "$r8_path" in
+    *.md|*.yaml|*.yml) R8_FILES+=("$r8_path") ;;
+  esac
+done < <(git diff --cached -z --name-only --diff-filter=ACM 2>/dev/null || true)
+
+if [ "${#R8_FILES[@]}" -gt 0 ]; then
+  if [ ! -f "$PERSONS_CHECK" ] || ! command -v python3 >/dev/null 2>&1; then
+    echo "⚠️  pack-lint [R8]: persons check skipped — checker not found ($PERSONS_CHECK) or python3 missing; the GitHub check still runs."
+  else
+    r8_rc=0
+    python3 "$PERSONS_CHECK" --root "$REPO_ROOT" -- "${R8_FILES[@]}" || r8_rc=$?
+    case "$r8_rc" in
+      0) ;;
+      1)
+        echo ""
+        echo "❌ pack-lint [R8]: names or contacts of concrete people in staged files (list above). Commit blocked."
+        echo "   Write the role instead of the name; rosters and meeting attributions go to the governance repo;"
+        echo "   deliberate exceptions (source authors, public figures, fictional personas) go to .pack-persons-allow."
+        exit 1
+        ;;
+      *)
+        echo "⚠️  pack-lint [R8]: persons checker failed with code $r8_rc — not blocking; the GitHub check still runs."
+        ;;
+    esac
+  fi
+fi
+
 # --- [R5] Загрузка disjointness registry (если есть) ---
 DISJOINTNESS_FILE=""
 DISJOINT_PAIRS=""
