@@ -38,7 +38,7 @@ const GITHUB_TIMEOUT_MS = 15_000;
 const COMMIT_PAGE_SIZE = 100;
 const COMMIT_MAX_PAGES = 5;
 const COMMIT_SINCE_MARGIN_MS = 10 * 60 * 1000;
-const GIT_BLOB_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
+const GIT_OBJECT_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 
 function decodeBase64(value: string): Uint8Array {
   const binary = atob(value.replace(/\s/g, ""));
@@ -67,7 +67,7 @@ export async function classifyNotePut(response: Response): Promise<NotePutResult
   if (response.ok) {
     const body = await response.json() as { content?: { sha?: unknown; html_url?: unknown } };
     const sha = body.content?.sha;
-    if (typeof sha !== "string" || !GIT_BLOB_SHA.test(sha)) return { kind: "unknown" };
+    if (typeof sha !== "string" || !GIT_OBJECT_SHA.test(sha)) return { kind: "unknown" };
     return { kind: "ok", fileSha: sha, url: typeof body.content?.html_url === "string" ? body.content.html_url : null };
   }
   // With redirect: "manual" a moved repository answers 3xx before anything is written.
@@ -97,9 +97,9 @@ export async function treeEntries(response: Response): Promise<DirectoryEntry[] 
   // 404 is also GitHub's answer without access, so a missing directory is never read as an empty one.
   if (!response.ok) return null;
   const body = await response.json() as { sha?: unknown; tree?: unknown; truncated?: unknown };
-  // A tree answer names its own object; one without it is malformed, never read as an empty directory
-  // (live GitHub answers an empty tree with 404, so an empty list should not come at all).
-  if (typeof body.sha !== "string" || !GIT_BLOB_SHA.test(body.sha) || body.truncated !== false || !Array.isArray(body.tree)) return null;
+  // A tree answer names its own object; one without it is malformed, never read as an empty directory.
+  // This checks the form of the answer only, not that it is about the tree that was asked for.
+  if (typeof body.sha !== "string" || !GIT_OBJECT_SHA.test(body.sha) || body.truncated !== false || !Array.isArray(body.tree)) return null;
   const entries: DirectoryEntry[] = [];
   const seen = new Set<string>();
   for (const item of body.tree as unknown[]) {
@@ -107,7 +107,7 @@ export async function treeEntries(response: Response): Promise<DirectoryEntry[] 
     const { path: name, mode, type, sha } = item as Record<string, unknown>;
     // A dropped malformed entry could be a note, and the caller would take a partial reading for a full one.
     if (typeof name !== "string" || name.trim().length === 0 || name.includes("/") || name === "." || name === "..") return null;
-    if (typeof sha !== "string" || !GIT_BLOB_SHA.test(sha)) return null;
+    if (typeof sha !== "string" || !GIT_OBJECT_SHA.test(sha)) return null;
     // A mode with another object type (a "directory" that is a blob) is not a tree git can hold.
     if (!TYPE_OF_MODE.has(mode) || TYPE_OF_MODE.get(mode) !== type) return null;
     if (seen.has(name)) return null;
@@ -128,7 +128,7 @@ export async function treeEntries(response: Response): Promise<DirectoryEntry[] 
 export async function classifyNoteRead(body: unknown, fullPath: string): Promise<NoteFileRead> {
   const { type, path, sha, content, encoding } = (typeof body === "object" && body !== null ? body : {}) as Record<string, unknown>;
   if (type !== "file" || path !== fullPath) return { state: "unavailable" };
-  if (typeof sha !== "string" || !GIT_BLOB_SHA.test(sha)) return { state: "unavailable" };
+  if (typeof sha !== "string" || !GIT_OBJECT_SHA.test(sha)) return { state: "unavailable" };
   // Files over 1 MB come back without inline content (encoding "none"); never treat that as empty.
   if (encoding === "none") return { state: "too_large", sha };
   if (encoding !== "base64" || typeof content !== "string") return { state: "unavailable" };
@@ -247,7 +247,7 @@ export function createNoteFileAccessFactory(
             { headers, redirect: "manual", signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS) });
           if (!head.ok) return null;
           const commit = ((await head.json()) as { commit?: { sha?: unknown } }).commit?.sha;
-          if (typeof commit !== "string" || !GIT_BLOB_SHA.test(commit)) return null;
+          if (typeof commit !== "string" || !GIT_OBJECT_SHA.test(commit)) return null;
           const entries = await treeEntries(await githubFetch(`${repositoryUrl}/git/trees/${commit}:${encodeGitHubContentsPath(fullPath)}`,
             { headers, redirect: "manual", signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS) }));
           return entries ? { commit, entries } : null;

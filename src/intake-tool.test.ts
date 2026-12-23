@@ -702,15 +702,16 @@ describe("handleIntakeToolCall: memory_note test path (WP-589 F29, I-48)", () =>
     repo.files.set(PATH, storedNoteText({ source: '{ channel: "c", ref: "r" }' }));
     const name = PATH.slice("notes/".length);
     const stale = { ...tool, listFileNames: async () => ({ commit: LISTED_AT, entries: [{ name, link: false, sha: "0".repeat(40) }] }) };
-    expect(await handleIntakeToolCall({ action: "startup_preview", source: MEMORY }, stale)).toMatchObject({ payload: { outcome: "github_unavailable" } });
-    expect(await handleIntakeToolCall({ action: "review", source: MEMORY, note_id: NOTE_ID }, stale)).toMatchObject({ payload: { outcome: "github_unavailable" } });
+    expect(await handleIntakeToolCall({ action: "startup_preview", source: MEMORY }, stale)).toMatchObject({ payload: { outcome: "note_read_failed" } });
+    expect(await handleIntakeToolCall({ action: "review", source: MEMORY, note_id: NOTE_ID }, stale)).toMatchObject({ payload: { outcome: "note_read_failed" } });
   });
 
   it("refuses a partial preview: an unlisted, oversized or unread store is not shown as an empty one", async () => {
     const { tool, repo } = await enabled();
     const preview = (over: Partial<IntakeToolContext> = {}) => handleIntakeToolCall({ action: "startup_preview", source: MEMORY }, { ...tool, ...over });
     expect(await preview({ listFileNames: async () => null })).toMatchObject({ payload: { outcome: "github_unavailable" } });
-    expect(await preview({ listFileNames: async () => listed(["gone.md"]) })).toMatchObject({ payload: { outcome: "github_unavailable" } });
+    // The folder was listed: a listed file that does not read is named apart from an unreadable folder.
+    expect(await preview({ listFileNames: async () => listed(["gone.md"]) })).toMatchObject({ payload: { outcome: "note_read_failed" } });
     const answering = (read: unknown) => ({ read: async () => read, release: async () => {} }) as unknown as Awaited<ReturnType<IntakeToolContext["openFile"]>>;
     repo.files.set(PATH, "x");
     // GitHub's "too large" counts only for the blob the tree listed; about another blob it is a failed read.
@@ -721,12 +722,12 @@ describe("handleIntakeToolCall: memory_note test path (WP-589 F29, I-48)", () =>
     // A large file and a failed read in one snapshot: the failed read is named, not hidden behind the size.
     repo.files.set(`notes/zz--mem_01M9GDD11C4H976P6ZR942YMD3.md`, "y");
     const mixed: IntakeToolContext["openFile"] = async target => (target.path === PATH ? tooLarge : answering({ state: "missing" }));
-    expect(await preview({ openFile: mixed })).toMatchObject({ payload: { outcome: "github_unavailable" } });
+    expect(await preview({ openFile: mixed })).toMatchObject({ payload: { outcome: "note_read_failed" } });
     repo.files.delete(`notes/zz--mem_01M9GDD11C4H976P6ZR942YMD3.md`);
     for (const failed of [answering({ state: "too_large", sha: "0".repeat(40) }), answering({ state: "too_large" }), answering({ state: "missing" })]) {
-      expect(await preview({ openFile: async () => failed })).toMatchObject({ payload: { outcome: "github_unavailable" } });
+      expect(await preview({ openFile: async () => failed })).toMatchObject({ payload: { outcome: "note_read_failed" } });
       // A file the tree of this commit lists cannot be "not found": a failed read is not a missing note.
-      expect(await handleIntakeToolCall(review, { ...tool, openFile: async () => failed })).toMatchObject({ payload: { outcome: "github_unavailable" } });
+      expect(await handleIntakeToolCall(review, { ...tool, openFile: async () => failed })).toMatchObject({ payload: { outcome: "note_read_failed" } });
     }
     repo.files.set(`notes/copy--${NOTE_ID}.md`, "x");
     expect(await handleIntakeToolCall(review, tool)).toMatchObject({ payload: { outcome: "ambiguous" } });
@@ -783,7 +784,9 @@ describe("handleIntakeToolCall: memory_note test path (WP-589 F29, I-48)", () =>
       expect(await call({ action: "review", source: MEMORY, note_id: NOTE_ID })).toMatchObject({ payload: { under_review: true } });
 
       tool.clientRoute = "window";
-      expect(await call(accept(sha, { action: "confirm_accept" }))).toMatchObject({ payload: { success: true, outcome: "accepted", sha, person_confirmation: "not_verified" } });
+      const confirmed = await call(accept(sha, { action: "confirm_accept" }));
+      expect(confirmed).toMatchObject({ payload: { success: true, outcome: "accepted", sha, person_confirmation: "not_verified" } });
+      expect((confirmed as { payload: object }).payload).not.toHaveProperty("publishable");
       expect([...acceptances.rows.values()]).toMatchObject([{ fileSha: sha, noteVersion: 1, route: "window" }]);
       expect(await call({ action: "review", source: MEMORY, note_id: NOTE_ID })).toMatchObject({ payload: { kind: "derived", under_review: false } });
       const shown = { name: "Выдуманная заметка", description: "Выдуманное описание" };
@@ -797,6 +800,30 @@ describe("handleIntakeToolCall: memory_note test path (WP-589 F29, I-48)", () =>
       expect(await call({ action: "startup_preview", source: MEMORY })).toMatchObject({
         payload: { notes: [], under_review: 1, accepted_conclusions: { notes: [] } },
       });
+    });
+
+    it("accepts a conclusion with an internal number in its name, but says on every step that the output will not show it", async () => {
+      const { call, sha, put } = await stored(RESTORED, { name: "Вывод по РП-73" });
+      const warned = { publishable: false, unpublishable_reasons: ["internal_identifier_in_title"], message: expect.stringContaining("не попадёт") };
+      expect(await call(accept(sha))).toMatchObject({ payload: { outcome: "confirmation_required", ...warned } });
+      expect(await call(accept(sha, { action: "confirm_accept" }))).toMatchObject({ payload: { success: true, outcome: "accepted", ...warned } });
+      expect(await call(accept(sha, { action: "confirm_accept" }))).toMatchObject({ payload: { success: true, outcome: "already_accepted", ...warned } });
+      // Accepted and counted, never output: the warning told the truth.
+      expect(await call({ action: "startup_preview", source: MEMORY })).toMatchObject({
+        payload: { under_review: 0, accepted_conclusions: { notes: [], identifiers_found: 1 } },
+      });
+
+      const both = await put(storedNoteText({ source: RESTORED, version: 2, name: "Вывод по РП-73", description: "См. WP-12" }));
+      expect(await call(accept(both, { operation_id: "acc-2" }))).toMatchObject({
+        payload: { publishable: false, unpublishable_reasons: ["internal_identifier_in_title", "internal_identifier_in_description"] },
+      });
+      // A refusal is about something else, so it carries no publication check.
+      const refused = await call(accept(sha, { operation_id: "acc-3" }));
+      expect(refused).toMatchObject({ payload: { outcome: "version_conflict" } });
+      const refusal = (refused as { payload: { message: string } }).payload;
+      expect(refusal).not.toHaveProperty("publishable");
+      expect(refusal).not.toHaveProperty("unpublishable_reasons");
+      expect(refusal.message).not.toContain("не попадёт");
     });
 
     it("accepts only what was shown: no first step, another version, another note or a late confirmation", async () => {
