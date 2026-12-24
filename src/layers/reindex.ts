@@ -55,6 +55,8 @@ export interface ReindexBatchMessage {
   /** 'full' (tree-listing rebuild) vs 'incremental' (webhook push delta) — gates whether job
    * completion is allowed to flip user_sources.index_state (WP-545 Ф13, full-only). */
   kind: "full" | "incremental";
+  /** When this batch was first put off for GitHub's rate limit, epoch ms (WP-589 F31). */
+  rate_limited_since?: number;
 }
 
 interface ReindexRequest {
@@ -68,6 +70,10 @@ interface ReindexRequest {
   generation?: number | null;
   /** Queue job identity prevents an old generation=1 job surviving purge/reconnect (ABA). */
   job_id?: string;
+  /** true: stop at GitHub's rate limit and report it instead of marking the files failed (WP-589 F31). */
+  defer_on_rate_limit?: boolean;
+  /** true: the job is paused at the rate limit; record files that need a read as failed without asking GitHub. */
+  github_rate_limited?: boolean;
 }
 
 interface ReindexFilesResult {
@@ -78,6 +84,8 @@ interface ReindexFilesResult {
   error_details: ReindexErrorDetail[];
   /** true = the source moved to a newer generation; nothing from this batch was published. */
   stale: boolean;
+  /** Set when the batch stopped at GitHub's rate limit: the files from this one on were not touched. */
+  rate_limited?: { wait_seconds: number };
 }
 
 /**
@@ -245,6 +253,54 @@ export async function mapWithConcurrency<T, R>(items: T[], limit: number, fn: (i
  */
 export type GitHubReadFailure = "source_not_connected" | "github_access_unavailable" | `github_http_${number}`;
 
+/** Longest delay Cloudflare Queues accepts for a message (12 hours). */
+const QUEUE_MAX_DELAY_SECONDS = 43_200;
+/** GitHub asks to wait at least a minute after a secondary limit that names no time. */
+const GITHUB_DEFAULT_RATE_LIMIT_WAIT_SECONDS = 60;
+
+/**
+ * Seconds to wait when a GitHub answer is a rate limit refusal, null for any other answer
+ * (WP-589 F31). A full rebuild reads one file per request, and an installation gets about
+ * 5000 requests an hour: on 24.12.2026 a rebuild of a 7568-file repository failed 1579 files
+ * on 403 and never finished. A 403 without these signals is a real permission refusal.
+ * https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api
+ */
+export function githubRateLimitWaitSeconds(resp: { status: number; headers?: Headers }, nowMs: number = Date.now()): number | null {
+  if (resp.status !== 403 && resp.status !== 429) return null;
+  const header = (name: string): string | null => resp.headers?.get(name) ?? null;
+  const clamp = (seconds: number) => Math.min(QUEUE_MAX_DELAY_SECONDS, Math.max(1, Math.ceil(seconds)));
+  const retryAfterText = header("retry-after")?.trim() ?? "";
+  const retryAfter = /^\d+$/.test(retryAfterText) ? Number(retryAfterText) : null;
+  const reset = Number(header("x-ratelimit-reset"));
+  const untilReset = header("x-ratelimit-remaining") === "0" && Number.isFinite(reset) && reset > 0 ? reset - nowMs / 1000 : null;
+  // Both may come together; waiting for the shorter one would hit the limit again at once.
+  if (retryAfter !== null || untilReset !== null) return clamp(Math.max(retryAfter ?? 0, untilReset ?? 0));
+  const limited = resp.status === 429 || header("x-ratelimit-remaining") === "0";
+  return limited ? GITHUB_DEFAULT_RATE_LIMIT_WAIT_SECONDS : null;
+}
+
+/** Same check, plus a secondary limit GitHub reports only in the body of a 403. */
+async function rateLimitWait(resp: Response): Promise<number | null> {
+  const fromHeaders = githubRateLimitWaitSeconds(resp);
+  if (fromHeaders !== null || resp.status !== 403 || typeof resp.clone !== "function") return fromHeaders;
+  const body = await resp.clone().text().catch(() => "");
+  return /rate limit/i.test(body) ? GITHUB_DEFAULT_RATE_LIMIT_WAIT_SECONDS : null;
+}
+
+/** A fetch that remembers the longest rate limit wait among the answers it passed through. */
+function watchRateLimit(): { fetch: typeof fetch; waitSeconds: () => number | null } {
+  let wait: number | null = null;
+  const watched: typeof fetch = async (input, init) => {
+    const resp = await fetch(input, init);
+    if (!resp.ok) {
+      const seconds = await rateLimitWait(resp);
+      if (seconds !== null) wait = Math.max(wait ?? 0, seconds);
+    }
+    return resp;
+  };
+  return { fetch: watched, waitSeconds: () => wait };
+}
+
 /** Pause before re-reading a file GitHub reported missing: a replica can lag right after a push. */
 export const MISSING_RECHECK_DELAY_MS = 1000;
 
@@ -296,8 +352,10 @@ export function sourceStateAfterFullJob(errorCount: number, indexedCount: number
 
 type ReadLease = NonNullable<Awaited<ReturnType<typeof repositoryToken>>>;
 
-export async function readLease(env: ReindexEnv, ctx: UserContext, source: string, repo: string): Promise<ReadLease | null> {
-  const attempt = () => repositoryToken(env, ctx, source, "read", () => getInstallationToken(env, ctx.userId, repo));
+export async function readLease(
+  env: ReindexEnv, ctx: UserContext, source: string, repo: string, request: typeof fetch = fetch,
+): Promise<ReadLease | null> {
+  const attempt = () => repositoryToken(env, ctx, source, "read", () => getInstallationToken(env, ctx.userId, repo, request));
   // Personal sources use the App installation token, which has no per-read broker step to retry.
   if (!teamRepositoryName(source)) return attempt();
   for (const delay of TEAM_TOKEN_RETRY_DELAYS_MS) {
@@ -327,7 +385,7 @@ async function readFromGitHub(
   ctx: UserContext,
   source: string,
   path: string
-): Promise<{ content: string } | { missing: true } | { failure: GitHubReadFailure }> {
+): Promise<{ content: string } | { missing: true } | { failure: GitHubReadFailure } | { rateLimited: number }> {
   const userSource = ctx.sources.find((s) => s.source === source);
   if (!userSource) return { failure: "source_not_connected" };
 
@@ -338,12 +396,17 @@ async function readFromGitHub(
   // source configuration must never reach the installation-token or Contents endpoints.
   const fullPath = resolveSourcePath(userSource.pathPrefix, path).fullPath;
 
-  const lease = await readLease(env, ctx, source, repo);
-  if (!lease) return { failure: "github_access_unavailable" };
+  // Token issue and reads both go through the watcher: a refused token can be a rate limit too.
+  const github = watchRateLimit();
+  const lease = await readLease(env, ctx, source, repo, github.fetch);
+  if (!lease) {
+    const wait = github.waitSeconds();
+    return wait !== null ? { rateLimited: wait } : { failure: "github_access_unavailable" };
+  }
   const token = lease.token;
   try {
 
-  const readContents = () => fetch(githubContentsApiUrl(owner, repo, fullPath), {
+  const readContents = () => github.fetch(githubContentsApiUrl(owner, repo, fullPath), {
     redirect: "manual",
     headers: {
       Authorization: `Bearer ${token}`,
@@ -357,7 +420,7 @@ async function readFromGitHub(
     await new Promise((resolve) => setTimeout(resolve, MISSING_RECHECK_DELAY_MS));
     resp = await readContents();
     if (resp.status === 404) {
-      const repoResp = await fetch(`https://api.github.com/repos/${owner}/${repo}`, {
+      const repoResp = await github.fetch(`https://api.github.com/repos/${owner}/${repo}`, {
         redirect: "manual",
         headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "aisystant-knowledge" },
       });
@@ -368,7 +431,10 @@ async function readFromGitHub(
     }
   }
 
-  if (!resp.ok) return { failure: `github_http_${resp.status}` };
+  if (!resp.ok) {
+    const wait = github.waitSeconds();
+    return wait !== null ? { rateLimited: wait } : { failure: `github_http_${resp.status}` };
+  }
   return { content: await resp.text() };
   } finally {
     await lease.release();
@@ -462,6 +528,14 @@ export async function personalReindexFiles(
     return [fence, jobFence, ...build()];
   };
 
+  let githubRateLimited = req.github_rate_limited === true;
+  const recordRateLimited = async (path: string, action: string): Promise<void> => {
+    const reason = "cannot read from GitHub: github_rate_limited";
+    result.errors.push(`Cannot read ${path} from GitHub (github_rate_limited)`);
+    result.error_details.push({ path, action, reason });
+    await sql.transaction(fenced(() => [buildIndexStatusErrorQuery(sql, statusTable, req.source, userId, path, reason)]));
+  };
+
   for (const file of req.files) {
     let normalizedPath: string;
     try {
@@ -492,10 +566,28 @@ export async function personalReindexFiles(
 
       assertIndexablePath(normalizedPath);
 
+      // Asking GitHub again while limited can get the App banned: once a batch may no longer wait,
+      // its remaining reads are recorded as failed without a request.
+      if (githubRateLimited) {
+        await recordRateLimited(normalizedPath, file.action);
+        continue;
+      }
+
       // A genuinely empty (0-byte) file reads as { content: "" }, not as a failure
       // (WP-7 Ф97.2 cold review) — it must not be marked 'error' in file_index_status.
       // The failure code keeps the cause visible to the operator notice (WP-607).
       const read = await readFromGitHub(env, ctx, req.source, normalizedPath);
+      if ("rateLimited" in read) {
+        if (req.defer_on_rate_limit) {
+          // Stop the batch: every later read would be refused too. Files from this one on keep
+          // their previous index and status; the consumer puts the batch off until the reset.
+          result.rate_limited = { wait_seconds: read.rateLimited };
+          return result;
+        }
+        githubRateLimited = true;
+        await recordRateLimited(normalizedPath, file.action);
+        continue;
+      }
       if ("missing" in read) {
         // Gone from HEAD after the push that named it. Rows are left as they are: the push that
         // removed the file carries action=removed and deletes them, and deleting here could wipe
@@ -650,6 +742,16 @@ export function relativeMarkdownPathsFromTree(
     .filter(path => path.length > 0);
 }
 
+/** A failed enumeration request; a rate limit refusal says when a new rebuild can start. */
+async function enumerationFailure(request: string, resp: Response): Promise<Error> {
+  const wait = await rateLimitWait(resp);
+  if (wait !== null) {
+    const retryAt = new Date(Date.now() + wait * 1000).toISOString();
+    return new Error(`Cannot enumerate repository: GitHub rate limit reached, start the rebuild again after ${retryAt}`);
+  }
+  return new Error(`Cannot enumerate repository: GitHub ${request} request failed (${resp.status})`);
+}
+
 /**
  * List all .md files in a source repo via GitHub Trees API (recursive, single call).
  * Returns paths relative to pathPrefix (same shape as webhook ReindexFile).
@@ -678,7 +780,7 @@ async function listMdFilesViaTrees(env: ReindexEnv, ctx: UserContext, source: st
     redirect: "manual",
     headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "aisystant-knowledge" },
   });
-  if (!repoResp.ok) throw new Error(`Cannot enumerate repository: GitHub metadata request failed (${repoResp.status})`);
+  if (!repoResp.ok) throw await enumerationFailure("metadata", repoResp);
   const repoJson = (await repoResp.json()) as { default_branch?: string | null; id?: number; empty?: boolean; size?: number };
   if (lease.repositoryId !== undefined && repoJson.id !== lease.repositoryId) {
     throw new Error("Cannot enumerate repository: identity changed");
@@ -705,7 +807,7 @@ async function listMdFilesViaTrees(env: ReindexEnv, ctx: UserContext, source: st
         if (Array.isArray(branches) && branches.length === 0) return [];
       }
     }
-    throw new Error(`Cannot enumerate repository: GitHub branch request failed (${branchResp.status})`);
+    throw await enumerationFailure("branch", branchResp);
   }
   const branchJson = (await branchResp.json()) as { commit?: { sha?: string } };
   const commitSha = branchJson.commit?.sha;
@@ -715,7 +817,7 @@ async function listMdFilesViaTrees(env: ReindexEnv, ctx: UserContext, source: st
     redirect: "manual",
     headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "aisystant-knowledge" },
   });
-  if (!treeResp.ok) throw new Error(`Cannot enumerate repository: GitHub tree request failed (${treeResp.status})`);
+  if (!treeResp.ok) throw await enumerationFailure("tree", treeResp);
   const treeJson = (await treeResp.json()) as { tree?: GitHubTreeEntry[]; truncated?: boolean };
   if (!Array.isArray(treeJson.tree)) throw new Error("Cannot enumerate repository: missing or invalid GitHub tree");
 
@@ -1139,6 +1241,8 @@ export interface ReindexStatusResult {
   /** What the secret and sensitivity screen shows for the source now, after every run so far — not a
    * snapshot of this job (DP.ARCH.015 §3.4, migration 042). */
   source_screening: ReindexScreening;
+  /** Set while a running job waits for GitHub's rate limit to reset: no batch reads before this time. */
+  paused_until: string | null;
 }
 
 /** Shown to the owner: files kept out for a suspected secret, and files indexed with other findings. */
@@ -1181,7 +1285,8 @@ export async function getReindexJobStatus(env: ReindexEnv, userId: string, jobId
   const schema = getKnowledgeSchema(env);
   const reindexJobsTable = KNOWLEDGE_TABLES.reindex_jobs(schema);
   const rows = await sql`
-    SELECT id, source, status, kind, processed, skipped, deleted, total, errors, started_at, finished_at
+    SELECT id, source, status, kind, processed, skipped, deleted, total, errors, started_at, finished_at,
+      CASE WHEN status = 'running' AND last_heartbeat_at > NOW() THEN last_heartbeat_at END AS paused_until
     FROM ${sql.unsafe(reindexJobsTable)}
     WHERE id = ${jobId}::uuid AND user_id = ${userId}
     LIMIT 1
@@ -1203,10 +1308,55 @@ export async function getReindexJobStatus(env: ReindexEnv, userId: string, jobId
     started_at: (r.started_at as Date).toISOString(),
     finished_at: r.finished_at ? (r.finished_at as Date).toISOString() : null,
     source_screening: sourceScreeningNow,
+    paused_until: r.paused_until ? (r.paused_until as Date).toISOString() : null,
   };
 }
 
 // --- Queue consumer (faithful port of index.ts:2917-3019) ---
+
+/** Batches put off together wake spread over this many seconds, not all in the same second. */
+const RATE_LIMIT_WAKE_SPREAD_SECONDS = 300;
+/** A batch that has waited this long since its first pause records its files as failed instead. */
+export const MAX_RATE_LIMIT_PAUSE_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Put a batch off until GitHub's rate limit resets (WP-589 F31). A new delayed message, not
+ * msg.retry(): retries stop at max_retries=3 and go to the dead-letter queue, while a large
+ * repository needs a pause for every hour of reading (30 000 files = about 6 hours).
+ *
+ * pauseJob: this batch was refused, so the whole job pauses until the reset. The pause is
+ * last_heartbeat_at moved to the reset time: the watchdog and findLiveReindexJob (personal.ts)
+ * treat a job as alive while that time is recent, and the other batches of the job wait for
+ * it without asking GitHub (asking again while limited can get the App banned). It is written
+ * before the message is sent, so a failure after it leaves the original message to be retried
+ * instead of two delayed copies.
+ */
+async function deferBatchUntilRateLimitReset(
+  env: ReindexEnv,
+  sql: ReturnType<typeof personalDb>,
+  reindexJobsTable: string,
+  msg: Message<ReindexBatchMessage>,
+  waitSeconds: number,
+  options: { pauseJob: boolean },
+): Promise<void> {
+  if (!env.REINDEX_QUEUE) throw new Error("REINDEX_QUEUE binding missing: cannot put off a rate-limited batch");
+  if (options.pauseJob) {
+    await sql`
+      UPDATE ${sql.unsafe(reindexJobsTable)}
+      SET last_heartbeat_at = GREATEST(last_heartbeat_at, NOW() + (${waitSeconds} * INTERVAL '1 second'))
+      WHERE id = ${msg.body.job_id}::uuid AND status = 'running'
+    `;
+  }
+  const delaySeconds = Math.min(QUEUE_MAX_DELAY_SECONDS, waitSeconds + Math.floor(Math.random() * RATE_LIMIT_WAKE_SPREAD_SECONDS));
+  const rateLimitedSince = msg.body.rate_limited_since ?? Date.now();
+  await env.REINDEX_QUEUE.send({ ...msg.body, rate_limited_since: rateLimitedSince }, { delaySeconds });
+  console.log(JSON.stringify({
+    phase: "consume_deferred_rate_limit",
+    job_id: msg.body.job_id, source: msg.body.source, batch_index: msg.body.batch_index,
+    delay_seconds: delaySeconds, paused_job: options.pauseJob, waiting_ms: Date.now() - rateLimitedSince,
+  }));
+  msg.ack();
+}
 
 /**
  * Consumer for queue "reindex". Each message = one batch of up to REINDEX_BATCH_SIZE files.
@@ -1215,6 +1365,11 @@ export async function getReindexJobStatus(env: ReindexEnv, userId: string, jobId
  * Idempotency: personalReindexFiles() reads document hash before writing — re-delivery of the
  * same batch produces zero embeddings and zero INSERTs (skipped++). Ack/retry is per-message
  * (msg.ack() / msg.retry()), so a poison file cannot block the whole job.
+ *
+ * GitHub rate limit (WP-589 F31): a batch that hits it is sent again as a new message delayed
+ * until the reset and is not counted; all its files are read again then. Files written before
+ * the refusal come back unchanged and count as skipped, not processed. The batch_index claim
+ * below keeps a duplicate delivery from counting twice.
  *
  * Completion: all batches finished → 'succeeded' only when the accumulated errors are empty,
  * otherwise 'failed'. Per-file failures are acknowledged, not retried indefinitely; successful
@@ -1233,7 +1388,8 @@ export async function handleQueue(batch: MessageBatch<ReindexBatchMessage>, env:
 
     try {
       const jobRows = await sql`
-        SELECT status, generation, kind, completed_batch_indexes
+        SELECT status, generation, kind, completed_batch_indexes,
+          CEIL(EXTRACT(EPOCH FROM (last_heartbeat_at - NOW()))) AS pause_left_seconds
         FROM ${sql.unsafe(KNOWLEDGE_TABLES.reindex_jobs(schema))} WHERE id = ${job_id}::uuid LIMIT 1
       `;
       if (jobRows.length === 0) {
@@ -1276,7 +1432,16 @@ export async function handleQueue(batch: MessageBatch<ReindexBatchMessage>, env:
         continue;
       }
       const jobKind = (jobRows[0].kind as string) === "full" ? "full" : "incremental";
-      const result = await personalReindexFiles(env, { source, files, user_id, generation, job_id });
+      const mayWait = msg.body.rate_limited_since === undefined || Date.now() - msg.body.rate_limited_since < MAX_RATE_LIMIT_PAUSE_MS;
+      // Another batch of this job already hit the limit: wait for its reset without asking GitHub.
+      const pauseLeft = Number(jobRows[0].pause_left_seconds);
+      if (mayWait && pauseLeft > 0) {
+        await deferBatchUntilRateLimitReset(env, sql, KNOWLEDGE_TABLES.reindex_jobs(schema), msg, pauseLeft, { pauseJob: false });
+        continue;
+      }
+      const result = await personalReindexFiles(env, {
+        source, files, user_id, generation, job_id, defer_on_rate_limit: mayWait, github_rate_limited: pauseLeft > 0,
+      });
 
       if (result.stale) {
         // Superseded by a newer generation (rebind): drop the batch, never retry it, and
@@ -1292,11 +1457,17 @@ export async function handleQueue(batch: MessageBatch<ReindexBatchMessage>, env:
         continue;
       }
 
+      if (result.rate_limited) {
+        await deferBatchUntilRateLimitReset(env, sql, KNOWLEDGE_TABLES.reindex_jobs(schema), msg, result.rate_limited.wait_seconds, { pauseJob: true });
+        continue;
+      }
+
       const errorsJson = JSON.stringify(result.errors);
       // Atomic claim: only a delivery that wins this WHERE gets to count itself. A concurrent
       // duplicate that raced past the fast-path check above still lands here — RETURNING no
       // rows tells it a sibling delivery already claimed batch_index, so it acks without
       // double-counting (WP-545 Ф13).
+      // GREATEST keeps a later wake time set by a sibling batch put off at the rate limit.
       const updated = await sql`
         UPDATE ${sql.unsafe(KNOWLEDGE_TABLES.reindex_jobs(schema))}
           SET processed = processed + ${result.processed},
@@ -1304,7 +1475,7 @@ export async function handleQueue(batch: MessageBatch<ReindexBatchMessage>, env:
               deleted = deleted + ${result.deleted},
               completed_batches = completed_batches + 1,
               completed_batch_indexes = array_append(completed_batch_indexes, ${batch_index}),
-              last_heartbeat_at = NOW(),
+              last_heartbeat_at = GREATEST(last_heartbeat_at, NOW()),
               errors = COALESCE(errors, '[]'::jsonb) || ${errorsJson}::jsonb
           WHERE id = ${job_id}::uuid AND NOT (${batch_index} = ANY(completed_batch_indexes))
           RETURNING completed_batches, expected_batches, errors, processed, skipped
