@@ -1,5 +1,7 @@
 -- Fixture for src/layers/disconnect-source.pg.test.ts (WP-589 F31): the tables disconnectSource
--- touches in one transaction (user_sources, documents, file_index_status, reindex_jobs).
+-- touches in one transaction (user_sources, documents, file_index_status, reindex_jobs, and for team
+-- sources github_team_reindex_subscriptions). Shared by disconnect-source.pg.test.ts and
+-- team-disconnect-source.pg.test.ts: both test the same function.
 --
 -- Provenance (copy, not a source of truth): the same shapes as purge-source-schema.sql (user_sources
 -- is migration 004 plus 009, 022 and 030; reindex_jobs 009; file_index_status 021; documents the
@@ -71,4 +73,16 @@ CREATE TABLE knowledge.reindex_jobs (
   errors JSONB NOT NULL DEFAULT '[]'::jsonb,
   started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   finished_at TIMESTAMPTZ
+);
+
+-- Team sources (WP-589 F31, team-disconnect-source.pg.test.ts): the push fan-out map that a team
+-- disconnect switches off. Migration 030. The production code names this table with a fixed
+-- `knowledge.` schema, so the fixture must create it there.
+CREATE TABLE knowledge.github_team_reindex_subscriptions (
+  user_id TEXT NOT NULL,
+  repository_id BIGINT NOT NULL,
+  installation_id BIGINT NOT NULL,
+  source TEXT NOT NULL,
+  active BOOLEAN NOT NULL DEFAULT false,
+  PRIMARY KEY (user_id, repository_id)
 );

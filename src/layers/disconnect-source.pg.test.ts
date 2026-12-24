@@ -254,20 +254,26 @@ describe.skipIf(!PG_URL)("disconnectSource of a personal source on real PostgreS
 
   it("two concurrent disconnects of one source delete each chunk once and answer disconnected only once", async () => {
     const holder = await pgAdapter.holder.pool.connect();
+    let calls: Promise<Awaited<ReturnType<typeof disconnectSource>>>[] = [];
     try {
       // Hold the row lock so both calls are queued on FOR UPDATE at the same time.
       await holder.query("BEGIN");
       await holder.query("SELECT 1 FROM knowledge.user_sources WHERE user_id = $1 AND source = $2 FOR UPDATE", [PERSON, SOURCE]);
-      const both = Promise.all([disconnectSource(ENV, PERSON, SOURCE), disconnectSource(ENV, PERSON, SOURCE)]);
+      calls = [disconnectSource(ENV, PERSON, SOURCE), disconnectSource(ENV, PERSON, SOURCE)];
       await waitForLockWaiters(2);
       await holder.query("COMMIT");
-      const results = await both;
+      const results = await Promise.all(calls);
       expect(results.map((r) => r.status).sort()).toEqual(["already_disconnected", "disconnected"]);
       // Exactly one call deletes the chunks and the other finds nothing: no split or compensating counts.
       expect(results.map((r) => r.documents_deleted).sort((a, b) => a - b)).toEqual([0, 3]);
       expect(results.map((r) => r.documents_kept)).toEqual([0, 0]);
     } finally {
+      // If the case failed before COMMIT, do not hand the pool a connection still holding the row lock.
+      await holder.query("ROLLBACK").catch(() => undefined);
       holder.release();
+      // and wait for each call (allSettled, not all: all stops at the first rejection), so neither runs
+      // into the next case.
+      await Promise.allSettled(calls);
     }
     expect(await indexRows(PERSON, SOURCE)).toEqual({ documents: 0, file_index_status: 0 });
     expect(await sourceRow(PERSON, SOURCE)).toMatchObject({ active: false, index_state: "failed", index_generation: 7 });
@@ -288,7 +294,8 @@ describe.skipIf(!PG_URL)("disconnectSource of a personal source on real PostgreS
 
 /** Waits until `count` sessions are blocked on a lock, so the concurrency case really overlaps. */
 async function waitForLockWaiters(count: number) {
-  for (let i = 0; i < 100; i++) {
+  // 3 s, well inside the 5 s test timeout: on failure the case must still reach its cleanup.
+  for (let i = 0; i < 60; i++) {
     const rows = (await pgAdapter.holder.pool.query(
       `SELECT COUNT(*)::int AS n FROM pg_stat_activity
         WHERE wait_event_type = 'Lock' AND datname = current_database() AND query LIKE '%FOR UPDATE%'`)).rows;
