@@ -14,6 +14,8 @@
  *
  * Skipped unless DISCONNECT_PG_URL is set. It must point at a LOOPBACK database created for the
  * purpose: the suite DROPs and recreates schema `knowledge` there, and refuses any other host.
+ * Give it its own database: team-disconnect-source.pg.test.ts recreates the same schema, and the two
+ * suites break each other when run in parallel against one database.
  *
  *   initdb -D <dir> -U postgres --auth=trust
  *   pg_ctl -D <dir> -o "-p 55452 -c listen_addresses=127.0.0.1" start
@@ -279,14 +281,26 @@ describe.skipIf(!PG_URL)("disconnectSource of a personal source on real PostgreS
     expect(await sourceRow(PERSON, SOURCE)).toMatchObject({ active: false, index_state: "failed", index_generation: 7 });
   });
 
-  it("with no source row it still deletes chunks left under the name, counts them and says the source is not connected", async () => {
+  it("with no source row it deletes chunks left under the name and answers a clean-up, not an error", async () => {
     // What a partial purge leaves: the row is gone, chunks under the name are not.
     await pgAdapter.holder.pool.query("DELETE FROM knowledge.user_sources WHERE user_id = $1 AND source = $2", [PERSON, SOURCE]);
     const result = await disconnectSource(ENV, PERSON, SOURCE);
-    // Current public contract: the count and an error together. Whether this should be a distinct
-    // status is an open question for the clients (WP-589 F31), this test pins what they get today.
-    expect(result).toMatchObject({ source: SOURCE, status: "already_disconnected", documents_kept: 0, documents_deleted: 3 });
-    expect(result.error).toContain("не подключён");
+    // Like the team branch: the clean-up succeeded, so no `error` (which the tool maps to not_found).
+    expect(result).toEqual({ source: SOURCE, status: "already_disconnected", documents_kept: 0, documents_deleted: 3 });
+    // A second call finds nothing left: now it is "not connected".
+    const again = await disconnectSource(ENV, PERSON, SOURCE);
+    expect(again).toMatchObject({ status: "already_disconnected", documents_deleted: 0 });
+    expect(again.error).toContain("не подключён");
+  });
+
+  it("with no source row and no chunks, leftover file statuses or live jobs still count as a clean-up", async () => {
+    await pgAdapter.holder.pool.query("DELETE FROM knowledge.user_sources WHERE user_id = $1 AND source = $2", [PERSON, SOURCE]);
+    await pgAdapter.holder.pool.query("DELETE FROM knowledge.documents WHERE user_id = $1 AND source = $2", [PERSON, SOURCE]);
+    // File statuses (3) and live jobs (2) are left under the name.
+    const result = await disconnectSource(ENV, PERSON, SOURCE);
+    expect(result).toEqual({ source: SOURCE, status: "already_disconnected", documents_kept: 0, documents_deleted: 0 });
+    expect(await indexRows(PERSON, SOURCE)).toEqual({ documents: 0, file_index_status: 0 });
+    expect((await jobs(PERSON, SOURCE)).map((j: { status: string }) => j.status)).toEqual(["cancelled", "cancelled", "failed", "succeeded"]);
     expect(await indexRows(PERSON, SOURCE)).toEqual({ documents: 0, file_index_status: 0 });
     expect(await indexRows(OTHER, SOURCE)).toEqual({ documents: 4, file_index_status: 4 });
   });

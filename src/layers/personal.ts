@@ -2986,7 +2986,7 @@ export async function disconnectSource(
 
   const statusTable = KNOWLEDGE_TABLES.file_index_status(schema);
   const jobsTable = KNOWLEDGE_TABLES.reindex_jobs(schema);
-  const [locked, , deleted] = await sql.transaction([
+  const [locked, , deleted, statusesDeleted, jobsCancelled] = await sql.transaction([
     sql`SELECT active FROM ${sql.unsafe(userSourcesTable)} WHERE user_id = ${userId} AND source = ${source} FOR UPDATE`,
     sql`UPDATE ${sql.unsafe(userSourcesTable)} SET active = false, index_state = 'failed',
           index_generation = index_generation + 1
@@ -2994,14 +2994,25 @@ export async function disconnectSource(
     sql`WITH gone AS (
           DELETE FROM ${sql.unsafe(documentsTable)} WHERE user_id = ${userId} AND source = ${source} RETURNING 1
         ) SELECT COUNT(*)::int AS cnt FROM gone`,
-    sql`DELETE FROM ${sql.unsafe(statusTable)} WHERE user_id = ${userId} AND source = ${source}`,
-    sql`UPDATE ${sql.unsafe(jobsTable)} SET status = 'cancelled' WHERE user_id = ${userId}
-          AND source = ${source} AND status IN ('pending', 'running')`,
-  ]) as [Array<{ active: boolean }>, unknown, Array<{ cnt: number }>, unknown, unknown];
+    sql`WITH gone AS (
+          DELETE FROM ${sql.unsafe(statusTable)} WHERE user_id = ${userId} AND source = ${source} RETURNING 1
+        ) SELECT COUNT(*)::int AS cnt FROM gone`,
+    sql`WITH cancelled AS (
+          UPDATE ${sql.unsafe(jobsTable)} SET status = 'cancelled' WHERE user_id = ${userId}
+            AND source = ${source} AND status IN ('pending', 'running') RETURNING 1
+        ) SELECT COUNT(*)::int AS cnt FROM cancelled`,
+  ]) as [Array<{ active: boolean }>, unknown, Array<{ cnt: number }>, Array<{ cnt: number }>, Array<{ cnt: number }>];
   const documentsDeleted = deleted[0]?.cnt ?? 0;
+  const cleanedAnything = documentsDeleted + (statusesDeleted[0]?.cnt ?? 0) + (jobsCancelled[0]?.cnt ?? 0) > 0;
   if (locked.length === 0) {
-    return { source, status: "already_disconnected", documents_kept: 0, documents_deleted: documentsDeleted,
-      error: `Source '${source}' не подключён. Проверь list_sources.` };
+    // No source row. Leftovers under the name (chunks, file statuses or live jobs of a partial purge)
+    // were just cleaned up: a success, answered like the team branch, not an error (WP-589 F31). Only
+    // when there was nothing at all is it "not connected" (index.ts maps .error to not_found).
+    // documents_kept is 0 in both cases: no index is kept after a disconnect.
+    return cleanedAnything
+      ? { source, status: "already_disconnected", documents_kept: 0, documents_deleted: documentsDeleted }
+      : { source, status: "already_disconnected", documents_kept: 0, documents_deleted: 0,
+        error: `Source '${source}' не подключён. Проверь list_sources.` };
   }
   return { source, status: locked[0].active === true ? "disconnected" : "already_disconnected",
     documents_kept: 0, documents_deleted: documentsDeleted };

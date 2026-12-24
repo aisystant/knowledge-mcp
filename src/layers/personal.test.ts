@@ -2583,11 +2583,21 @@ describe("disconnectSource", () => {
     queryQueue.push([]); // SELECT ... FOR UPDATE — no row found
     queryQueue.push([]); // UPDATE user_sources
     queryQueue.push([{ cnt: 0 }]); // DELETE documents
-    queryQueue.push([]); // DELETE file_index_status
-    queryQueue.push([]); // cancel jobs
+    queryQueue.push([{ cnt: 0 }]); // DELETE file_index_status
+    queryQueue.push([{ cnt: 0 }]); // cancel jobs
     const result = await disconnectSource(ENV, "user-1", "DS-my-strategy");
     expect(result).toMatchObject({ status: "already_disconnected", documents_kept: 0, documents_deleted: 0 });
     expect(result.error).toContain("не подключён");
+  });
+
+  it("answers a successful clean-up, not an error, when no row exists but leftover chunks were deleted", async () => {
+    queryQueue.push([]); // SELECT ... FOR UPDATE — no row found
+    queryQueue.push([]); // UPDATE user_sources
+    queryQueue.push([{ cnt: 3 }]); // DELETE documents — leftovers of a partial purge
+    queryQueue.push([{ cnt: 0 }]); // DELETE file_index_status
+    queryQueue.push([{ cnt: 0 }]); // cancel jobs
+    const result = await disconnectSource(ENV, "user-1", "DS-my-strategy");
+    expect(result).toEqual({ source: "DS-my-strategy", status: "already_disconnected", documents_kept: 0, documents_deleted: 3 });
   });
 
   it("deletes the index of an active source with its statuses and live jobs, fencing it in the same transaction", async () => {
