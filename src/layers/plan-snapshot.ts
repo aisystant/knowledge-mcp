@@ -48,11 +48,12 @@ export type WeekResultProof =
     merged_at: string;
     merge_commit: string;
   }
-  | { ok: false; reason: "result_pending"; repo: string; repository_id: number; pull_request_number: number }
+  | { ok: false; reason: "result_pending"; repo: string; repository_id: number; pull_request_number: number; default_branch: string }
   | {
     ok: false;
     reason: PlanSnapshotReason | "snapshot_mismatch" | "main_task_unresolved" | "result_unconfirmed"
-      | "wrong_target_branch" | "empty_pull_request";
+      | "wrong_target_branch" | "empty_pull_request" | "merge_target_unconfirmed" | "merge_commits_disabled"
+      | "trial_merge_outdated";
   };
 
 type RepositoryLease = { token: string; repositoryId?: number; release(): Promise<void> };
@@ -204,7 +205,11 @@ const lostAccess = () => new ReadFailure("dependency_unavailable", "github_conte
 const WEB_FLOW_ID = 19864447;
 const COMMITS_PER_PAGE = 100;
 const MERGE_SEARCH_PAGES = 5;
+const ACTIVITY_PER_PAGE = 100;
+const ACTIVITY_PAGES = 5;
 const DAY_MS = 24 * 60 * 60 * 1000;
+/** A result is accepted until the end of the week after the plan week: two weeks, and a day to spare. */
+const RESULT_WINDOW_MS = 15 * DAY_MS;
 
 function parentShas(commit: Record<string, unknown>): string[] {
   if (!Array.isArray(commit.parents)) throw invalidResponse();
@@ -215,6 +220,12 @@ function parentShas(commit: Record<string, unknown>): string[] {
   });
 }
 
+/** The `after` cursor of the rel="next" link; only the cursor is taken, never the URL itself. */
+function nextCursor(link: string | null): string | null {
+  const url = link?.split(",").map(part => /^\s*<([^>]+)>\s*;.*\brel="next"/.exec(part)?.[1]).find(Boolean);
+  return url && URL.canParse(url) ? new URL(url).searchParams.get("after") : null;
+}
+
 interface TreeEntry { path?: unknown; mode?: unknown; type?: unknown; sha?: unknown; size?: unknown }
 
 /** GitHub reads for one repository under one lease. A 404 is returned as null; any other failure throws ReadFailure. */
@@ -222,17 +233,19 @@ function githubReader(owner: string, repo: string, token: string, signal: AbortS
   const base = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
   const headers = { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json",
     "User-Agent": "aisystant-knowledge", "Cache-Control": "no-cache" };
-  const get = async (url: string): Promise<Record<string, unknown> | unknown[] | null> => {
+  const getPage = async (url: string): Promise<{ body: Record<string, unknown> | unknown[] | null; next: string | null }> => {
     try {
       const response = await fetchReadResponse(url, { redirect: "manual", headers }, "github_content", signal);
+      const next = nextCursor(response.headers.get("link"));
       const body = await readJson(response, "github_content");
       if (typeof body !== "object" || body === null) throw invalidResponse();
-      return body as Record<string, unknown> | unknown[];
+      return { body: body as Record<string, unknown> | unknown[], next };
     } catch (error) {
-      if (error instanceof ReadFailure && error.status === 404) return null;
+      if (error instanceof ReadFailure && error.status === 404) return { body: null, next: null };
       throw error;
     }
   };
+  const get = async (url: string) => (await getPage(url)).body;
   const object = async (url: string): Promise<Record<string, unknown> | null> => {
     const body = await get(url);
     if (Array.isArray(body)) throw invalidResponse();
@@ -260,6 +273,27 @@ function githubReader(owner: string, repo: string, token: string, signal: AbortS
       const body = await get(`${base}/commits?${query}`);
       if (!Array.isArray(body)) throw invalidResponse();
       return body as Record<string, unknown>[];
+    },
+    /**
+     * True when the owner's pull request merge moved `branch` itself to `sha`. The commit list cannot tell this:
+     * a merge into another branch gets into its history once that branch is merged. The activity log names the
+     * updated ref and needs only the Contents permission. It may lag behind a merge made seconds ago.
+     */
+    pullRequestMergeMovedBranch: async (branch: string, login: string, sha: string, mergedAt: string): Promise<boolean> => {
+      let cursor: string | null = null;
+      for (let page = 1; page <= ACTIVITY_PAGES; page++) {
+        const query = new URLSearchParams({ ref: `refs/heads/${branch}`, activity_type: "pr_merge", actor: login,
+          time_period: "quarter", per_page: String(ACTIVITY_PER_PAGE), ...(cursor === null ? {} : { after: cursor }) });
+        const { body, next } = await getPage(`${base}/activity?${query}`);
+        if (!Array.isArray(body)) throw invalidResponse();
+        const entries = body as { after?: unknown; ref?: unknown; activity_type?: unknown; timestamp?: unknown }[];
+        if (entries.some(entry => entry?.after === sha && entry.ref === `refs/heads/${branch}` && entry.activity_type === "pr_merge")) return true;
+        // Newest first: past the merge time there is nothing left to find.
+        const oldest = Date.parse(String(entries.at(-1)?.timestamp));
+        if (next === null || oldest < Date.parse(mergedAt) - DAY_MS) return false;
+        cursor = next;
+      }
+      throw invalidResponse();
     },
     branchHead: async (branch: string): Promise<string> => {
       const body = await object(githubBranchApiUrl(encodeURIComponent(owner), encodeURIComponent(repo), branch));
@@ -388,7 +422,8 @@ async function proveWeekResult(
   if (number === null) return { ok: false, reason: "main_task_unresolved" };
   const head = await github.pullRef(number, "head");
   if (head === null) return { ok: false, reason: "result_unconfirmed" };
-  const merge = await findOwnerMerge(github, head, { branch: defaultBranch, login: owner.login, ownerId: owner.id, planTime });
+  const merge = await findOwnerMerge(github, head, { number, branch: defaultBranch, login: owner.login, ownerId: owner.id, planTime });
+  if (merge === "elsewhere") return { ok: false, reason: "merge_target_unconfirmed" };
   if (merge) {
     if ((await github.commit(merge.sha)).changedFiles === 0) return { ok: false, reason: "empty_pull_request" };
     // GitHub's global PR id needs the App permission "Pull requests". The number is unique inside the
@@ -402,12 +437,19 @@ async function proveWeekResult(
   const trialMerge = await github.pullRef(number, "merge");
   if (trialMerge === null) return { ok: false, reason: "result_unconfirmed" };
   const { parents: [target, trialHead], changedFiles } = await github.commit(trialMerge);
-  // GitHub rebuilds the trial merge with a delay: one built for an older head says nothing about this PR.
-  if (!target || trialHead !== head) throw invalidResponse();
+  if (!target) throw invalidResponse();
+  // GitHub rebuilds the trial merge with a delay and not at all while there are conflicts: one built for an
+  // older head says nothing about this PR.
+  if (trialHead !== head) return { ok: false, reason: "trial_merge_outdated" };
   const targetStatus = await github.compare(target, await github.branchHead(defaultBranch));
   if (targetStatus !== "ahead" && targetStatus !== "identical") return { ok: false, reason: "wrong_target_branch" };
   if (changedFiles === 0) return { ok: false, reason: "empty_pull_request" };
-  return { ok: false, reason: "result_pending", repo: source.githubRepo, repository_id: repositoryId, pull_request_number: number };
+  // GitHub shows this setting only to some tokens; when it is absent the caller has to warn in words.
+  if (repository?.allow_merge_commit === false) return { ok: false, reason: "merge_commits_disabled" };
+  // A branch just cut from the default one passes the target check above, and the App cannot read the PR's
+  // target. The participant compares the branch name on the PR page.
+  return { ok: false, reason: "result_pending", repo: source.githubRepo, repository_id: repositoryId,
+    pull_request_number: number, default_branch: defaultBranch };
 }
 
 /**
@@ -415,31 +457,41 @@ async function proveWeekResult(
  * The App has no "Pull requests" permission, so the merge is read from the history: the commit has
  * the PR head as its second parent, GitHub committed and signed it (its time is GitHub's clock), and
  * its author is the account that merged. A squash or rebase leaves no such commit and is not found.
+ * "elsewhere": such a merge is in the history, but the branch activity does not show that it was made
+ * into the default branch itself (it went into another branch first, or the activity log is late).
+ * Two pull requests can share one head. GitHub's default message names the merged one. With another message
+ * (edited, or set differently in the repository) they cannot be told apart, and the recorded number may be the
+ * other one; event-gateway then refuses a second result for the same merge commit.
  */
 async function findOwnerMerge(
   github: ReturnType<typeof githubReader>, head: string,
-  where: { branch: string; login: string; ownerId: number; planTime: string },
-): Promise<{ sha: string; mergedAt: string } | null> {
+  where: { number: number; branch: string; login: string; ownerId: number; planTime: string },
+): Promise<{ sha: string; mergedAt: string } | "elsewhere" | null> {
   // The plan is committed before the merge. Its time comes from the participant's computer: a day covers
-  // a small error, and a time in the future is not used at all.
-  const since = new Date(Math.min(Date.parse(where.planTime), Date.now()) - DAY_MS).toISOString();
+  // a small error, and a time in the future is replaced by the whole period in which a result is accepted.
+  const planTime = Date.parse(where.planTime);
+  const since = new Date(planTime > Date.now() ? Date.now() - RESULT_WINDOW_MS : planTime - DAY_MS).toISOString();
+  let elsewhere = false;
   for (let page = 1; page <= MERGE_SEARCH_PAGES; page++) {
     const commits = await github.ownerWebCommits(where.branch, where.login, since, page);
     for (const commit of commits) {
       const parents = parentShas(commit);
       if (parents.length !== 2 || parents[1] !== head) continue;
-      const details = commit.commit as { committer?: { date?: unknown }; verification?: { verified?: unknown } } | undefined;
+      const details = commit.commit as { message?: unknown; committer?: { date?: unknown }; verification?: { verified?: unknown } } | undefined;
+      const named = /^\s*Merge pull request #(\d+)\b/i.exec(String(details?.message))?.[1];
+      if (named !== undefined && Number(named) !== where.number) continue;
       const mergedAt = details?.committer?.date;
       if ((commit.author as { id?: unknown } | null)?.id !== where.ownerId
         || (commit.committer as { id?: unknown } | null)?.id !== WEB_FLOW_ID
         || details?.verification?.verified !== true) continue;
       if (typeof commit.sha !== "string" || !COMMIT_SHA.test(commit.sha)
         || typeof mergedAt !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(mergedAt)) throw invalidResponse();
-      return { sha: commit.sha, mergedAt };
+      if (await github.pullRequestMergeMovedBranch(where.branch, where.login, commit.sha, mergedAt)) return { sha: commit.sha, mergedAt };
+      elsewhere = true;
     }
-    if (commits.length < COMMITS_PER_PAGE) return null;
+    if (commits.length < COMMITS_PER_PAGE) return elsewhere ? "elsewhere" : null;
   }
-  return null;
+  throw invalidResponse();
 }
 
 export async function personalWeekResultProof(
