@@ -21,6 +21,8 @@ export type ConceptListSqlRow = {
   id: number | string;
   code: string | null;
   name: string;
+  /** Explicit Russian name from the card header (name_ru); the snapshot's Russian name when set. */
+  name_ru?: string | null;
   level: string;
   domain: string | null;
   status: string;
@@ -28,7 +30,17 @@ export type ConceptListSqlRow = {
   name_en_status: string | null;
 };
 
-export type ConceptListRow = Omit<ConceptListSqlRow, "name_en" | "name_en_status"> & NameEnFields;
+export type ConceptListRow = Omit<ConceptListSqlRow, "name_en" | "name_en_status" | "name_ru"> & NameEnFields;
+
+/**
+ * `name` of a listed concept is its Russian name: name_ru when the card states one, else name.
+ * A card may keep an English title or a slug in `name` and the Russian name in name_ru
+ * (WP-596 F16: the template glossary got English text as the Russian side of 23 terms).
+ */
+export function russianName(row: Pick<ConceptListSqlRow, "name" | "name_ru">): string {
+  const ru = typeof row.name_ru === "string" ? row.name_ru.trim() : "";
+  return ru !== "" ? ru : row.name;
+}
 
 export type ConceptListPage = {
   as_of: string;
@@ -60,8 +72,8 @@ export function parseLimit(value: unknown): number | string {
 export function buildConceptListPage(sqlRows: ConceptListSqlRow[], limit: number, asOf: unknown): ConceptListPage {
   const hasMore = sqlRows.length > limit;
   const pageRows = (hasMore ? sqlRows.slice(0, limit) : sqlRows).map((row) => {
-    const withFields = attachNameEnFields(row);
-    return { ...withFields, id: Number(row.id) } as ConceptListRow;
+    const { name_ru: _nameRu, ...rest } = attachNameEnFields(row);
+    return { ...rest, name: russianName(row), id: Number(row.id) } as ConceptListRow;
   });
   const last = pageRows[pageRows.length - 1];
   return {

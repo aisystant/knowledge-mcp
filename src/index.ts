@@ -3018,7 +3018,7 @@ async function expandArtifact(
 async function listConcepts(env: Env, afterId: number, limit: number) {
   const sql = db(env);
   const rows = await sql`
-    SELECT c.id, c.code, c.name, c.level, c.domain, c.status, c.name_en, c.name_en_status
+    SELECT c.id, c.code, c.name, c.name_ru, c.level, c.domain, c.status, c.name_en, c.name_en_status
     FROM ${sql.unsafe(conceptsTable)} c
     WHERE c.status = 'active'
       AND c.id > ${afterId}
@@ -3458,7 +3458,7 @@ export const TOOLS = [
   {
     name: CONCEPT_LIST_TOOL,
     description:
-      "Только для сервисных ключей платформы (X-IWE-Service-Auth). Постраничная выгрузка всех видимых активных понятий графа по возрастанию id: id, code, name, level, domain, status и четыре поля английского имени (name_en, name_en_status_raw, name_en_publishable, name_en_publishable_rules_version). Закрытые источники не отдаются. Ответ: {as_of, rows, next_after_id}; next_after_id передать как after_id в следующем вызове, null - страниц больше нет. Сверка полноты: число строк за весь обход равно concepts минус hidden_by_closed_sources_count из graph_stats на тот же момент.",
+      "Только для сервисных ключей платформы (X-IWE-Service-Auth). Постраничная выгрузка всех видимых активных понятий графа по возрастанию id: id, code, name (русское имя: name_ru из шапки карточки, если задано, иначе name), level, domain, status и четыре поля английского имени (name_en, name_en_status_raw, name_en_publishable, name_en_publishable_rules_version). Закрытые источники не отдаются. Ответ: {as_of, rows, next_after_id}; next_after_id передать как after_id в следующем вызове, null - страниц больше нет. Сверка полноты: число строк за весь обход равно concepts минус hidden_by_closed_sources_count из graph_stats на тот же момент.",
     inputSchema: {
       type: "object",
       properties: {
