@@ -4,7 +4,7 @@
  *
  * With GITHUB_TEAM_REPOS_ENABLED a source whose name has "/" takes its own transaction: the row is
  * locked, the chunks are counted first (that count is documents_deleted), the row is marked inactive
- * and 'failed' with a new generation only when it carries a GitHub binding, chunks and file statuses
+ * and 'failed' with a new generation (with or without a GitHub binding), chunks and file statuses
  * are deleted, live jobs cancelled and the push subscription switched off. This suite runs the real
  * function with @neondatabase/serverless replaced by the same thin adapter over `pg`.
  *
@@ -303,11 +303,28 @@ describe.skipIf(!PG_URL)("disconnectSource of a team source on real PostgreSQL (
     expect(await subscriptionActive(OTHER, REPOSITORY_ID)).toBe(true);
   });
 
-  // Open question for the pilot (WP-589 F31), not pinned as green: a "/" row without a GitHub binding
-  // (not created by connectSource today, which always binds a team source; reads already hide such a
-  // row) still loses its chunks, statuses and live jobs, yet the row stays active and 'ready' while the
-  // answer says "disconnected". Expected: the row and the answer agree.
-  it.todo("a team row without a GitHub binding is either disconnected with its index or left whole, never half");
+  it("a team row without a GitHub binding is disconnected whole: the row agrees with the answer", async () => {
+    // connectSource always binds a team source; such a row comes only from a manual write. Before the
+    // fix it lost its index but stayed active and 'ready' while the answer said "disconnected".
+    await pgAdapter.holder.pool.query(
+      "UPDATE knowledge.user_sources SET github_user_binding_id = NULL WHERE user_id = $1 AND source = $2", [PERSON, SOURCE]);
+    const result = await disconnectSource(ENV, PERSON, SOURCE);
+    expect(result).toEqual({ source: SOURCE, status: "disconnected", documents_kept: 0, documents_deleted: 3 });
+    expect(await indexRows(PERSON, SOURCE)).toEqual({ documents: 0, file_index_status: 0 });
+    expect(await sourceRow(PERSON, SOURCE)).toEqual({
+      active: false, index_state: "failed", index_generation: 6,
+      github_repository_id: REPOSITORY_ID, github_user_binding_id: null,
+    });
+    expect(await jobStatuses(PERSON, SOURCE)).toEqual(["cancelled", "cancelled", "failed", "succeeded"]);
+    expect(await subscriptionActive(PERSON, REPOSITORY_ID)).toBe(false);
+    // A second call sees the row inactive and says so; like every disconnect it raises the fence again.
+    expect(await disconnectSource(ENV, PERSON, SOURCE)).toEqual(
+      { source: SOURCE, status: "already_disconnected", documents_kept: 0, documents_deleted: 0 });
+    expect(await sourceRow(PERSON, SOURCE)).toEqual({
+      active: false, index_state: "failed", index_generation: 7,
+      github_repository_id: REPOSITORY_ID, github_user_binding_id: null,
+    });
+  });
 });
 
 /** Waits until `count` sessions are blocked on the row lock, so the concurrency case really overlaps. */

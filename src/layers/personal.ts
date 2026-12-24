@@ -2967,9 +2967,11 @@ export async function disconnectSource(
     const statements = await sql.transaction([
       sql`SELECT active FROM ${sql.unsafe(userSourcesTable)} WHERE user_id = ${userId} AND source = ${source} FOR UPDATE`,
       sql`SELECT COUNT(*)::int AS cnt FROM ${sql.unsafe(documentsTable)} WHERE user_id = ${userId} AND source = ${source}`,
+      // Every row is fenced, with or without a GitHub binding: the index below is deleted either way, so
+      // an unbound row would answer "disconnected" while remaining active and 'ready' in user_sources (WP-589 F31).
       sql`UPDATE ${sql.unsafe(userSourcesTable)} SET active = false, index_state = 'failed',
             index_generation = index_generation + 1
-          WHERE user_id = ${userId} AND source = ${source} AND github_user_binding_id IS NOT NULL`,
+          WHERE user_id = ${userId} AND source = ${source}`,
       sql`DELETE FROM ${sql.unsafe(documentsTable)} WHERE user_id = ${userId} AND source = ${source}`,
       sql`DELETE FROM ${sql.unsafe(statusTable)} WHERE user_id = ${userId} AND source = ${source}`,
       sql`UPDATE ${sql.unsafe(jobsTable)} SET status = 'cancelled' WHERE user_id = ${userId}
