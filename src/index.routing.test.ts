@@ -182,6 +182,19 @@ describe("dual-mode routing: private mode reaches the personal layer, never the 
     expect(deleteTool?.inputSchema.required).toContain("expected_sha");
   });
 
+  it("answers a refused change of a closed file with reason closed_to_platform (write body, delete as validation)", async () => {
+    const refusal = { success: false, reason: "closed_to_platform" as const, error: "Файл закрыт владельцем для платформы" };
+    vi.mocked(writeToGitHub).mockResolvedValueOnce(refusal);
+    const written = await callTool("write", { source: "DS-my-strategy", path: "notes/private.md", content: "x", expected_sha: "a".repeat(40) }, "private") as
+      { result: { isError?: boolean; content: [{ text: string }] } };
+    // write keeps its contract: every refusal (sha_required, version_mismatch...) travels in the body.
+    expect(JSON.parse(written.result.content[0].text)).toMatchObject({ success: false, reason: "closed_to_platform" });
+    expect(written.result.isError).toBeUndefined();
+    vi.mocked(deleteFromGitHub).mockResolvedValueOnce(refusal);
+    const deleted = await callTool("delete", { source: "DS-my-strategy", path: "notes/private.md", expected_sha: "a".repeat(40) }, "private");
+    expect(deleted.result).toMatchObject({ isError: true, error_code: "validation" });
+  });
+
   it("guides a client with the old delete schema to a SHA-bound retry without deleting", async () => {
     const response = await callTool("delete", { source: "DS-my-strategy", path: "notes/a.md" }, "private");
     const result = response.result as { isError?: boolean; content: [{ text: string }] };
