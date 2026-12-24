@@ -1,4 +1,5 @@
 import { ReadFailure, withReadDeadline, readJson, createReadTrace, type ReadTrace } from "./read-failure.js";
+import { ClosedToPlatformError } from "./layers/platform-closed.js";
 import { licenseFieldsOf, licenseFooter, type LicenseFields } from "./source-licenses.js";
 import { SAFE_REQUEST_ID_RE, SAFE_CF_RAY_RE, safeHeaderValue, containsSensitiveFragment } from "./provider-ids.js";
 import { normalizeSearchResultLimit, SEARCH_RESULT_LIMIT_MAX } from "./search-limits.js";
@@ -5187,6 +5188,12 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
         return { jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } };
     }
   } catch (err) {
+    if (err instanceof ClosedToPlatformError) {
+      // The file exists; the owner closed it. "validation": the caller should pick another file,
+      // not retry, authenticate or create it anew.
+      return toolError(id, { error: "closed_to_platform", path: err.path,
+        message: "Файл закрыт владельцем для платформы (platform: closed в шапке): платформа его не выдаёт." }, "validation");
+    }
     if (err instanceof ReadFailure) {
       const failure = err.toJSON();
       console.warn(JSON.stringify({ event: "read_dependency_failed", ...failure }));

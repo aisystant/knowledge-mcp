@@ -17,3 +17,21 @@ export function isClosedToPlatform(content: string): boolean {
   // No closing delimiter: not a header, so it closes nothing.
   return end > 0 && lines.slice(1, end).some(line => CLOSED_LINE.test(line));
 }
+
+/**
+ * The platform read a file whose owner closed it: the content is not given out (DP.ARCH.015 §3.4,
+ * answer to WP-589 И-44 point 4). Distinct from "not found" on purpose: the file exists, and an
+ * assistant told "not found" may try to create it again.
+ */
+export class ClosedToPlatformError extends Error {
+  readonly code = "closed_to_platform";
+  constructor(readonly path: string) {
+    super(`File ${path} is closed to the platform by its owner (platform: closed in its header)`);
+    this.name = "ClosedToPlatformError";
+  }
+}
+
+/** Throws ClosedToPlatformError when the version just read is closed to the platform. */
+export function assertOpenToPlatform(path: string, content: string): void {
+  if (isClosedToPlatform(content)) throw new ClosedToPlatformError(path);
+}
