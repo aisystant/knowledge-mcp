@@ -76,6 +76,7 @@ import {
   type PersonalEnv,
 } from "./personal.js";
 import { normalizePath as normalizeScopePath } from "../scope.js";
+import { ClosedToPlatformError } from "./platform-closed.js";
 import { POST_CONVENTION_PATH } from "../post-scaffold.js";
 import { POST_CONVENTION_FIXTURE } from "../post-scaffold.test-fixture.js";
 
@@ -3272,5 +3273,45 @@ describe("private search stage diagnostics", () => {
     expect(JSON.stringify(events)).not.toContain(ctx().userId);
     expect(sqlCalls).toHaveLength(1);
     logs.mockRestore();
+  });
+});
+
+// DP.ARCH.015 §3.4, answer to WP-589 И-44 point 4: a file closed to the platform is not given out on
+// a direct read either. The flag is read from the version fetched; the error is not "not found".
+describe("closed file is not given out on a direct read (WP-589 F31 slice 2, part 1)", () => {
+  const SHA = "c".repeat(40);
+  const encode = (text: string) => btoa(unescape(encodeURIComponent(text)));
+  const CLOSED = "---\ntitle: Личное\nplatform: closed\n---\nСекретный текст\n";
+
+  it("refuses the live read of a closed file with a closed-to-platform error, not null", async () => {
+    queuedFetch([...installationTokenResponses(), responseJson({ sha: SHA, content: encode(CLOSED), encoding: "base64" })]);
+    await expect(personalGetDocumentLive(ENV_WITH_APP, ctx(), "notes/private.md", "DS-my-strategy"))
+      .rejects.toBeInstanceOf(ClosedToPlatformError);
+  });
+
+  it("refuses a prior version (ref) whose header carries the flag", async () => {
+    queuedFetch([...installationTokenResponses(), responseJson({ sha: SHA, content: encode(CLOSED), encoding: "base64" })]);
+    await expect(personalGetDocumentLive(ENV_WITH_APP, ctx(), "notes/private.md", "DS-my-strategy", "f".repeat(40)))
+      .rejects.toMatchObject({ code: "closed_to_platform", path: "notes/private.md" });
+  });
+
+  it("still gives out a file that only mentions the flag in its body", async () => {
+    const open = "# Заметка\n\nplatform: closed — так закрывают файл.\n";
+    queuedFetch([...installationTokenResponses(), responseJson({ sha: SHA, content: encode(open), encoding: "base64" })]);
+    const doc = await personalGetDocumentLive(ENV_WITH_APP, ctx(), "notes/howto.md", "DS-my-strategy");
+    expect(doc?.content).toBe(open);
+  });
+
+  it("refuses a closed file still found in the index before the next reindex", async () => {
+    queryQueue.push([{ filename: "notes/private.md", content: CLOSED, source: "DS-my-strategy", source_type: "ds", protocol_version: 2, chunk_ordinal: 1 }]);
+    await expect(personalGetDocument(ENV, ctx(), "notes/private.md", "DS-my-strategy")).rejects.toBeInstanceOf(ClosedToPlatformError);
+  });
+
+  it("does not edit a closed file: str_replace stops after the read, nothing is written", async () => {
+    const calls = queuedFetch([...installationTokenResponses(), responseJson({ sha: SHA, content: encode(CLOSED), encoding: "base64" })]);
+    await expect(strReplaceInGitHub(ENV_WITH_APP, ctx(), "DS-my-strategy", "notes/private.md", "Секретный", "Открытый", "edit", SHA))
+      .rejects.toBeInstanceOf(ClosedToPlatformError);
+    expect(calls.some(call => call.url.includes("/contents/notes/private.md"))).toBe(true); // it did read
+    expect(calls.some(call => call.method === "PUT")).toBe(false);
   });
 });

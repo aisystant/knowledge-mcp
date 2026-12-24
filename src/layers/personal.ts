@@ -1,4 +1,5 @@
 import { ReadFailure, createReadTrace, embeddingsTraceHeaders, fetchReadResponse, readEmbeddingsFailure, readJson, withReadDeadline, type ReadTrace } from "../read-failure.js";
+import { assertOpenToPlatform } from "./platform-closed.js";
 import { normalizeSearchResultLimit } from "../search-limits.js";
 import { activeTeamBinding, issueTeamToken, repositoryToken, type TeamBinding, teamMarkdownFiles, teamRepositoryName, teamReposEnabled } from "./team-github.js";
 // Personal-corpus data layer for the private MCP mode (WP-410 срез-2b).
@@ -1933,9 +1934,12 @@ export async function personalGetDocument(
 
   if (v2Rows.length > 0) {
     const r0 = v2Rows[0];
+    const content = v2Rows.map(r => r.content as string).join("");
+    // The indexer drops a closed file; this guards the window before the next reindex.
+    assertOpenToPlatform(baseName, content);
     return {
       filename: r0.filename as string,
-      content: v2Rows.map(r => r.content as string).join(""),
+      content,
       source: (r0.source as string) || "",
       source_type: (r0.source_type as string) || "",
       github_url: personalGithubUrl(ctx, (r0.source as string) || "", r0.filename as string),
@@ -1947,6 +1951,7 @@ export async function personalGetDocument(
   if (!rows.length && src === null && hasTeamSource) throw new AmbiguousSourceError(ctx.sourceNames);
   if (!rows.length) return null;
   const r = rows[0];
+  assertOpenToPlatform(baseName, r.content as string);
   return {
     filename: r.filename as string,
     content: r.content as string,
@@ -2022,8 +2027,9 @@ export async function personalGetDocumentLive(
 
   const owner = userSource.githubOwner;
   const repo = userSource.githubRepo;
+  let document: Awaited<ReturnType<typeof personalGetDocumentLive>> = null;
   try {
-    return await withReadDeadline("github_content", async signal => {
+    document = await withReadDeadline("github_content", async signal => {
       const lease = await repositoryToken(env, ctx, source, "read", () => getInstallationToken(env, ctx.userId, repo,
         (input, init) => fetchReadResponse(input, init ?? {}, "github_token", signal)));
       if (!lease) throw new ReadFailure("github_not_connected", "github_token");
@@ -2073,6 +2079,11 @@ export async function personalGetDocumentLive(
     if (error instanceof ReadFailure && error.stage === "github_content" && error.status === 404) return null;
     throw error;
   }
+  // Outside withReadDeadline, which would turn any other error into "service unavailable". The flag
+  // is read from the version just fetched, a prior one (ref) included: an owner who closed a file
+  // closes the versions that carry the flag (answer to WP-589 И-44 point 4).
+  if (document) assertOpenToPlatform(filename, document.content);
+  return document;
 }
 
 /**

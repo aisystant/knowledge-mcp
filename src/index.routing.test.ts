@@ -693,6 +693,18 @@ describe("dual-mode routing: private mode reaches the personal layer, never the 
     expect(personalGetDocument).not.toHaveBeenCalled();
   });
 
+  it("get_document: a file closed to the platform answers closed_to_platform (validation), not unavailable", async () => {
+    const { ClosedToPlatformError } = await import("./layers/platform-closed.js");
+    vi.mocked(personalGetDocumentWithSha).mockRejectedValueOnce(new ClosedToPlatformError("notes/private.md"));
+    const res = await callTool("get_document", { filename: "notes/private.md", ref: "a".repeat(40) }, "private") as
+      { result: { isError?: boolean; error_code?: string; content: [{ text: string }] } };
+    expect(res.result.isError).toBe(true);
+    expect(res.result.error_code).toBe("validation");
+    expect(JSON.parse(res.result.content[0].text)).toMatchObject({ error: "closed_to_platform", path: "notes/private.md" });
+    expect(JSON.parse(res.result.content[0].text)).not.toHaveProperty("content");
+    expect(personalGetDocumentWithSha).toHaveBeenCalledWith(ENV, expect.anything(), "notes/private.md", undefined, "a".repeat(40));
+  });
+
   it("get_document: rejects an empty-string ref before reaching the personal layer", async () => {
     // GitHub's Contents API treats ?ref= (empty) as "no ref" and returns the
     // default-branch file — not an error — so this must be caught before ever
