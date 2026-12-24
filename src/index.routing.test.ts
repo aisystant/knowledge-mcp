@@ -1622,7 +1622,7 @@ describe("WP-602 F18: plan_snapshot dispatch (personal_plan_snapshot at the gate
   });
 
   it("returns a pending result from a successfully read open PR without signalling a tool error", async () => {
-    const proof = { ok: false as const, reason: "result_pending" as const, repo: "DS-strategy", repository_id: 501, pull_request_number: 45 };
+    const proof = { ok: false as const, reason: "result_pending" as const, repo: "DS-strategy", repository_id: 501, pull_request_number: 45, default_branch: "main" };
     vi.mocked(personalWeekResultProof).mockResolvedValueOnce(proof);
     const response = await callTool("week_result_proof", { ...args, snapshot_sha256: "4".repeat(64) }, "private");
     const result = response.result as { isError?: boolean; content: [{ text: string }] };
