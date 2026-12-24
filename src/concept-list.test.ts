@@ -148,6 +148,22 @@ describe("the page", () => {
     expect(select?.values).toContainEqual([...PLATFORM_ALLOWED_SOURCES]);
   });
 
+  it("gives the card's Russian name (name_ru) as name and drops the extra field", async () => {
+    state.responder = (c) =>
+      c.text.includes("NOW()")
+        ? [{ as_of: AS_OF }]
+        : [
+            row(3, { name: "honest-rung-labelling", name_ru: "Честная разметка рунга" } as never),
+            row(4, { name_ru: "   " } as never),
+            row(6, { name_ru: null } as never),
+          ];
+    const page = pageOf(await call({}, asService()));
+    expect(page.rows.map((r) => r.name)).toEqual(["Честная разметка рунга", "Понятие 4", "Понятие 6"]);
+    expect(page.rows.every((r) => !("name_ru" in r))).toBe(true);
+    const select = calls.find((c) => c.text.includes("ORDER BY c.id"));
+    expect(select?.text).toContain("c.name_ru");
+  });
+
   it("turns a bigint id from the driver into a number", () => {
     const page = buildConceptListPage([row(7, { id: "7" } as never)], 10, AS_OF);
     expect(page.rows[0]!.id).toBe(7);
