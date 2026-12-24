@@ -95,6 +95,8 @@ export type NoteFileRead =
   | { state: "missing" }
   /** GitHub's sha of the file it did not send, when it named one. */
   | { state: "too_large"; sha?: string }
+  /** The owner closed the file to the platform (`platform: closed`, DP.ARCH.015 §3.4): neither shown nor written. */
+  | { state: "closed"; sha: string }
   | { state: "unavailable" };
 
 export type NotePutResult =
@@ -144,7 +146,7 @@ export type NoteOutcome =
   | "done" | "in_progress" | "unknown" | "failed" | "undone"
   | "not_configured" | "consent_revoked" | "operation_conflict" | "retry_window_expired"
   | "not_found" | "edited" | "invalid_request" | "no_access" | "github_unavailable"
-  | "inbox_too_large" | "scope_denied";
+  | "inbox_too_large" | "scope_denied" | "closed_to_platform";
 
 export interface NoteResult {
   success: boolean;
@@ -262,6 +264,7 @@ const MESSAGES: Record<NoteOutcome, string> = {
   github_unavailable: "GitHub недоступен — запись не отправлялась, можно повторить.",
   inbox_too_large: "Ящик заметок больше 1 МБ — запись не отправлялась; нужен новый файл ящика.",
   scope_denied: "Нет права записи в этот ящик.",
+  closed_to_platform: "Файл ящика закрыт владельцем для платформы (platform: closed в шапке) — запись не отправлялась.",
 };
 
 function result(outcome: NoteOutcome, operationId: string, extra: Partial<NoteResult> = {}): NoteResult {
@@ -404,6 +407,8 @@ async function writeAttempts(
     const current = await file.read();
     if (current.state === "unavailable") return giveBack("github_unavailable");
     if (current.state === "too_large") return giveBack("inbox_too_large");
+    // Not "missing": a closed file exists, and writing here would recreate or overwrite it.
+    if (current.state === "closed") return giveBack("closed_to_platform");
 
     if (current.state === "exists") {
       const found = format.locate(current.content.split("\n"));
@@ -485,7 +490,8 @@ async function resolveUnknownByReading(
     }
     if (found.kind !== "none") return unknown;
   }
-  if (current.state === "unavailable" || current.state === "too_large") return unknown;
+  // A closed file is not read, like a too large one: whether the entry landed cannot be shown.
+  if (current.state === "unavailable" || current.state === "too_large" || current.state === "closed") return unknown;
 
   const scan = await file.commitMessagesSince(row.startedAt);
   if (scan.complete && scan.messages.some(message => message.includes(noteCommitTag(row.markerId)))) {
@@ -534,6 +540,7 @@ async function undoAttempts(
     const current = await file.read();
     if (current.state === "unavailable") return result("github_unavailable", operationId);
     if (current.state === "too_large") return result("inbox_too_large", operationId);
+    if (current.state === "closed") return result("closed_to_platform", operationId);
     if (current.state === "missing") return result("not_found", operationId);
     const removal = await remover.remove(current.content, row.markerId, blockHash);
     if (removal.kind === "not_found") return result("not_found", operationId);

@@ -741,6 +741,32 @@ describe("handleIntakeToolCall: memory_note test path (WP-589 F29, I-48)", () =>
     expect(await preview()).toMatchObject({ payload: { outcome: "too_many_notes" } });
   });
 
+  it("leaves a note closed to the platform out: review refuses it, the startup preview silently skips it (WP-589 F31 slice 2, part 1b)", async () => {
+    const { tool, repo } = await enabled();
+    repo.files.set(PATH, "x");
+    const closed = { read: async () => ({ state: "closed", sha: await blobSha("x") }), release: async () => {} } as unknown as
+      Awaited<ReturnType<IntakeToolContext["openFile"]>>;
+    const viaClosed = { ...tool, openFile: async () => closed };
+    expect(await handleIntakeToolCall({ action: "review", source: MEMORY, note_id: NOTE_ID }, viaClosed))
+      .toMatchObject({ payload: { success: false, outcome: "closed_to_platform" } });
+    const preview = await handleIntakeToolCall({ action: "startup_preview", source: MEMORY }, viaClosed) as { payload: Record<string, unknown> };
+    expect(preview.payload).toMatchObject({ success: true, notes_read: 1, notes: [], unreadable: 0, under_review: 0 });
+    expect(preview.payload).not.toHaveProperty("closed_to_platform");
+    // A closed note next to a too large one: the size is named, the closed one is not a failed read.
+    repo.files.set(`notes/zz--mem_01M9GDD11C4H976P6ZR942YMD3.md`, "y");
+    const tooLarge = { read: async () => ({ state: "too_large", sha: await blobSha("y") }), release: async () => {} } as unknown as
+      Awaited<ReturnType<IntakeToolContext["openFile"]>>;
+    const mixed: IntakeToolContext["openFile"] = async target => (target.path === PATH ? closed : tooLarge);
+    expect(await handleIntakeToolCall({ action: "startup_preview", source: MEMORY }, { ...tool, openFile: mixed }))
+      .toMatchObject({ payload: { outcome: "file_too_large" } });
+    repo.files.delete(`notes/zz--mem_01M9GDD11C4H976P6ZR942YMD3.md`);
+    // A "closed" answer about another blob than the listing recorded is a failed read, like "too large".
+    const stale = { read: async () => ({ state: "closed", sha: "0".repeat(40) }), release: async () => {} } as unknown as
+      Awaited<ReturnType<IntakeToolContext["openFile"]>>;
+    expect(await handleIntakeToolCall({ action: "startup_preview", source: MEMORY }, { ...tool, openFile: async () => stale }))
+      .toMatchObject({ payload: { outcome: "note_read_failed" } });
+  });
+
   it("re-checks the repository on every call, quarantines secrets, refuses hot and offers no undo", async () => {
     const { tool, repo, settings } = await enabled();
     settings.writable = false;

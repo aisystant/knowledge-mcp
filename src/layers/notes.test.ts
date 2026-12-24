@@ -94,6 +94,7 @@ class MemoryRepo {
   puts = 0;
   scanComplete = true;
   tooLarge = false;
+  closed = false;
 
   constructor(private readonly clock: () => Date) {}
 
@@ -101,7 +102,8 @@ class MemoryRepo {
 
   access(): NoteFileAccess {
     return {
-      read: async () => this.tooLarge ? { state: "too_large" } : this.content === null ? { state: "missing" } : { state: "exists", content: this.content, sha: await this.sha() },
+      read: async () => this.tooLarge ? { state: "too_large" } : this.closed ? { state: "closed", sha: await this.sha() }
+        : this.content === null ? { state: "missing" } : { state: "exists", content: this.content, sha: await this.sha() },
       put: async (content, message, sha): Promise<NotePutResult> => {
         this.puts++;
         const mode = this.putModes.shift() ?? "apply";
@@ -377,6 +379,27 @@ describe("consent", () => {
     store.inbox!.enabled = false;
     expect((await undoNote(deps, { userId: USER, operationId: OP })).outcome).toBe("undone");
     expect(repo.blockCount(await noteMarkerId(USER, OP))).toBe(0);
+  });
+});
+
+describe("an inbox file closed to the platform (WP-589 F31 slice 2, part 1b)", () => {
+  it("does not write a note into it, and does not treat it as missing", async () => {
+    const { repo, deps } = setup();
+    repo.closed = true;
+    const before = repo.content;
+    const result = await write(deps);
+    expect(result).toMatchObject({ success: false, outcome: "closed_to_platform" });
+    expect(repo.puts).toBe(0);
+    expect(repo.content).toBe(before);
+  });
+
+  it("does not undo a note in a file closed after the write", async () => {
+    const { repo, deps } = setup();
+    await write(deps);
+    repo.closed = true;
+    const result = await undoNote(deps, { userId: USER, operationId: OP });
+    expect(result.outcome).toBe("closed_to_platform");
+    expect(repo.puts).toBe(1); // the original write only
   });
 });
 

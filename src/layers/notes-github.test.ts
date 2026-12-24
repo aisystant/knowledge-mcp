@@ -55,6 +55,17 @@ describe("classifyNoteRead", () => {
   const BOM_CRLF_SHA = "29dae12bc4ae41c533e7f58cd99259d137192ad6";
   const file = { type: "file", path, sha: NOTE_SHA, encoding: "base64", content: encode(NOTE) };
 
+  it("does not give out a note whose header closes it to the platform (WP-589 F31 slice 2, part 1b)", async () => {
+    const closed = "---\nplatform: closed\n---\nЗакрытая заметка\n";
+    const bytes = new TextEncoder().encode(closed);
+    const header = new TextEncoder().encode(`blob ${bytes.length}\0`);
+    const all = new Uint8Array(header.length + bytes.length); all.set(header); all.set(bytes, header.length);
+    const sha = [...new Uint8Array(await crypto.subtle.digest("SHA-1", all))].map(b => b.toString(16).padStart(2, "0")).join("");
+    const read = await classifyNoteRead({ type: "file", path, sha, encoding: "base64", content: encode(closed) }, path);
+    expect(read).toEqual({ state: "closed", sha });
+    expect(JSON.stringify(read)).not.toContain("Закрытая");
+  });
+
   it("reads a regular file at the requested path", async () => {
     expect(await classifyNoteRead(file, path)).toEqual({ state: "exists", sha: NOTE_SHA, content: NOTE });
     expect(await classifyNoteRead({ ...file, encoding: "none", content: "" }, path)).toEqual({ state: "too_large", sha: NOTE_SHA });
