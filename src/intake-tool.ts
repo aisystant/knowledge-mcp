@@ -292,6 +292,7 @@ const NOTE_LINK = "В папке заметок лежит ссылка вмес
 const NOTE_NOT_FOUND = "Файла с этим id в имени (…--<id>.md) в папке заметок нет.";
 const NOTE_AMBIGUOUS = "В хранилище несколько файлов с одним id — владельцу нужно оставить один.";
 const NOTE_TOO_LARGE = "Файл заметки больше 1 МБ — служба его не читает.";
+const NOTE_CLOSED = "Заметка закрыта владельцем для платформы (platform: closed в шапке) — служба её не показывает.";
 
 async function readNoteFile(tool: IntakeToolContext, source: string, name: string, listing: NoteListing): Promise<NoteFileRead> {
   const file = await tool.openFile({ source, path: `${MEMORY_NOTES_DIRECTORY}/${name}` });
@@ -302,7 +303,8 @@ async function readNoteFile(tool: IntakeToolContext, source: string, name: strin
     if (read.state === "missing") return { state: "unavailable" };
     // The answer must be about the very blob the listing recorded for this name, also when it is too large.
     const listed = listing.shas.get(name);
-    if ((read.state === "exists" || read.state === "too_large") && (listed === undefined || read.sha?.toLowerCase() !== listed)) {
+    if ((read.state === "exists" || read.state === "too_large" || read.state === "closed")
+      && (listed === undefined || read.sha?.toLowerCase() !== listed)) {
       return { state: "unavailable" };
     }
     return read;
@@ -320,6 +322,7 @@ async function findNote(tool: IntakeToolContext, source: string, noteId: string,
   if (matches.length > 1) return refused("ambiguous", NOTE_AMBIGUOUS);
   const file = await readNoteFile(tool, source, matches[0], listing);
   if (file.state === "too_large") return refused("file_too_large", NOTE_TOO_LARGE);
+  if (file.state === "closed") return refused("closed_to_platform", NOTE_CLOSED);
   if (file.state !== "exists") return refused("note_read_failed", NOTE_READ_FAILED);
   return { kind: "ok", file };
 }
@@ -360,8 +363,12 @@ async function startupPreview(tool: IntakeToolContext, owner: VerifiedOwner, sou
   const ids = names.map(noteIdOfFileName).filter(id => id !== null);
   if (new Set(ids).size < ids.length) return readRefusal("ambiguous", NOTE_AMBIGUOUS);
   const files = await Promise.all(names.map(async name => ({ name, read: await readNoteFile(tool, source, name, listing) })));
-  // A failed read anywhere outranks a large file: the snapshot itself was not read in full.
-  if (files.some(({ read }) => read.state !== "exists" && read.state !== "too_large")) return readRefusal("note_read_failed", NOTE_READ_FAILED);
+  // A failed read anywhere outranks a large file: the snapshot itself was not read in full. A closed
+  // note was read and is silently left out of the section, not a failure (notes_read counts the
+  // listed names, closed ones included); no field tells the window about closed files.
+  if (files.some(({ read }) => read.state !== "exists" && read.state !== "too_large" && read.state !== "closed")) {
+    return readRefusal("note_read_failed", NOTE_READ_FAILED);
+  }
   if (files.some(({ read }) => read.state === "too_large")) return readRefusal("file_too_large", NOTE_TOO_LARGE);
   const stored: NoteFile[] = [];
   for (const { name, read: file } of files) {

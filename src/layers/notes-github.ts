@@ -2,6 +2,7 @@
 // Same token path as personal_write: the aisystant-knowledge installation token narrowed to
 // one repository, or a team lease for "owner/repo" sources (repositoryToken).
 
+import { isClosedToPlatform } from "./platform-closed.js";
 import { encodeGitHubContentsPath, githubBranchApiUrl, githubCommitsApiUrl, githubContentsApiUrl, resolveSourcePath } from "../repository-path.js";
 import type { NoteCommitScan, NoteFileAccess, NoteFileRead, NotePutResult, NoteTargetRef } from "./notes.js";
 
@@ -135,7 +136,11 @@ export async function classifyNoteRead(body: unknown, fullPath: string): Promise
   const bytes = decodeBase64(content);
   if (await gitBlobSha(bytes) !== sha.toLowerCase()) return { state: "unavailable" };
   // Strict: invalid UTF-8 throws and the BOM is kept, so a write never silently rewrites such a file.
-  return { state: "exists", sha, content: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes) };
+  const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  // Checked on the version read, as the personal layer does (WP-589 F31 slice 2, part 1b). A file
+  // over 1 MB is refused above without being read, so it is never shown or written either.
+  if (isClosedToPlatform(text)) return { state: "closed", sha };
+  return { state: "exists", sha, content: text };
 }
 
 function atRef(url: string, ref: string | undefined): string {

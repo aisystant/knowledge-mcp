@@ -170,8 +170,10 @@ const MESSAGES: Record<IntakeOutcome, string> = {
   not_admitted: "Запись не допущена проверкой — сохранение не выполнялось.",
   owner_mismatch: "Запись допущена для другого входа — сохранение не выполнялось.",
   legacy_unadmitted: "Эта запись начата до смены правила подтверждения и не завершилась — не повторяю её. Начните запись заново с новым operation_id.",
+  closed_to_platform: "Файл места записи закрыт владельцем для платформы (platform: closed в шапке) — запись не отправлялась.",
 };
 
+// closed_to_platform keeps its own name in intake results (IntakeOutcome includes it), so no mapping.
 const FROM_NOTE: Partial<Record<NoteOutcome, IntakeOutcome>> = {
   consent_revoked: "destination_off",
   inbox_too_large: "file_too_large",
