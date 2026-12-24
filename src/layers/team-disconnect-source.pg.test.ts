@@ -12,6 +12,8 @@
  *
  * Skipped unless TEAM_DISCONNECT_PG_URL is set. It must point at a LOOPBACK database created for the
  * purpose: the suite DROPs and recreates schema `knowledge` there, and refuses any other host.
+ * Give it its own database: disconnect-source.pg.test.ts recreates the same schema, and the two
+ * suites break each other when run in parallel against one database.
  *
  *   initdb -D <dir> -U postgres --auth=trust
  *   pg_ctl -D <dir> -o "-p 55453 -c listen_addresses=127.0.0.1" start

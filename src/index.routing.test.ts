@@ -266,6 +266,18 @@ describe("dual-mode routing: private mode reaches the personal layer, never the 
       expect((response.result as { error_code?: string }).error_code).toBe("not_found");
     });
 
+    it("returns a clean-up of leftover chunks without a source row as a success, not an error", async () => {
+      vi.mocked(disconnectSource).mockResolvedValueOnce({
+        source: "DS-my-strategy", status: "already_disconnected", documents_kept: 0, documents_deleted: 3,
+      });
+      const response = await callTool("disconnect_source", { source: "DS-my-strategy" }, "private");
+      expect((response.result as { isError?: boolean }).isError).toBeUndefined();
+      expect((response.result as { error_code?: string }).error_code).toBeUndefined();
+      // The assistant still sees that the source was not connected and what was cleaned up.
+      const payload = JSON.parse((response.result as { content: Array<{ text: string }> }).content[0].text);
+      expect(payload).toMatchObject({ status: "already_disconnected", documents_deleted: 3 });
+    });
+
     it("classifies purge_source on an unknown source as not_found", async () => {
       vi.mocked(purgeSource).mockResolvedValueOnce({
         source: "DS-my-strategy", status: "not_found", documents_deleted: 0, jobs_deleted: 0,
