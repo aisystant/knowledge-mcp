@@ -347,7 +347,7 @@ describe("Knowledge Index publication creation guard", () => {
     ["403", { ok: false, status: 403 }],
     ["5xx", { ok: false, status: 503 }],
     ["invalid JSON", { ok: true, status: 200, json: async () => { throw new SyntaxError("bad json"); } }],
-    ["invalid blob SHA", { ok: true, status: 200, json: async () => ({ sha: "not-a-sha" }) }],
+    ["invalid blob SHA", { ok: true, status: 200, json: async () => ({ sha: "not-a-sha", content: "", encoding: "base64" }) }],
   ])("fails closed with existence_check_unavailable on %s", async (_case, response) => {
     const { request, dependencies } = githubDependencies([response]);
     const result = await writeToGitHub(
@@ -425,7 +425,7 @@ describe("Knowledge Index publication creation guard", () => {
   it("allows personal_write to update a confirmed existing publication when expected_sha matches (WP-7 Ф99)", async () => {
     const existingSha = "a".repeat(40);
     const { request, dependencies } = githubDependencies([
-      { ok: true, status: 200, json: async () => ({ sha: existingSha }) },
+      { ok: true, status: 200, json: async () => ({ sha: existingSha, content: "", encoding: "base64" }) },
       { ok: true, status: 200, json: async () => ({ content: { sha: "b".repeat(40), html_url: "https://github.test/post" } }) },
     ]);
     const targetContext = ctx({ sources: [knowledgeIndexTarget], sourceNames: [knowledgeIndexTarget.source] });
@@ -709,7 +709,7 @@ describe("deleteFromGitHub", () => {
 
   it("refuses deletion when the file changed after confirmation", async () => {
     queryQueue.push([{ id: 17, index_generation: 3 }]);
-    const { request, dependencies } = githubDependencies([{ ok: true, json: async () => ({ sha: confirmedSha }) }]);
+    const { request, dependencies } = githubDependencies([{ ok: true, json: async () => ({ sha: confirmedSha, content: "", encoding: "base64" }) }]);
     const result = await deleteFromGitHub(ENV, ctx(), "DS-my-strategy", "notes/idea.md", "delete", "b".repeat(40), dependencies);
     expect(result).toMatchObject({ success: false, reason: "version_mismatch" });
     expect(request).toHaveBeenCalledTimes(1);
@@ -718,7 +718,7 @@ describe("deleteFromGitHub", () => {
 
   it.each([[], new Error("private-database-detail")])("refuses remote deletion without a verified source snapshot (%s)", async (snapshot) => {
     queryQueue.push(snapshot);
-    const { request, dependencies } = githubDependencies([{ ok: true, json: async () => ({ sha: "old" }) }, { ok: true }]);
+    const { request, dependencies } = githubDependencies([{ ok: true, json: async () => ({ sha: "old", content: "", encoding: "base64" }) }, { ok: true }]);
     const result = await deleteFromGitHub(ENV, ctx(), "DS-my-strategy", "notes/idea.md", "delete", confirmedSha, dependencies);
     expect(result.success).toBe(false);
     expect(JSON.stringify(result)).not.toContain("private-database-detail");
@@ -727,7 +727,7 @@ describe("deleteFromGitHub", () => {
   });
 
   it("refuses a missing caller before making a GitHub request", async () => {
-    const { request, dependencies } = githubDependencies([{ ok: true, json: async () => ({ sha: "old" }) }, { ok: true }]);
+    const { request, dependencies } = githubDependencies([{ ok: true, json: async () => ({ sha: "old", content: "", encoding: "base64" }) }, { ok: true }]);
     const result = await deleteFromGitHub(ENV, ctx({ userId: "" }), "DS-my-strategy", "notes/idea.md", "delete", confirmedSha, dependencies);
     expect(result.success).toBe(false);
     expect(request).not.toHaveBeenCalled();
@@ -736,7 +736,7 @@ describe("deleteFromGitHub", () => {
 
   it("keeps remote deletion successful and reports a deferred cleanup when the transaction fails", async () => {
     queryQueue.push([{ id: 17, index_generation: 3 }], new Error("private-cleanup-detail"));
-    const { request, dependencies } = githubDependencies([{ ok: true, json: async () => ({ sha: confirmedSha }) }, { ok: true }]);
+    const { request, dependencies } = githubDependencies([{ ok: true, json: async () => ({ sha: confirmedSha, content: "", encoding: "base64" }) }, { ok: true }]);
     const result = await deleteFromGitHub(ENV, ctx(), "DS-my-strategy", "notes/idea.md", "delete", confirmedSha, dependencies);
     expect(result.success).toBe(true);
     expect(result.warning).toMatch(/очистка.*индекса.*отложена/i);
@@ -791,7 +791,7 @@ describe("deleteFromGitHub", () => {
         statuses = ["replacement-status"];
         return responseJson({});
       }
-      return responseJson({ sha: confirmedSha });
+      return responseJson({ sha: confirmedSha, content: "", encoding: "base64" });
     });
     const result = await deleteFromGitHub(ENV, ctx(), "DS-my-strategy", "notes/idea.md", "delete", confirmedSha, {
       getInstallationToken: vi.fn().mockResolvedValue("test-token"), fetch: request as never,
@@ -812,7 +812,7 @@ describe("deleteFromGitHub", () => {
   it.each(["vault", "vault/"])("uses encoded URL and literal DB cleanup with prefix %s", async pathPrefix => {
     const sha = "c".repeat(40);
     const { request, dependencies } = githubDependencies([
-      { ok: true, status: 200, json: async () => ({ sha }) },
+      { ok: true, status: 200, json: async () => ({ sha, content: "", encoding: "base64" }) },
       { ok: true, status: 200 },
     ]);
     queryQueue.push([{ id: 17, index_generation: 3 }], [], [], []); // snapshot, fence, documents, file status
@@ -1542,7 +1542,7 @@ describe("writeToGitHub — optimistic concurrency (WP-7 Ф96, ported from perso
   it("proceeds to PUT when expectedSha matches the current GitHub sha", async () => {
     const calls = queuedFetch([
       ...installationTokenResponses(),
-      responseJson({ sha: VALID_SHA }), // existing-content GET
+      responseJson({ sha: VALID_SHA, content: "", encoding: "base64" }), // existing-content GET
       responseJson({ content: { sha: "b".repeat(40), html_url: "https://github.com/x" } }), // PUT
     ]);
     const result = await writeToGitHub(ENV_WITH_APP, ctx(), "DS-my-strategy", "notes/idea.md", "updated", "update", {}, VALID_SHA);
@@ -1553,7 +1553,7 @@ describe("writeToGitHub — optimistic concurrency (WP-7 Ф96, ported from perso
   it("refuses a stale expectedSha before issuing any PUT", async () => {
     const calls = queuedFetch([
       ...installationTokenResponses(),
-      responseJson({ sha: VALID_SHA }), // GitHub's current sha differs from the caller's stale read
+      responseJson({ sha: VALID_SHA, content: "", encoding: "base64" }), // GitHub's current sha differs from the caller's stale read
     ]);
     const result = await writeToGitHub(ENV_WITH_APP, ctx(), "DS-my-strategy", "notes/idea.md", "edited from stale read", "update", {}, "c".repeat(40));
     expect(result.success).toBe(false);
@@ -1565,7 +1565,7 @@ describe("writeToGitHub — optimistic concurrency (WP-7 Ф96, ported from perso
   it("refuses to overwrite an existing file when expectedSha is omitted (WP-7 Ф99)", async () => {
     const calls = queuedFetch([
       ...installationTokenResponses(),
-      responseJson({ sha: VALID_SHA }), // existence check finds a current file
+      responseJson({ sha: VALID_SHA, content: "", encoding: "base64" }), // existence check finds a current file
     ]);
     const result = await writeToGitHub(ENV_WITH_APP, ctx(), "DS-my-strategy", "notes/idea.md", "updated", "update");
     expect(result.success).toBe(false);
@@ -1577,7 +1577,7 @@ describe("writeToGitHub — optimistic concurrency (WP-7 Ф96, ported from perso
   it("normalizes a GitHub 409 on PUT to version_mismatch instead of a generic error", async () => {
     queuedFetch([
       ...installationTokenResponses(),
-      responseJson({ sha: VALID_SHA }),
+      responseJson({ sha: VALID_SHA, content: "", encoding: "base64" }),
       responseJson({ message: "sha does not match" }, 409), // pre-check passed, then the PUT itself races and loses
     ]);
     const result = await writeToGitHub(ENV_WITH_APP, ctx(), "DS-my-strategy", "notes/idea.md", "racing write", "update", {}, VALID_SHA);
@@ -1617,7 +1617,7 @@ describe("appendToGitHub (WP-7 Ф204)", () => {
       ...installationTokenResponses(),
       liveContentResponse("line one"),
       ...installationTokenResponses(),
-      responseJson({ sha: OLD_SHA }), // writeToGitHub's own existence check
+      responseJson({ sha: OLD_SHA, content: "", encoding: "base64" }), // writeToGitHub's own existence check
       putResponse(),
     ]);
     const result = await appendToGitHub(ENV_WITH_APP, ctx(), "DS-my-strategy", "notes/idea.md", "line two", "append entry", OLD_SHA);
@@ -1634,7 +1634,7 @@ describe("appendToGitHub (WP-7 Ф204)", () => {
       ...installationTokenResponses(),
       liveContentResponse("line one\n\n\n"),
       ...installationTokenResponses(),
-      responseJson({ sha: OLD_SHA }),
+      responseJson({ sha: OLD_SHA, content: "", encoding: "base64" }),
       putResponse(),
     ]);
     const result = await appendToGitHub(ENV_WITH_APP, ctx(), "DS-my-strategy", "notes/idea.md", "\n\nline two", "append", OLD_SHA);
@@ -1696,7 +1696,7 @@ describe("appendToGitHub (WP-7 Ф204)", () => {
       ...installationTokenResponses(),
       liveContentResponse("someone else's newer content", NEW_SHA),
       ...installationTokenResponses(),
-      responseJson({ sha: NEW_SHA }),
+      responseJson({ sha: NEW_SHA, content: "", encoding: "base64" }),
       putResponse("c".repeat(40)),
     ]);
     const result = await appendToGitHub(ENV_WITH_APP, ctx(), "DS-my-strategy", "notes/idea.md", "my line", "append", OLD_SHA, { onConflict: "retry" });
@@ -1709,12 +1709,12 @@ describe("appendToGitHub (WP-7 Ф204)", () => {
       ...installationTokenResponses(),
       liveContentResponse("line one", OLD_SHA),
       ...installationTokenResponses(),
-      responseJson({ sha: OLD_SHA }),
+      responseJson({ sha: OLD_SHA, content: "", encoding: "base64" }),
       responseJson({ message: "sha does not match" }, 409), // another writer landed between our GET and PUT
       ...installationTokenResponses(),
       liveContentResponse("line one\nsomeone else's line", NEW_SHA), // re-read picks up their change
       ...installationTokenResponses(),
-      responseJson({ sha: NEW_SHA }),
+      responseJson({ sha: NEW_SHA, content: "", encoding: "base64" }),
       putResponse("c".repeat(40)),
     ]);
     const result = await appendToGitHub(ENV_WITH_APP, ctx(), "DS-my-strategy", "notes/idea.md", "our line", "append", OLD_SHA, { onConflict: "retry" });
@@ -1727,7 +1727,7 @@ describe("appendToGitHub (WP-7 Ф204)", () => {
       ...installationTokenResponses(),
       liveContentResponse("content", OLD_SHA),
       ...installationTokenResponses(),
-      responseJson({ sha: OLD_SHA }),
+      responseJson({ sha: OLD_SHA, content: "", encoding: "base64" }),
       responseJson({ message: "sha does not match" }, 409),
     ];
     queuedFetch([...oneRacedAttempt(), ...oneRacedAttempt(), ...oneRacedAttempt()]);
@@ -1758,7 +1758,7 @@ describe("appendToGitHub (WP-7 Ф204)", () => {
       ...installationTokenResponses(),
       liveContentResponse("line one"),
       ...installationTokenResponses(),
-      responseJson({ sha: OLD_SHA }),
+      responseJson({ sha: OLD_SHA, content: "", encoding: "base64" }),
       putResponse(),
     ]);
     await appendToGitHub(ENV_WITH_APP, ctx(), "DS-my-strategy", "notes/idea.md", "line two", "append entry", OLD_SHA, { operationId: "fresh-456" });
@@ -1775,7 +1775,7 @@ describe("appendToGitHub (WP-7 Ф204)", () => {
       ...installationTokenResponses(),
       liveContentResponse("line one"),
       ...installationTokenResponses(),
-      responseJson({ sha: OLD_SHA }),
+      responseJson({ sha: OLD_SHA, content: "", encoding: "base64" }),
       putResponse(),
     ]);
     const result = await appendToGitHub(ENV_WITH_APP, ctx(), "DS-my-strategy", "notes/idea.md", "line two", "append", OLD_SHA, { operationId: "op-x" });
@@ -1788,7 +1788,7 @@ describe("appendToGitHub (WP-7 Ф204)", () => {
       ...installationTokenResponses(),
       liveContentResponse("line one", OLD_SHA), // matches expected_sha — no stale-read refusal
       ...installationTokenResponses(),
-      responseJson({ sha: OLD_SHA }),
+      responseJson({ sha: OLD_SHA, content: "", encoding: "base64" }),
       responseJson({ message: "sha does not match" }, 409), // another writer landed between our GET and PUT
     ]);
     const result = await appendToGitHub(ENV_WITH_APP, ctx(), "DS-my-strategy", "notes/idea.md", "line two", "append", OLD_SHA);
@@ -1835,7 +1835,7 @@ describe("strReplaceInGitHub (WP-7 Ф204)", () => {
       ...installationTokenResponses(),
       liveContentResponse("line one\nold text\nline three"),
       ...installationTokenResponses(),
-      responseJson({ sha: OLD_SHA }),
+      responseJson({ sha: OLD_SHA, content: "", encoding: "base64" }),
       putResponse(),
     ]);
     const result = await strReplaceInGitHub(ENV_WITH_APP, ctx(), "DS-my-strategy", "notes/idea.md", "old text", "new text", "replace", OLD_SHA);
@@ -1892,7 +1892,7 @@ describe("strReplaceInGitHub (WP-7 Ф204)", () => {
       ...installationTokenResponses(),
       liveContentResponse("xaax"),
       ...installationTokenResponses(),
-      responseJson({ sha: OLD_SHA }),
+      responseJson({ sha: OLD_SHA, content: "", encoding: "base64" }),
       putResponse(),
     ]);
     const result = await strReplaceInGitHub(ENV_WITH_APP, ctx(), "DS-my-strategy", "notes/idea.md", "aa", "Y", "replace", OLD_SHA);
@@ -1937,12 +1937,12 @@ describe("strReplaceInGitHub (WP-7 Ф204)", () => {
       ...installationTokenResponses(),
       liveContentResponse("old text here", OLD_SHA),
       ...installationTokenResponses(),
-      responseJson({ sha: OLD_SHA }),
+      responseJson({ sha: OLD_SHA, content: "", encoding: "base64" }),
       responseJson({ message: "sha does not match" }, 409), // another writer landed between our GET and PUT
       ...installationTokenResponses(),
       liveContentResponse("old text here, now with more context", NEW_SHA), // their edit, but our match still unique
       ...installationTokenResponses(),
-      responseJson({ sha: NEW_SHA }),
+      responseJson({ sha: NEW_SHA, content: "", encoding: "base64" }),
       putResponse("c".repeat(40)),
     ]);
     const result = await strReplaceInGitHub(ENV_WITH_APP, ctx(), "DS-my-strategy", "notes/idea.md", "old text", "new text", "replace", OLD_SHA, { onConflict: "retry" });
@@ -1955,7 +1955,7 @@ describe("strReplaceInGitHub (WP-7 Ф204)", () => {
       ...installationTokenResponses(),
       liveContentResponse("old text here", OLD_SHA),
       ...installationTokenResponses(),
-      responseJson({ sha: OLD_SHA }),
+      responseJson({ sha: OLD_SHA, content: "", encoding: "base64" }),
       responseJson({ message: "sha does not match" }, 409),
       ...installationTokenResponses(),
       // Someone else's edit duplicated the matched text — retrying blindly here would risk
@@ -1972,7 +1972,7 @@ describe("strReplaceInGitHub (WP-7 Ф204)", () => {
       ...installationTokenResponses(),
       liveContentResponse("old text here", OLD_SHA),
       ...installationTokenResponses(),
-      responseJson({ sha: OLD_SHA }),
+      responseJson({ sha: OLD_SHA, content: "", encoding: "base64" }),
       responseJson({ message: "sha does not match" }, 409),
     ]);
     const result = await strReplaceInGitHub(ENV_WITH_APP, ctx(), "DS-my-strategy", "notes/idea.md", "old text", "new text", "replace", OLD_SHA);
@@ -2009,7 +2009,7 @@ describe("strReplaceInGitHub (WP-7 Ф204)", () => {
       ...installationTokenResponses(),
       liveContentResponse("a\nold\nb"),
       ...installationTokenResponses(),
-      responseJson({ sha: OLD_SHA }),
+      responseJson({ sha: OLD_SHA, content: "", encoding: "base64" }),
       putResponse(),
     ]);
     const result = await strReplaceInGitHub(ENV_WITH_APP, ctx(), "DS-my-strategy", "notes/idea.md", "old", "new", "replace", OLD_SHA);
@@ -2077,7 +2077,7 @@ describe("getInstallationToken call contract (WP-7 2026-08-31 pagination fix)", 
   it("deleteFromGitHub calls getInstallationToken with (env, userId, repo) — not owner", async () => {
     const getInstallationToken = vi.fn().mockResolvedValue("ghs_test_token");
     const request = vi.fn()
-      .mockResolvedValueOnce(responseJson({ sha: "a".repeat(40) })) // GET existing
+      .mockResolvedValueOnce(responseJson({ sha: "a".repeat(40), content: "", encoding: "base64" })) // GET existing
       .mockResolvedValueOnce(responseJson({})); // DELETE
     queryQueue.push([{ id: 17, index_generation: 3 }], [], [], []); // snapshot and fenced cleanup
     const result = await deleteFromGitHub(
@@ -2832,7 +2832,7 @@ describe("writeToGitHub — expected_sha validation and 422 mapping (WP-7 Ф96 r
 
   it("refuses a malformed expected_sha as invalid_expected_sha before any PUT", async () => {
     for (const bad of ["", "abc", "z".repeat(40)]) {
-      const calls = queuedFetch([...installationTokenResponses(), responseJson({ sha: CUR_SHA })]);
+      const calls = queuedFetch([...installationTokenResponses(), responseJson({ sha: CUR_SHA, content: "", encoding: "base64" })]);
       const result = await writeToGitHub(ENV_WITH_APP, ctx(), "DS-my-strategy", "notes/idea.md", "content", "update", {}, bad);
       expect(result.success).toBe(false);
       expect(result.reason, JSON.stringify(bad)).toBe("invalid_expected_sha");
@@ -2843,7 +2843,7 @@ describe("writeToGitHub — expected_sha validation and 422 mapping (WP-7 Ф96 r
   it("maps a 422 without sha in the message to github_validation_error, not version_mismatch", async () => {
     queuedFetch([
       ...installationTokenResponses(),
-      responseJson({ sha: CUR_SHA }),
+      responseJson({ sha: CUR_SHA, content: "", encoding: "base64" }),
       responseJson({ message: "path contains a malformed segment" }, 422),
     ]);
     const result = await writeToGitHub(ENV_WITH_APP, ctx(), "DS-my-strategy", "notes/idea.md", "content", "update", {}, CUR_SHA);
@@ -2854,7 +2854,7 @@ describe("writeToGitHub — expected_sha validation and 422 mapping (WP-7 Ф96 r
   it("still maps a 422 that names the sha to version_mismatch", async () => {
     queuedFetch([
       ...installationTokenResponses(),
-      responseJson({ sha: CUR_SHA }),
+      responseJson({ sha: CUR_SHA, content: "", encoding: "base64" }),
       responseJson({ message: '"sha" wasn\'t supplied' }, 422),
     ]);
     const result = await writeToGitHub(ENV_WITH_APP, ctx(), "DS-my-strategy", "notes/idea.md", "content", "update", {}, CUR_SHA);
@@ -2881,7 +2881,7 @@ describe("writeToGitHub — sha case and length edge cases (WP-7 Ф96 round-2)",
   it("accepts an uppercase expected_sha for a lowercase GitHub sha — same version, not a conflict", async () => {
     const calls = queuedFetch([
       ...installationTokenResponses(),
-      responseJson({ sha: CUR_SHA }),
+      responseJson({ sha: CUR_SHA, content: "", encoding: "base64" }),
       responseJson({ content: { sha: "b".repeat(40), html_url: "https://github.com/x" } }),
     ]);
     const result = await writeToGitHub(ENV_WITH_APP, ctx(), "DS-my-strategy", "notes/idea.md", "content", "update", {}, CUR_SHA.toUpperCase());
@@ -2891,7 +2891,7 @@ describe("writeToGitHub — sha case and length edge cases (WP-7 Ф96 round-2)",
 
   it("rejects sha lengths 41 and 63 as invalid_expected_sha", async () => {
     for (const bad of ["a".repeat(41), "a".repeat(63)]) {
-      queuedFetch([...installationTokenResponses(), responseJson({ sha: CUR_SHA })]);
+      queuedFetch([...installationTokenResponses(), responseJson({ sha: CUR_SHA, content: "", encoding: "base64" })]);
       const result = await writeToGitHub(ENV_WITH_APP, ctx(), "DS-my-strategy", "notes/idea.md", "content", "update", {}, bad);
       expect(result.reason, String(bad.length)).toBe("invalid_expected_sha");
       vi.unstubAllGlobals();
@@ -2931,7 +2931,7 @@ describe("writeToGitHub — enforced expected_sha on an existing path (WP-7 Ф99
   it("rejects overwrite of an existing file with sha_required before any PUT", async () => {
     const calls = queuedFetch([
       ...installationTokenResponses(),
-      responseJson({ sha: CUR }),
+      responseJson({ sha: CUR, content: "", encoding: "base64" }),
     ]);
     const result = await writeToGitHub(ENV_WITH_APP, ctx(), "DS-my-strategy", "notes/idea.md", "update", "update");
     expect(result.success).toBe(false);
@@ -2954,7 +2954,7 @@ describe("writeToGitHub — enforced expected_sha on an existing path (WP-7 Ф99
   it("update with a matching expected_sha succeeds", async () => {
     queuedFetch([
       ...installationTokenResponses(),
-      responseJson({ sha: CUR }),
+      responseJson({ sha: CUR, content: "", encoding: "base64" }),
       responseJson({ content: { sha: "b".repeat(40), html_url: "https://github.test/x" } }),
     ]);
     const result = await writeToGitHub(ENV_WITH_APP, ctx(), "DS-my-strategy", "notes/idea.md", "update", "update", {}, CUR);
@@ -3313,5 +3313,102 @@ describe("closed file is not given out on a direct read (WP-589 F31 slice 2, par
       .rejects.toBeInstanceOf(ClosedToPlatformError);
     expect(calls.some(call => call.url.includes("/contents/notes/private.md"))).toBe(true); // it did read
     expect(calls.some(call => call.method === "PUT")).toBe(false);
+  });
+});
+
+// WP-589 F31 slice 2, part 1a: a file closed to the platform is not changed or deleted either. The
+// read refuses since #170; this closes a blind replace with a sha taken from elsewhere (sha_required
+// used to return it) and deletion.
+describe("closed file is not changed or deleted (WP-589 F31 slice 2, part 1a)", () => {
+  const SHA = "c".repeat(40);
+  const encode = (text: string) => btoa(unescape(encodeURIComponent(text)));
+  const CLOSED = "---\nplatform: closed\n---\nСекретный текст\n";
+  const closedFile = () => responseJson({ sha: SHA, content: encode(CLOSED), encoding: "base64" });
+
+  it("refuses a replace over a closed file with the right sha, before any PUT", async () => {
+    const calls = queuedFetch([...installationTokenResponses(), closedFile()]);
+    const result = await writeToGitHub(ENV_WITH_APP, ctx(), "DS-my-strategy", "notes/private.md", "перезапись", "update", {}, SHA);
+    expect(result).toMatchObject({ success: false, reason: "closed_to_platform" });
+    expect(calls.some(call => call.method === "PUT")).toBe(false);
+  });
+
+  it("does not hand out the current sha of a closed file when no sha is given", async () => {
+    queuedFetch([...installationTokenResponses(), closedFile()]);
+    const result = await writeToGitHub(ENV_WITH_APP, ctx(), "DS-my-strategy", "notes/private.md", "перезапись", "update");
+    expect(result).toMatchObject({ success: false, reason: "closed_to_platform" });
+    expect(result.current_sha).toBeUndefined();
+  });
+
+  it("recognises a closed file over 1 MB through the blob of the same sha", async () => {
+    const calls = queuedFetch([
+      ...installationTokenResponses(),
+      responseJson({ sha: SHA, content: "", encoding: "none" }),
+      responseJson({ sha: SHA, content: encode(CLOSED), encoding: "base64" }),
+    ]);
+    const result = await writeToGitHub(ENV_WITH_APP, ctx(), "DS-my-strategy", "notes/big.md", "перезапись", "update", {}, SHA);
+    expect(result).toMatchObject({ success: false, reason: "closed_to_platform" });
+    expect(calls.some(call => call.url.endsWith(`/git/blobs/${SHA}`))).toBe(true);
+    expect(calls.some(call => call.method === "PUT")).toBe(false);
+  });
+
+  it("still writes an open file, including one that gets the flag now (the owner closing it)", async () => {
+    const calls = queuedFetch([
+      ...installationTokenResponses(),
+      responseJson({ sha: SHA, content: encode("# Открытая заметка\n"), encoding: "base64" }),
+      responseJson({ content: { sha: "d".repeat(40), html_url: "https://github.com/x" } }),
+    ]);
+    const result = await writeToGitHub(ENV_WITH_APP, ctx(), "DS-my-strategy", "notes/idea.md", CLOSED, "close it", {}, SHA);
+    expect(result.success).toBe(true);
+    expect(calls.filter(call => call.method === "PUT")).toHaveLength(1);
+  });
+
+  it("refuses to delete a closed file", async () => {
+    queryQueue.push([{ id: 17, index_generation: 3 }]);
+    const { request, dependencies } = githubDependencies([{ ok: true, json: async () => ({ sha: SHA, content: encode(CLOSED), encoding: "base64" }) }]);
+    const result = await deleteFromGitHub(ENV, ctx(), "DS-my-strategy", "notes/private.md", "delete", SHA, dependencies);
+    expect(result).toMatchObject({ success: false, reason: "closed_to_platform" });
+    expect(request).toHaveBeenCalledTimes(1); // the read only, no DELETE
+  });
+
+  it("neither writes nor deletes when GitHub's answer carries no content to check", async () => {
+    const calls = queuedFetch([...installationTokenResponses(), responseJson({ sha: SHA })]);
+    const written = await writeToGitHub(ENV_WITH_APP, ctx(), "DS-my-strategy", "notes/x.md", "y", "update", {}, SHA);
+    expect(written).toMatchObject({ success: false, reason: "existence_check_unavailable" });
+    expect(calls.some(call => call.method === "PUT")).toBe(false);
+    queryQueue.push([{ id: 17, index_generation: 3 }]);
+    const { request, dependencies } = githubDependencies([{ ok: true, json: async () => ({ sha: SHA }) }]);
+    const deleted = await deleteFromGitHub(ENV, ctx(), "DS-my-strategy", "notes/x.md", "delete", SHA, dependencies);
+    expect(deleted.success).toBe(false);
+    expect(request).toHaveBeenCalledTimes(1); // no DELETE
+  });
+
+  it("does not write when the blob of a large file answers with broken JSON", async () => {
+    const calls = queuedFetch([
+      ...installationTokenResponses(),
+      responseJson({ sha: SHA, content: "", encoding: "none" }),
+      new Response("not json", { status: 200 }),
+    ]);
+    const result = await writeToGitHub(ENV_WITH_APP, ctx(), "DS-my-strategy", "notes/big.md", "y", "update", {}, SHA);
+    expect(result).toMatchObject({ success: false, reason: "existence_check_unavailable" });
+    expect(calls.some(call => call.method === "PUT")).toBe(false);
+  });
+
+  it("still writes over an empty file", async () => {
+    const calls = queuedFetch([
+      ...installationTokenResponses(),
+      responseJson({ sha: SHA, content: "", encoding: "base64" }),
+      responseJson({ content: { sha: "d".repeat(40), html_url: "https://github.com/x" } }),
+    ]);
+    const result = await writeToGitHub(ENV_WITH_APP, ctx(), "DS-my-strategy", "notes/empty.md", "текст", "fill", {}, SHA);
+    expect(result.success).toBe(true);
+    expect(calls.filter(call => call.method === "PUT")).toHaveLength(1);
+  });
+
+  it("does not delete a file whose current version cannot be read", async () => {
+    queryQueue.push([{ id: 17, index_generation: 3 }]);
+    const { request, dependencies } = githubDependencies([{ ok: true, json: async () => ({ sha: SHA, content: "", encoding: "none" }) }, { ok: false }]);
+    const result = await deleteFromGitHub(ENV, ctx(), "DS-my-strategy", "notes/big.md", "delete", SHA, dependencies);
+    expect(result.success).toBe(false);
+    expect(request).toHaveBeenCalledTimes(2); // contents, then the blob; no DELETE
   });
 });

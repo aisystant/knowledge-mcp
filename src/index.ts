@@ -1994,7 +1994,7 @@ function sectionWindowOrError(id: string | number, content: string, title: strin
  * no less stable than matching `reason` itself. Falls back to "upstream": an unrecognized
  * failure here is a GitHub/DB dependency problem, not a caller mistake. */
 function gitOperationErrorCode(result: { reason?: string; error?: string }): ToolErrorCode {
-  if (result.reason === "invalid_expected_sha" || result.reason === "version_mismatch") return "validation";
+  if (result.reason === "invalid_expected_sha" || result.reason === "version_mismatch" || result.reason === "closed_to_platform") return "validation";
   if (result.reason === "github_write_denied") return "auth";
   const message = result.error ?? "";
   if (message.startsWith("Unknown source:") || message === "Invalid user context: missing userId" || message.startsWith("Repository path must")) return "validation";

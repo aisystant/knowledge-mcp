@@ -1,5 +1,5 @@
 import { ReadFailure, createReadTrace, embeddingsTraceHeaders, fetchReadResponse, readEmbeddingsFailure, readJson, withReadDeadline, type ReadTrace } from "../read-failure.js";
-import { assertOpenToPlatform } from "./platform-closed.js";
+import { assertOpenToPlatform, isClosedToPlatform } from "./platform-closed.js";
 import { normalizeSearchResultLimit } from "../search-limits.js";
 import { activeTeamBinding, issueTeamToken, repositoryToken, type TeamBinding, teamMarkdownFiles, teamRepositoryName, teamReposEnabled } from "./team-github.js";
 // Personal-corpus data layer for the private MCP mode (WP-410 срез-2b).
@@ -110,7 +110,8 @@ export interface PersonalWriteResult {
   error?: string;
   reason?: "post_scaffold_required" | "existence_check_unavailable" | "version_mismatch" | "invalid_expected_sha"
     | "github_write_denied"
-    | "sha_required" | "github_validation_error" | "fragment_not_found" | "fragment_ambiguous";
+    | "sha_required" | "github_validation_error" | "fragment_not_found" | "fragment_ambiguous"
+    | "closed_to_platform";
   next_action?: string;
   evidence?: ManagedPostEvidence;
   current_sha?: string | null;
@@ -499,7 +500,8 @@ export interface GitHubApiDependencies {
 }
 
 type GitHubFileExistence =
-  | { state: "exists"; sha: string }
+  /** closed: null — the current content could not be checked, so the file must not be treated as open. */
+  | { state: "exists"; sha: string; closed: boolean | null }
   | { state: "missing" }
   | { state: "unavailable" };
 
@@ -522,14 +524,76 @@ async function checkGitHubFileExistence(
   if (!response.ok) return { state: "unavailable" };
 
   try {
-    const existing = (await response.json()) as { sha?: unknown };
+    const existing = (await response.json()) as { sha?: unknown; content?: unknown; encoding?: unknown };
     if (typeof existing.sha !== "string" || !GIT_BLOB_SHA.test(existing.sha)) {
       return { state: "unavailable" };
     }
-    return { state: "exists", sha: existing.sha };
+    const closed = await existingFileClosedToPlatform(githubFetch, apiUrl, token, existing.sha, existing);
+    return { state: "exists", sha: existing.sha, closed };
   } catch {
     return { state: "unavailable" };
   }
+}
+
+/**
+ * Whether the current version of an existing file is closed to the platform (WP-589 F31 slice 2,
+ * part 1a): the Contents API answer already carries the content for files up to 1 MB; a larger
+ * file is read from the blob of the same sha (as personalGetDocumentLive does). null whenever the
+ * content cannot be checked (no content fields, unreadable blob): the caller then neither writes
+ * nor deletes, an unchecked file is not treated as open (Codex review 24.12).
+ */
+async function existingFileClosedToPlatform(
+  githubFetch: typeof globalThis.fetch,
+  contentsUrl: string,
+  token: string,
+  sha: string,
+  body: { content?: unknown; encoding?: unknown },
+): Promise<boolean | null> {
+  let encoded: string;
+  if (body.encoding === "base64" && typeof body.content === "string") {
+    encoded = body.content;
+  } else if (body.encoding === "none" && body.content === "") {
+    const blobUrl = `${contentsUrl.split("/contents/")[0]}/git/blobs/${sha}`;
+    let blobResponse: Response;
+    try {
+      blobResponse = await githubFetch(blobUrl, {
+        redirect: "manual",
+        headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "aisystant-knowledge" },
+      });
+    } catch {
+      return null;
+    }
+    if (!blobResponse.ok) return null;
+    let blob: { content?: unknown; encoding?: unknown };
+    try {
+      blob = (await blobResponse.json()) as { content?: unknown; encoding?: unknown };
+    } catch {
+      return null;
+    }
+    if (blob.encoding !== "base64" || typeof blob.content !== "string") return null;
+    encoded = blob.content;
+  } else {
+    return null;
+  }
+  if (encoded === "") return false; // an empty file has no header
+  let raw: string;
+  try {
+    raw = atob(encoded.replace(/\n/g, ""));
+  } catch {
+    return null;
+  }
+  try {
+    return isClosedToPlatform(decodeURIComponent(escape(raw)));
+  } catch {
+    // Not UTF-8 text (an image, an archive): the header check needs only its ASCII lines.
+    return isClosedToPlatform(raw);
+  }
+}
+
+const CLOSED_TO_PLATFORM_WRITE_MESSAGE = "Файл закрыт владельцем для платформы (platform: closed в шапке): платформа его не меняет и не удаляет. Изменить файл или снять пометку владелец может прямо в GitHub.";
+
+function closedToPlatformWrite(): PersonalWriteResult {
+  return { success: false, reason: "closed_to_platform", error: CLOSED_TO_PLATFORM_WRITE_MESSAGE };
 }
 
 function postScaffoldRequired(evidence: ManagedPostEvidence): PersonalWriteResult {
@@ -600,6 +664,10 @@ export async function writeToGitHub(
   // F-WriteToGitHubParity, superseding the 03.09 policy A pin below).
   if (existence.state === "unavailable" && postEvidence) return existenceCheckUnavailable();
   if (existence.state === "missing" && postEvidence) return postScaffoldRequired(postEvidence);
+  // Before any sha check: a closed file is not changed, and its current sha is not handed out
+  // (sha_required would return it, and with it a blind replace).
+  if (existence.state === "exists" && existence.closed === true) return closedToPlatformWrite();
+  if (existence.state === "exists" && existence.closed === null) return existenceCheckUnavailable();
   const existingSha = existence.state === "exists" ? existence.sha : undefined;
 
   // Optimistic concurrency (WP-7 Ф96 — ported from personal-knowledge-mcp/
@@ -1495,7 +1563,17 @@ export async function deleteFromGitHub(
   if (!getResp.ok) {
     return { success: false, error: `File not found: ${path} in ${source}` };
   }
-  const existing = (await getResp.json()) as { sha: string };
+  const existing = (await getResp.json()) as { sha?: unknown; content?: unknown; encoding?: unknown };
+  if (typeof existing.sha !== "string" || !GIT_BLOB_SHA.test(existing.sha)) {
+    return { success: false, error: "GitHub вернул неполный ответ о файле. Файл в GitHub не удалён; повторите позже." };
+  }
+  const closed = await existingFileClosedToPlatform(githubFetch, apiUrl, token, existing.sha, existing);
+  if (closed !== false) {
+    // A closed file is not deleted; one whose content could not be checked is not deleted blind either.
+    return closed === true
+      ? { success: false, reason: "closed_to_platform", error: CLOSED_TO_PLATFORM_WRITE_MESSAGE }
+      : { success: false, error: "Не удалось проверить содержимое текущей версии файла (закрыт ли он для платформы). Файл в GitHub не удалён; повторите позже." };
+  }
   if (existing.sha.toLowerCase() !== expectedSha.toLowerCase()) {
     return { success: false, reason: "version_mismatch", error: "Файл изменился после чтения. Прочитай актуальную версию и подтверди удаление заново." };
   }
