@@ -712,7 +712,9 @@ export async function reindexConceptsForFiles(
           VALUES (${c.code}, ${c.name}, ${c.name_ru ?? null}, ${c.name_en ?? null}, ${authoritative ? "manual" : null}, ${c.approved_term_status ?? "ok"}, ${c.definition}, ${c.level}, ${c.node_type}, ${c.domain}, ${c.source_doc}, ${c.source_repo}, ${vectorToSql(emb)}::vector, NULL)
           ON CONFLICT (code) DO UPDATE SET
             name = EXCLUDED.name,
-            name_ru = COALESCE(EXCLUDED.name_ru, ${sql.unsafe(ct)}.name_ru),
+            -- The card is the only source of name_ru: a value it no longer states must not survive
+            -- (WP-596 F16: names copied by an old backfill outlived card renames).
+            name_ru = EXCLUDED.name_ru,
             name_en = CASE WHEN ${authoritative}::boolean THEN EXCLUDED.name_en
                            ELSE COALESCE(EXCLUDED.name_en, ${sql.unsafe(ct)}.name_en) END,
             name_en_source = CASE WHEN ${authoritative}::boolean THEN EXCLUDED.name_en_source
