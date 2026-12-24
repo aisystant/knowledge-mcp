@@ -216,14 +216,17 @@ export function buildIndexStatusSuccessQuery(
   userId: string,
   filename: string,
   contentHash: string,
+  /** Screen kinds found in the indexed file (email, phone, ...; migration 042), shown to the owner. */
+  screenFindings: readonly string[] = [],
 ) {
+  const findings = [...screenFindings];
   return sql`
     INSERT INTO ${sql.unsafe(statusTable)}
-      (user_id, source, filename, status, indexed_at, last_index_error, content_hash, updated_at)
-    VALUES (${userId}, ${source}, ${filename}, 'indexed', NOW(), NULL, ${contentHash}, NOW())
+      (user_id, source, filename, status, indexed_at, last_index_error, content_hash, screen_findings, updated_at)
+    VALUES (${userId}, ${source}, ${filename}, 'indexed', NOW(), NULL, ${contentHash}, ${findings}::text[], NOW())
     ON CONFLICT (user_id, source, filename) DO UPDATE SET
       status = 'indexed', indexed_at = NOW(), last_index_error = NULL,
-      content_hash = ${contentHash}, updated_at = NOW()
+      content_hash = ${contentHash}, screen_findings = ${findings}::text[], updated_at = NOW()
   `;
 }
 
@@ -249,6 +252,31 @@ export function buildIndexStatusErrorQuery(
     VALUES (${userId}, ${source}, ${filename}, 'error', ${truncated}, NOW())
     ON CONFLICT (user_id, source, filename) DO UPDATE SET
       status = 'error', last_index_error = ${truncated}, updated_at = NOW()
+  `;
+}
+
+/** Un-awaited upsert marking a file kept out of the index by the secret screen (DP.ARCH.015 §3.4,
+ * migration 042). A policy decision, not a failure: status 'kept_out', so nothing that reads
+ * 'error' as "broken, try again" picks it up. `reason` and `secretKinds` carry kinds only, never
+ * the matched text. Chunk deletion is the caller's (pair with `buildDeleteDocumentQuery`). */
+export function buildIndexStatusKeptOutQuery(
+  sql: PersonalSql,
+  statusTable: string,
+  source: string,
+  userId: string,
+  filename: string,
+  reason: string,
+  secretKinds: readonly string[],
+) {
+  const truncated = reason.slice(0, MAX_STORED_ERROR_LENGTH);
+  const findings = [...secretKinds];
+  return sql`
+    INSERT INTO ${sql.unsafe(statusTable)}
+      (user_id, source, filename, status, indexed_at, last_index_error, content_hash, screen_findings, updated_at)
+    VALUES (${userId}, ${source}, ${filename}, 'kept_out', NULL, ${truncated}, NULL, ${findings}::text[], NOW())
+    ON CONFLICT (user_id, source, filename) DO UPDATE SET
+      status = 'kept_out', indexed_at = NULL, last_index_error = ${truncated}, content_hash = NULL,
+      screen_findings = ${findings}::text[], updated_at = NOW()
   `;
 }
 

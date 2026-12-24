@@ -14,6 +14,7 @@
 
 import { getKnowledgeSchema, KNOWLEDGE_TABLES } from "../utils/db.js";
 import { isClosedToPlatform } from "./platform-closed.js";
+import { keptOutReason, screenForIndex } from "./index-screen.js";
 import {
   resolveUserContext,
   personalDb,
@@ -25,6 +26,7 @@ import {
   buildIndexStatusSuccessQuery,
   buildDeleteIndexStatusQuery,
   buildIndexStatusErrorQuery,
+  buildIndexStatusKeptOutQuery,
   type PersonalEnv,
   type UserContext,
 } from "./personal.js";
@@ -531,6 +533,18 @@ export async function personalReindexFiles(
         continue;
       }
 
+      // Screened at every run, before the hash skip below, so a file indexed before this check (or
+      // before a secret was added to it) leaves the index on the next rebuild (DP.ARCH.015 §3.4).
+      const screen = screenForIndex(content);
+      if (screen.secrets.length > 0) {
+        await sql.transaction(fenced(() => [
+          buildDeleteDocumentQuery(sql, documentsTable, req.source, userId, normalizedPath),
+          buildIndexStatusKeptOutQuery(sql, statusTable, req.source, userId, normalizedPath, keptOutReason(screen.secrets), screen.secrets),
+        ]));
+        result.skipped++;
+        continue;
+      }
+
       // A blank file has nothing to embed (the embeddings service rejects an empty input and the whole
       // job used to fail). Drop any previously indexed chunks and record the file as indexed-empty.
       if (content.trim() === "") {
@@ -562,7 +576,7 @@ export async function personalReindexFiles(
         // this file's status permanently unset even though it IS searchable
         // (WP-7 Ф97.2, round 1 consensus point 3).
         await sql.transaction(fenced(() => [
-          buildIndexStatusSuccessQuery(sql, statusTable, req.source, userId, normalizedPath, hash),
+          buildIndexStatusSuccessQuery(sql, statusTable, req.source, userId, normalizedPath, hash, screen.notices),
         ]));
         continue;
       }
@@ -586,7 +600,7 @@ export async function personalReindexFiles(
             ${`[${embeddings[i].join(",")}]`}::vector, to_tsvector('simple', ${c}), ${userId}, ${i + 1}, 2
           )
         `),
-        buildIndexStatusSuccessQuery(sql, statusTable, req.source, userId, normalizedPath, hash),
+        buildIndexStatusSuccessQuery(sql, statusTable, req.source, userId, normalizedPath, hash, screen.notices),
       ])));
 
       result.processed++;
@@ -1122,6 +1136,44 @@ export interface ReindexStatusResult {
   errors: string[];
   started_at: string;
   finished_at: string | null;
+  /** What the secret and sensitivity screen shows for the source now, after every run so far — not a
+   * snapshot of this job (DP.ARCH.015 §3.4, migration 042). */
+  source_screening: ReindexScreening;
+}
+
+/** Shown to the owner: files kept out for a suspected secret, and files indexed with other findings. */
+export interface ReindexScreening {
+  /** Files with a suspected secret, kept out of the index; kinds only, never the matched text. */
+  kept_out: Array<{ path: string; kinds: string[] }>;
+  kept_out_total: number;
+  /** Indexed files per finding kind (email, phone, high-entropy-string). */
+  notices: Record<string, number>;
+}
+
+const KEPT_OUT_LIST_LIMIT = 50;
+
+async function sourceScreening(sql: ReturnType<typeof personalDb>, statusTable: string, userId: string, source: string): Promise<ReindexScreening> {
+  const [keptOut, keptOutTotal, notices] = await Promise.all([
+    sql`
+      SELECT filename, screen_findings FROM ${sql.unsafe(statusTable)}
+      WHERE user_id = ${userId} AND source = ${source} AND status = 'kept_out'
+      ORDER BY filename LIMIT ${KEPT_OUT_LIST_LIMIT}
+    `,
+    sql`
+      SELECT COUNT(*)::int AS n FROM ${sql.unsafe(statusTable)}
+      WHERE user_id = ${userId} AND source = ${source} AND status = 'kept_out'
+    `,
+    sql`
+      SELECT kind, COUNT(*)::int AS n FROM ${sql.unsafe(statusTable)}, unnest(screen_findings) AS kind
+      WHERE user_id = ${userId} AND source = ${source} AND status = 'indexed' AND kind NOT LIKE 'secret:%'
+      GROUP BY kind ORDER BY kind
+    `,
+  ]);
+  return {
+    kept_out: keptOut.map((row: Record<string, unknown>) => ({ path: row.filename as string, kinds: (row.screen_findings as string[]).map(k => k.replace(/^secret:/, "")) })),
+    kept_out_total: Number(keptOutTotal[0]?.n ?? 0),
+    notices: Object.fromEntries(notices.map((row: Record<string, unknown>) => [row.kind as string, Number(row.n)])),
+  };
 }
 
 export async function getReindexJobStatus(env: ReindexEnv, userId: string, jobId: string): Promise<ReindexStatusResult | null> {
@@ -1136,6 +1188,7 @@ export async function getReindexJobStatus(env: ReindexEnv, userId: string, jobId
   `;
   if (rows.length === 0) return null;
   const r = rows[0];
+  const sourceScreeningNow = await sourceScreening(sql, KNOWLEDGE_TABLES.file_index_status(schema), userId, r.source as string);
   return {
     job_id: r.id as string,
     source: r.source as string,
@@ -1149,6 +1202,7 @@ export async function getReindexJobStatus(env: ReindexEnv, userId: string, jobId
     errors: ((r.errors as unknown[]) || []).map((e) => (typeof e === "string" ? withoutDependencyTag(e) : e)) as string[],
     started_at: (r.started_at as Date).toISOString(),
     finished_at: r.finished_at ? (r.finished_at as Date).toISOString() : null,
+    source_screening: sourceScreeningNow,
   };
 }
 

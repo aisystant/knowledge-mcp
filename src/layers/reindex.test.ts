@@ -342,6 +342,52 @@ describe("personalReindexFiles", () => {
     globalThis.fetch = originalFetch;
   });
 
+  // DP.ARCH.015 §3.4, WP-589 F31 slice 2, part 2 (pilot 24.12, variant A).
+  it("keeps a file with a suspected secret out of the index: no embedding, old chunks deleted, reason stored without the value", async () => {
+    const path = "notes/deploy.md";
+    queryQueue.push([sourceRow()]); // resolveUserContext
+    queryQueue.push([{ index_generation: 3 }]); // generation pre-check
+    const secret = "post" + "gres://demo:" + "not-a-real-pass" + "@db.example.invalid/x";
+    const originalFetch = globalThis.fetch;
+    const fetchMock = vi.fn().mockResolvedValueOnce({ ok: true, text: async () => `# Выкладка\nбаза: ${secret}\n` });
+    globalThis.fetch = fetchMock;
+    const result = await personalReindexFiles(ENV, {
+      job_id: "job-test", generation: 3, source: "DS-my-strategy", files: [{ path, action: "modified" }], user_id: USER_ID,
+    });
+    expect(result).toMatchObject({ errors: [], skipped: 1, processed: 0 });
+    expect(fetchMock).toHaveBeenCalledTimes(1); // GitHub only, no embeddings request
+    const [, ...docValues] = latestSqlCallContainingForTable("DELETE", "knowledge.documents") as [TemplateStringsArray, ...unknown[]];
+    expect(docValues).toContain(path);
+    const [statusText, ...statusValues] = latestSqlCallContainingForTable("INSERT", "knowledge.file_index_status") as [TemplateStringsArray, ...unknown[]];
+    expect(statusText.join(" ")).toContain("'kept_out'"); // a policy decision, not 'error'
+    expect(statusText.join(" ")).not.toContain("'error'");
+    expect(statusValues).toContain(path);
+    expect(statusValues.some(v => typeof v === "string" && v.startsWith("kept out of the index: suspected secret (database-url, url-credentials)"))).toBe(true);
+    expect(statusValues).toContainEqual(["secret:database-url", "secret:url-credentials"]);
+    expect(JSON.stringify(sqlCalls)).not.toContain("not-a-real-pass");
+    // Screened before the hash check: an unchanged file indexed earlier leaves the index too.
+    expect(sqlCalls.some(([template]) => (template as TemplateStringsArray).join(" ").includes("protocol_version FROM"))).toBe(false);
+    globalThis.fetch = originalFetch;
+  });
+
+  it("still indexes a file with an e-mail address and stores the finding for the owner", async () => {
+    const path = "notes/contacts.md";
+    queryQueue.push([sourceRow()]); // resolveUserContext
+    queryQueue.push([{ index_generation: 3 }]); // generation pre-check
+    queryQueue.push([{ hash: await contentHash("Пишите: someone@example.com\n"), protocol_version: 2 }]); // unchanged, on v2
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn().mockResolvedValueOnce({ ok: true, text: async () => "Пишите: someone@example.com\n" });
+    const result = await personalReindexFiles(ENV, {
+      job_id: "job-test", generation: 3, source: "DS-my-strategy", files: [{ path, action: "modified" }], user_id: USER_ID,
+    });
+    expect(result.errors).toEqual([]);
+    const [, ...statusValues] = latestSqlCallContainingForTable("INSERT", "knowledge.file_index_status") as [TemplateStringsArray, ...unknown[]];
+    expect(statusValues).toContain(path);
+    expect(statusValues).toContainEqual(["email"]);
+    expect(sqlCalls.some(([template]) => (template as TemplateStringsArray).join(" ").includes("DELETE FROM knowledge.documents"))).toBe(false);
+    globalThis.fetch = originalFetch;
+  });
+
   it.each(["vault", "vault/"])("reads an exact encoded URL with pathPrefix %s", async pathPrefix => {
     const hash = await contentHash("unchanged content");
     const path = "docs/cafe\u0301_%#? file.md";
@@ -468,6 +514,22 @@ describe("getReindexJobStatus", () => {
     }]);
     const status = await getReindexJobStatus(ENV, USER_ID, "job-1");
     expect(status).toMatchObject({ job_id: "job-1", status: "running", processed: 3, total: 4, finished_at: null });
+  });
+
+  it("shows the owner the files kept out for a secret and the counts of other findings (WP-589 F31)", async () => {
+    queryQueue.push([{
+      id: "job-1", source: "DS-my-strategy", status: "succeeded", processed: 3, skipped: 1, deleted: 0, total: 4,
+      errors: [], started_at: new Date("2026-12-24T10:00:00Z"), finished_at: new Date("2026-12-24T10:01:00Z"),
+    }]);
+    queryQueue.push([{ filename: "notes/deploy.md", screen_findings: ["secret:database-url", "secret:private-key"] }]);
+    queryQueue.push([{ n: 1 }]);
+    queryQueue.push([{ kind: "email", n: 4 }, { kind: "high-entropy-string", n: 9 }]);
+    const status = await getReindexJobStatus(ENV, USER_ID, "job-1");
+    expect(status?.source_screening).toEqual({
+      kept_out: [{ path: "notes/deploy.md", kinds: ["database-url", "private-key"] }],
+      kept_out_total: 1,
+      notices: { email: 4, "high-entropy-string": 9 },
+    });
   });
 });
 
