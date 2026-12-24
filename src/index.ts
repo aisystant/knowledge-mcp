@@ -579,6 +579,9 @@ const RERANK_LLM_WEIGHT = 0.7;
 
 // GitHub URL mapping: source name → base URL + path prefix.
 // Enables clickable source links in search results.
+// Platform-owned repositories only (packs, templates, docs). A repository a person connects goes
+// through src/layers/reindex.ts, where the secret screen of DP.ARCH.015 §3.4 runs (WP-589 F31);
+// reindexFiles below has no such screen, so never add a person's repository to this list.
 const SOURCE_GITHUB_BASE: Record<string, { base: string; pathPrefix: string }> = {
   "PACK-digital-platform": { base: "https://github.com/MimEcoSys/PACK-digital-platform/blob/main", pathPrefix: "pack/" },
   // English edition, generated from MimEcoSys/PACK-personal (WP-581, owner decision 2026-12-20).

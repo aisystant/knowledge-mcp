@@ -228,3 +228,16 @@ export function screenIntake(text: string): IntakeScreenResult {
   }
   return findings.length ? { verdict: "quarantine", findings, truncated } : { verdict: "allowed", findings: [] };
 }
+
+/**
+ * Kinds found anywhere in a whole document, line by line, without the size cap of a window write
+ * (a repository file is checked when it is indexed, WP-589 F31 slice 2, part 2). Kinds only: matched
+ * values are never returned. Every quantifier is bounded, so long lines stay linear.
+ */
+export function screenDocumentKinds(text: string): string[] {
+  const kinds = new Set<string>();
+  for (const line of text.replace(/\r\n?/g, "\n").split("\n")) {
+    for (const kind of lineFindings(line)) kinds.add(kind);
+  }
+  return [...kinds].sort();
+}
