@@ -157,7 +157,23 @@ function vectorToSql(vec: number[]): string {
 
 // --- YAML frontmatter parser (from ingest-concepts.ts) ---
 
-function parseFrontmatter(content: string): { meta: Record<string, any>; body: string } {
+/**
+ * Drop a trailing YAML comment: a "#" preceded by whitespace, outside a leading quoted string.
+ * Without this the comment became part of the value (WP-596 F16: a Russian note stored as name_en).
+ */
+export function stripTrailingComment(value: string): string {
+  const quote = value.startsWith('"') || value.startsWith("'") ? value[0] : null;
+  let from = 0;
+  if (quote) {
+    const end = value.indexOf(quote, 1);
+    if (end < 0) return value;
+    from = end + 1;
+  }
+  const comment = /\s#/.exec(value.slice(from));
+  return comment ? value.slice(0, from + comment.index).trimEnd() : value;
+}
+
+export function parseFrontmatter(content: string): { meta: Record<string, any>; body: string } {
   const match = content.match(/^---\n([\s\S]*?)\n---\n?([\s\S]*)$/);
   if (!match) return { meta: {}, body: content };
 
@@ -177,7 +193,7 @@ function parseFrontmatter(content: string): { meta: Record<string, any>; body: s
       currentSubKey = "";
       inNestedObject = false;
       inArray = false;
-      const val = kvMatch[2].trim();
+      const val = stripTrailingComment(kvMatch[2].trim());
       if (val === "" || val === ">") {
         meta[currentKey] = {};
         inNestedObject = true;
@@ -194,7 +210,7 @@ function parseFrontmatter(content: string): { meta: Record<string, any>; body: s
       }
     } else if (nestedKvMatch && inNestedObject && currentKey) {
       currentSubKey = nestedKvMatch[2];
-      const val = nestedKvMatch[3].trim();
+      const val = stripTrailingComment(nestedKvMatch[3].trim());
       if (typeof meta[currentKey] !== "object" || Array.isArray(meta[currentKey])) {
         meta[currentKey] = {};
       }
@@ -210,7 +226,7 @@ function parseFrontmatter(content: string): { meta: Record<string, any>; body: s
         meta[currentKey][currentSubKey] = val.replace(/^['"]|['"]$/g, "");
       }
     } else if (line.match(/^\s+-\s+/)) {
-      const item = line.replace(/^\s+-\s+/, "").trim();
+      const item = stripTrailingComment(line.replace(/^\s+-\s+/, "").trim());
       if (inNestedObject && currentSubKey) {
         if (!Array.isArray(meta[currentKey][currentSubKey])) {
           meta[currentKey][currentSubKey] = [];
