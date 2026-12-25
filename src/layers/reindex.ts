@@ -727,6 +727,64 @@ interface GitHubTreeEntry {
   url?: string;
 }
 
+type ReadTree = (sha: string, recursive: boolean) => Promise<{ tree: GitHubTreeEntry[]; truncated: boolean }>;
+
+/** Tree requests one listing may make when a repository is too large for one answer. */
+export const MAX_TREE_REQUESTS = 500;
+const TREE_LISTING_CONCURRENCY = 6;
+
+/**
+ * Every entry of a repository tree, with paths from the repository root. GitHub cuts a recursive
+ * answer off at 100 000 entries or 7 MB (`truncated: true`); then that tree is read one level
+ * down and each subtree is listed the same way (WP-589 F31: MC-sessions, about 30 000 notes,
+ * could not be rebuilt at all). The walk goes level by level, so at most
+ * TREE_LISTING_CONCURRENCY requests run at once over the whole listing, and the first failure
+ * stops every branch. A single directory too large for one answer fails the listing, as does
+ * running out of the request budget: a partial list would publish a partial index.
+ */
+export async function listTreeEntries(
+  readTree: ReadTree, rootSha: string, budget: { requestsLeft: number },
+): Promise<GitHubTreeEntry[]> {
+  const entries: GitHubTreeEntry[] = [];
+  let stopped = false;
+  const read = (sha: string, recursive: boolean) => {
+    if (stopped) throw new Error("Cannot enumerate repository: listing stopped after an earlier failure");
+    if (budget.requestsLeft <= 0) {
+      throw new Error(`Cannot enumerate repository: GitHub tree needs more than ${MAX_TREE_REQUESTS} requests to list completely`);
+    }
+    budget.requestsLeft--;
+    return readTree(sha, recursive);
+  };
+  const withPrefix = (tree: GitHubTreeEntry[], prefix: string) => tree.map(entry => ({ ...entry, path: prefix + entry.path }));
+
+  let frontier = [{ sha: rootSha, prefix: "" }];
+  while (frontier.length > 0) {
+    const next: { sha: string; prefix: string }[] = [];
+    await mapWithConcurrency(frontier, TREE_LISTING_CONCURRENCY, async ({ sha, prefix }) => {
+      try {
+        const whole = await read(sha, true);
+        if (!whole.truncated) {
+          entries.push(...withPrefix(whole.tree, prefix));
+          return;
+        }
+        const level = await read(sha, false);
+        if (level.truncated) {
+          throw new Error(`Cannot enumerate repository: GitHub directory "${prefix || "/"}" is too large to list completely`);
+        }
+        entries.push(...withPrefix(level.tree, prefix));
+        for (const entry of level.tree) {
+          if (entry.type === "tree") next.push({ sha: entry.sha, prefix: `${prefix}${entry.path}/` });
+        }
+      } catch (err) {
+        stopped = true;
+        throw err;
+      }
+    });
+    frontier = next;
+  }
+  return entries;
+}
+
 /** Restrict a recursive Git tree to the configured directory segment, then relativize it. */
 export function relativeMarkdownPathsFromTree(
   tree: GitHubTreeEntry[],
@@ -813,18 +871,18 @@ async function listMdFilesViaTrees(env: ReindexEnv, ctx: UserContext, source: st
   const commitSha = branchJson.commit?.sha;
   if (typeof commitSha !== "string" || !commitSha) throw new Error("Cannot enumerate repository: missing branch commit");
 
-  const treeResp = await fetch(`https://api.github.com/repos/${userSource.githubOwner}/${userSource.githubRepo}/git/trees/${encodeURIComponent(commitSha)}?recursive=1`, {
-    redirect: "manual",
-    headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "aisystant-knowledge" },
-  });
-  if (!treeResp.ok) throw await enumerationFailure("tree", treeResp);
-  const treeJson = (await treeResp.json()) as { tree?: GitHubTreeEntry[]; truncated?: boolean };
-  if (!Array.isArray(treeJson.tree)) throw new Error("Cannot enumerate repository: missing or invalid GitHub tree");
-
-  if (treeJson.truncated) {
-    throw new Error("Cannot enumerate repository: GitHub tree is truncated; complete indexing cannot be guaranteed");
-  }
-  return relativeMarkdownPathsFromTree(treeJson.tree, normalizedPrefix);
+  const readTree: ReadTree = async (sha, recursive) => {
+    const treeResp = await fetch(`https://api.github.com/repos/${userSource.githubOwner}/${userSource.githubRepo}/git/trees/${encodeURIComponent(sha)}${recursive ? "?recursive=1" : ""}`, {
+      redirect: "manual",
+      headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "aisystant-knowledge" },
+    });
+    if (!treeResp.ok) throw await enumerationFailure("tree", treeResp);
+    const treeJson = (await treeResp.json()) as { tree?: GitHubTreeEntry[]; truncated?: boolean };
+    if (!Array.isArray(treeJson.tree)) throw new Error("Cannot enumerate repository: missing or invalid GitHub tree");
+    return { tree: treeJson.tree, truncated: treeJson.truncated === true };
+  };
+  const entries = await listTreeEntries(readTree, commitSha, { requestsLeft: MAX_TREE_REQUESTS });
+  return relativeMarkdownPathsFromTree(entries, normalizedPrefix);
   } finally {
     await lease.release();
   }

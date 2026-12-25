@@ -660,7 +660,7 @@ describe("reindex enumeration failures", () => {
     { name: "tree 429", responses: [repository, branch, 429] },
     { name: "missing tree", responses: [repository, branch, {}] },
     { name: "malformed tree", responses: [repository, branch, { tree: {} }] },
-    { name: "truncated tree", responses: [repository, branch, { tree: [entry], truncated: true }] },
+    { name: "truncated tree whose top directory alone is too large", responses: [repository, branch, { tree: [entry], truncated: true }, { tree: [entry], truncated: true }] },
   ])("fails $name without publishing an empty or partial successful index", async ({ responses }) => {
     queryQueue.push([], [], [{ id: "job-enumeration", generation: 3 }], [sourceRow()]);
     const fetchMock = vi.fn();
