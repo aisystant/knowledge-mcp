@@ -50,6 +50,26 @@ interface ConceptNode {
    * unapproved row is not publishable even for a moment).
    */
   approved_term_status?: "ok" | "pending";
+  /** Lifecycle status in the graph; absent means "active". Only a pack card states anything else. */
+  status?: GraphStatus;
+}
+
+type GraphStatus = "active" | "deprecated" | "superseded";
+
+/** Bump when graphStatusFromCard changes: cards with a non-active status are then reprocessed. */
+const CARD_STATUS_FORMAT_VERSION = "card-status/1";
+
+/**
+ * Graph status from the card's `status` field. Only an explicit end of life changes it: a card that
+ * was moved elsewhere or deprecated leaves the active graph, a replaced one is marked superseded.
+ * Everything else, including `draft` (most of the cards), stays active, so the glossary and search
+ * keep what they showed before (WP-596 F16: a moved card used to stay active forever).
+ */
+export function graphStatusFromCard(raw: unknown): GraphStatus {
+  const value = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (value === "moved" || value === "deprecated") return "deprecated";
+  if (value === "superseded") return "superseded";
+  return "active";
 }
 
 interface ConceptEdge {
@@ -304,7 +324,7 @@ async function contentHash(content: string): Promise<string> {
     .join("");
 }
 
-function extractPackFile(sourceRepo: string, filePath: string, content: string): ExtractedFile {
+export function extractPackFile(sourceRepo: string, filePath: string, content: string): ExtractedFile {
   const { meta, body } = parseFrontmatter(content);
   const concepts: ConceptNode[] = [];
   const edges: ConceptEdge[] = [];
@@ -359,6 +379,7 @@ function extractPackFile(sourceRepo: string, filePath: string, content: string):
       domain,
       source_doc: filePath,
       source_repo: sourceRepo,
+      status: graphStatusFromCard(meta.status),
     });
   }
 
@@ -628,11 +649,13 @@ export async function reindexConceptsForFiles(
         continue;
       }
 
-      // Content-hash skip. The format version joins the hash of files with an approved-terms
-      // table, so a parser change reprocesses them even when the file itself did not change.
-      const hash = await contentHash(
-        hasApprovedTermsSection(content) ? `${content}\n${APPROVED_TERMS_FORMAT_VERSION}` : content
-      );
+      // Content-hash skip. A format version joins the hash of files whose result depends on a
+      // newer parser rule (an approved-terms table, an end-of-life card status), so a parser change
+      // reprocesses them even when the file itself did not change.
+      const formatVersions: string[] = [];
+      if (hasApprovedTermsSection(content)) formatVersions.push(APPROVED_TERMS_FORMAT_VERSION);
+      if (graphStatusFromCard(parseFrontmatter(content).meta.status) !== "active") formatVersions.push(CARD_STATUS_FORMAT_VERSION);
+      const hash = await contentHash([content, ...formatVersions].join("\n"));
       const existing = await sql`
         SELECT content_hash FROM ${sql.unsafe(ct)}
         WHERE source_repo = ${source} AND source_doc = ${file.path}
@@ -708,8 +731,8 @@ export async function reindexConceptsForFiles(
         const emb = embeddings[i];
         const authoritative = c.approved_term_status !== undefined;
         await sql`
-          INSERT INTO ${sql.unsafe(ct)} (code, name, name_ru, name_en, name_en_source, name_en_status, definition, level, node_type, domain, source_doc, source_repo, embedding, content_hash)
-          VALUES (${c.code}, ${c.name}, ${c.name_ru ?? null}, ${c.name_en ?? null}, ${authoritative ? "manual" : null}, ${c.approved_term_status ?? "ok"}, ${c.definition}, ${c.level}, ${c.node_type}, ${c.domain}, ${c.source_doc}, ${c.source_repo}, ${vectorToSql(emb)}::vector, NULL)
+          INSERT INTO ${sql.unsafe(ct)} (code, name, name_ru, name_en, name_en_source, name_en_status, definition, level, node_type, domain, source_doc, source_repo, status, embedding, content_hash)
+          VALUES (${c.code}, ${c.name}, ${c.name_ru ?? null}, ${c.name_en ?? null}, ${authoritative ? "manual" : null}, ${c.approved_term_status ?? "ok"}, ${c.definition}, ${c.level}, ${c.node_type}, ${c.domain}, ${c.source_doc}, ${c.source_repo}, ${c.status ?? "active"}, ${vectorToSql(emb)}::vector, NULL)
           ON CONFLICT (code) DO UPDATE SET
             name = EXCLUDED.name,
             -- The card is the only source of name_ru: a value it no longer states must not survive
@@ -727,6 +750,8 @@ export async function reindexConceptsForFiles(
             domain = EXCLUDED.domain,
             source_doc = EXCLUDED.source_doc,
             source_repo = EXCLUDED.source_repo,
+            -- The card is the only source of the status too: a card that is active again reactivates.
+            status = EXCLUDED.status,
             embedding = EXCLUDED.embedding,
             content_hash = NULL,
             updated_at = NOW()
