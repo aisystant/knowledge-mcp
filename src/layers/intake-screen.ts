@@ -20,12 +20,12 @@
 // deliberate obfuscation (invisible characters inside a key). Known costs
 // (false positives accepted in the first slice): an 11-digit number starting
 // with 7 or 8, "git@host:" addresses, random-looking ids in link paths (document
-// links), long live_/test_ words, an English password policy written with a colon.
+// links), an English password policy written with a colon.
 //
 // Backtracking: every quantifier is bounded, no unbounded quantifier is nested,
 // and the input size is checked first.
 
-export const INTAKE_SCREEN_RULES_VERSION = "2026-12-13.6";
+export const INTAKE_SCREEN_RULES_VERSION = "2026-12-25.1";
 export const INTAKE_MAX_BYTES = 32768;
 export const INTAKE_MAX_FINDINGS = 64;
 const MAX_DECODE_LAYERS = 16;
@@ -42,6 +42,8 @@ export type IntakeScreenResult =
 
 // Existence checks use non-global expressions: `test` keeps no lastIndex state.
 // A third element is a check on each match that can veto it (test names, word-like values).
+// Lowercase only and at least three underscores: dense runs such as test_9999... stay findings.
+const looksLikeIdentifier = (m: string) => m === m.toLowerCase() && (m.match(/_/g) ?? []).length >= 3;
 type SecretRule = readonly [string, RegExp, ((match: string) => boolean)?];
 const SECRET_RULES: ReadonlyArray<SecretRule> = [
   ["secret:neon-api", /napi_[A-Za-z0-9]{30,512}/],
@@ -54,8 +56,10 @@ const SECRET_RULES: ReadonlyArray<SecretRule> = [
   ["secret:openrouter-api", /sk-or-v1-[0-9a-f]{32,512}/],
   ["secret:openai-legacy", /sk-[A-Za-z0-9]{20,512}/],
   ["secret:stripe-key", /(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,512}/],
-  // Test names (test_lower_case_words) are excluded below, as on the computer.
-  ["secret:yookassa", /(?<![A-Za-z0-9_])(?:live|test)_[A-Za-z0-9_-]{30,512}/g, m => !/^test_[a-z][a-z0-9]*(?:_[a-z][a-z0-9]*){4,}$/.test(m)],
+  // A real key has about 40 random base64 characters after the prefix, so it has an uppercase
+  // letter. Lowercase words joined by underscores are identifiers (test names, slugs) and are
+  // excluded, as on the computer (WP-589 F31: 101 such names in the session journal, no key).
+  ["secret:yookassa", /(?<![A-Za-z0-9_])(?:live|test)_[A-Za-z0-9_-]{30,512}/g, m => !looksLikeIdentifier(m)],
   ["secret:github-token", /(?:github_pat_[A-Za-z0-9_]{20,512}|ghs_[A-Za-z0-9_.-]{30,1024}|gh[poru]_[A-Za-z0-9]{30,512})/],
   ["secret:aws-access-key", /AKIA[0-9A-Z]{16}/],
   ["secret:google-api", /AIza[0-9A-Za-z_-]{35}/],
