@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { INTAKE_MAX_BYTES, INTAKE_MAX_FINDINGS, screenIntake } from "./intake-screen.js";
+import { INTAKE_MAX_BYTES, INTAKE_MAX_FINDINGS, screenDocumentKinds, screenIntake } from "./intake-screen.js";
 import {
   consumeAdmittedIntake,
   createDestinationSnapshot,
@@ -128,6 +128,29 @@ describe("screenIntake", () => {
   ] as const)("quarantines every one of 200 real random keys of %i characters (%s)", (length, alphabet) => {
     const missed = randomKeys(200, length, alphabet).filter(key => screenIntake(`ключ ${key}`).verdict !== "quarantine");
     expect(missed).toHaveLength(0);
+  });
+
+  it.each(["live_", "test_"])("flags every one of 200 random YooKassa-shaped keys after %s", prefix => {
+    const missed = randomKeys(200, 43, "base64url")
+      .filter(key => !screenDocumentKinds(join(prefix, key)).includes("secret:yookassa"));
+    expect(missed).toHaveLength(0);
+  });
+
+  it.each([
+    ["a dense run", join("test_", run("9", 32))],
+    ["mixed-case words", join("test_", "Alpha_bravo_charlie_delta_echo")],
+    ["a lowercase run with one inner underscore", join("live_", "abcdefghijklmnopq_rstuvwxyz0123")],
+  ])("flags %s as a YooKassa key", (_name, value) => {
+    expect(screenDocumentKinds(`note ${value}`)).toContain("secret:yookassa");
+  });
+
+  it.each([
+    ["a five-word test name", join("test_", "critical_alert_dispatch_once")],
+    ["a test name with a digit word", join("test_", "wp149_checks_2026_12_25_x")],
+    ["a test name with a double underscore", join("test__", "get_strategy_inputs_for_month")],
+    ["a live_ slug", join("live_", "quick_close_and_something_else")],
+  ])("does not flag %s as a YooKassa key", (_name, value) => {
+    expect(screenDocumentKinds(`прогон ${value} прошёл`)).not.toContain("secret:yookassa");
   });
 
   it.each([
