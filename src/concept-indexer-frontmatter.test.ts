@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseFrontmatter, stripTrailingComment } from "./concept-indexer.js";
+import { extractPackFile, graphStatusFromCard, parseFrontmatter, stripTrailingComment } from "./concept-indexer.js";
 
 describe("stripTrailingComment", () => {
   it("drops a comment after whitespace", () => {
@@ -36,5 +36,39 @@ describe("parseFrontmatter", () => {
     expect(meta.summary).toBe("Проверка # внутри кавычек");
     expect(meta.related).toEqual({ uses: ["DP.M.1", "DP.M.2"] });
     expect(meta.aliases).toEqual(["Первый"]);
+  });
+});
+
+describe("graphStatusFromCard", () => {
+  it.each([
+    ["moved", "deprecated"],
+    ["deprecated", "deprecated"],
+    ["Deprecated ", "deprecated"],
+    ["superseded", "superseded"],
+    ["active", "active"],
+    ["draft", "active"],
+    ["deprecated-interpretation", "active"],
+    ["draft | active | deprecated", "active"],
+    [undefined, "active"],
+    [42, "active"],
+  ])("maps card status %j to %s", (raw, expected) => {
+    expect(graphStatusFromCard(raw)).toBe(expected);
+  });
+});
+
+describe("extractPackFile status", () => {
+  const card = (status: string) => ["---", "id: DP.RUNBOOK.001", 'name: "Runbook"', `status: ${status}`, "---", "", "# Runbook", "", "Text."].join("\n");
+
+  it("gives the concept of a moved card the deprecated status and leaves its document node active", () => {
+    const { concepts } = extractPackFile("PACK-digital-platform", "pack/a.md", card("moved   # перенесено"));
+    const concept = concepts.find((c) => c.node_type === "concept")!;
+    const artifact = concepts.find((c) => c.node_type === "artifact")!;
+    expect(concept.status).toBe("deprecated");
+    expect(artifact.status ?? "active").toBe("active");
+  });
+
+  it("keeps a draft card active", () => {
+    const { concepts } = extractPackFile("PACK-digital-platform", "pack/a.md", card("draft"));
+    expect(concepts.find((c) => c.node_type === "concept")!.status).toBe("active");
   });
 });
