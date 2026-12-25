@@ -272,7 +272,9 @@ describe("handleQueue at the rate limit", () => {
   it("a completing batch never pulls the job's pause back to now", async () => {
     queryQueue.push(jobRow(), [sourceRow], [{ index_generation: 3 }], [{ completed_batches: 1, expected_batches: 9, errors: [] }]);
     await handleQueue(batchOf(message({ files: [] })), ENV);
-    expect(sqlText(sqlCallsContaining("array_append")[0])).toContain("last_heartbeat_at = GREATEST(last_heartbeat_at, NOW())");
+    const claim = sqlCallsContaining("array_append")[0];
+    expect(sqlText(claim)).toContain("last_heartbeat_at = GREATEST(last_heartbeat_at, NOW(), to_timestamp(");
+    expect(claim.slice(1)).toContain(0); // no reserve: the epoch start, so the wake time is only kept, not moved
   });
 });
 

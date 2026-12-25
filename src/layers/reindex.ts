@@ -86,6 +86,8 @@ interface ReindexFilesResult {
   stale: boolean;
   /** Set when the batch stopped at GitHub's rate limit: the files from this one on were not touched. */
   rate_limited?: { wait_seconds: number };
+  /** Set when GitHub showed no more requests left than the reserve: the reset time (epoch seconds) the job waits for. */
+  reserve_until?: number;
 }
 
 /**
@@ -258,6 +260,32 @@ const QUEUE_MAX_DELAY_SECONDS = 43_200;
 /** GitHub asks to wait at least a minute after a secondary limit that names no time. */
 const GITHUB_DEFAULT_RATE_LIMIT_WAIT_SECONDS = 60;
 
+/** A wait a queue message can carry: at least a second, at most the longest delay. */
+const clampWaitSeconds = (seconds: number): number => Math.min(QUEUE_MAX_DELAY_SECONDS, Math.max(1, Math.ceil(seconds)));
+
+/**
+ * Requests left to the installation at which a rebuild steps aside until the reset (WP-589 F31).
+ * The installation's hourly limit is shared with the owner's own reads and writes through the
+ * platform: on 25.12.2026 a rebuild spent it to zero and the owner's guide could not be read or
+ * written for an hour. Best effort: each batch already in flight still reads its remaining files
+ * (up to 9), and the reindex consumer sets no max_concurrency, so the overshoot is up to ten reads
+ * per concurrent delivery; other sources of the installation each step aside after one batch.
+ */
+export const GITHUB_RATE_LIMIT_RESERVE = 500;
+
+/**
+ * The reset time (epoch seconds) when a successful answer shows no more requests left than the
+ * reserve, else null. Absolute, not a duration: the job's pause is written only after the rest of
+ * the batch is indexed, and a duration added to that later time would overshoot the reset.
+ */
+export function githubReserveResetAt(headers: Headers | undefined, nowMs: number = Date.now()): number | null {
+  const remaining = headers?.get("x-ratelimit-remaining")?.trim() ?? "";
+  const reset = Number(headers?.get("x-ratelimit-reset"));
+  if (!/^\d+$/.test(remaining) || Number(remaining) > GITHUB_RATE_LIMIT_RESERVE) return null;
+  if (!Number.isFinite(reset) || reset <= 0) return null;
+  return Math.floor(nowMs / 1000) + clampWaitSeconds(reset - nowMs / 1000);
+}
+
 /**
  * Seconds to wait when a GitHub answer is a rate limit refusal, null for any other answer
  * (WP-589 F31). A full rebuild reads one file per request, and an installation gets about
@@ -268,13 +296,12 @@ const GITHUB_DEFAULT_RATE_LIMIT_WAIT_SECONDS = 60;
 export function githubRateLimitWaitSeconds(resp: { status: number; headers?: Headers }, nowMs: number = Date.now()): number | null {
   if (resp.status !== 403 && resp.status !== 429) return null;
   const header = (name: string): string | null => resp.headers?.get(name) ?? null;
-  const clamp = (seconds: number) => Math.min(QUEUE_MAX_DELAY_SECONDS, Math.max(1, Math.ceil(seconds)));
   const retryAfterText = header("retry-after")?.trim() ?? "";
   const retryAfter = /^\d+$/.test(retryAfterText) ? Number(retryAfterText) : null;
   const reset = Number(header("x-ratelimit-reset"));
   const untilReset = header("x-ratelimit-remaining") === "0" && Number.isFinite(reset) && reset > 0 ? reset - nowMs / 1000 : null;
   // Both may come together; waiting for the shorter one would hit the limit again at once.
-  if (retryAfter !== null || untilReset !== null) return clamp(Math.max(retryAfter ?? 0, untilReset ?? 0));
+  if (retryAfter !== null || untilReset !== null) return clampWaitSeconds(Math.max(retryAfter ?? 0, untilReset ?? 0));
   const limited = resp.status === 429 || header("x-ratelimit-remaining") === "0";
   return limited ? GITHUB_DEFAULT_RATE_LIMIT_WAIT_SECONDS : null;
 }
@@ -352,6 +379,15 @@ export function sourceStateAfterFullJob(errorCount: number, indexedCount: number
 
 type ReadLease = NonNullable<Awaited<ReturnType<typeof repositoryToken>>>;
 
+/**
+ * A personal source's installation token, issued once per batch (WP-589 F31). Issuing one costs
+ * GitHub requests of its own, and issuing it per file lost 8 of 54 183 reads of a full rebuild on
+ * 25.12.2026 to refusals that carried no rate limit signal. The token lives an hour; a batch is
+ * processed within one queue delivery. A refused issue is not kept, so the next file asks again.
+ * Team sources keep a fresh broker lease per file: the broker re-checks the user's access each time.
+ */
+interface BatchTokens { personal?: ReadLease }
+
 export async function readLease(
   env: ReindexEnv, ctx: UserContext, source: string, repo: string, request: typeof fetch = fetch,
 ): Promise<ReadLease | null> {
@@ -384,8 +420,9 @@ async function readFromGitHub(
   env: ReindexEnv,
   ctx: UserContext,
   source: string,
-  path: string
-): Promise<{ content: string } | { missing: true } | { failure: GitHubReadFailure } | { rateLimited: number }> {
+  path: string,
+  tokens: BatchTokens,
+): Promise<{ content: string; reserveUntil: number | null } | { missing: true } | { failure: GitHubReadFailure } | { rateLimited: number }> {
   const userSource = ctx.sources.find((s) => s.source === source);
   if (!userSource) return { failure: "source_not_connected" };
 
@@ -398,10 +435,16 @@ async function readFromGitHub(
 
   // Token issue and reads both go through the watcher: a refused token can be a rate limit too.
   const github = watchRateLimit();
-  const lease = await readLease(env, ctx, source, repo, github.fetch);
+  const personal = !teamRepositoryName(source);
+  let lease = personal ? tokens.personal : undefined;
   if (!lease) {
-    const wait = github.waitSeconds();
-    return wait !== null ? { rateLimited: wait } : { failure: "github_access_unavailable" };
+    const issued = await readLease(env, ctx, source, repo, github.fetch);
+    if (!issued) {
+      const wait = github.waitSeconds();
+      return wait !== null ? { rateLimited: wait } : { failure: "github_access_unavailable" };
+    }
+    lease = issued;
+    if (personal) tokens.personal = issued;
   }
   const token = lease.token;
   try {
@@ -435,9 +478,10 @@ async function readFromGitHub(
     const wait = github.waitSeconds();
     return wait !== null ? { rateLimited: wait } : { failure: `github_http_${resp.status}` };
   }
-  return { content: await resp.text() };
+  return { content: await resp.text(), reserveUntil: githubReserveResetAt(resp.headers) };
   } finally {
-    await lease.release();
+    // The batch's personal token is kept for the next file; its release is a no-op anyway.
+    if (lease !== tokens.personal) await lease.release();
   }
 }
 
@@ -536,6 +580,7 @@ export async function personalReindexFiles(
     await sql.transaction(fenced(() => [buildIndexStatusErrorQuery(sql, statusTable, req.source, userId, path, reason)]));
   };
 
+  const tokens: BatchTokens = {};
   for (const file of req.files) {
     let normalizedPath: string;
     try {
@@ -576,7 +621,7 @@ export async function personalReindexFiles(
       // A genuinely empty (0-byte) file reads as { content: "" }, not as a failure
       // (WP-7 Ф97.2 cold review) — it must not be marked 'error' in file_index_status.
       // The failure code keeps the cause visible to the operator notice (WP-607).
-      const read = await readFromGitHub(env, ctx, req.source, normalizedPath);
+      const read = await readFromGitHub(env, ctx, req.source, normalizedPath, tokens);
       if ("rateLimited" in read) {
         if (req.defer_on_rate_limit) {
           // Stop the batch: every later read would be refused too. Files from this one on keep
@@ -604,6 +649,7 @@ export async function personalReindexFiles(
         continue;
       }
       const content = read.content;
+      if (read.reserveUntil !== null) result.reserve_until = Math.max(result.reserve_until ?? 0, read.reserveUntil);
 
       // Closed by its owner (DP.ARCH.015 §3.4): checked before the size check and the hash skip, so a file closed after it
       // was indexed loses its chunks and its status row on the next run, as if it had been removed.
@@ -1525,7 +1571,8 @@ export async function handleQueue(batch: MessageBatch<ReindexBatchMessage>, env:
       // duplicate that raced past the fast-path check above still lands here — RETURNING no
       // rows tells it a sibling delivery already claimed batch_index, so it acks without
       // double-counting (WP-545 Ф13).
-      // GREATEST keeps a later wake time set by a sibling batch put off at the rate limit.
+      // GREATEST keeps a later wake time set by a sibling batch put off at the rate limit. A batch that
+      // saw the installation drop below the reserve counts itself and pauses the job until the reset.
       const updated = await sql`
         UPDATE ${sql.unsafe(KNOWLEDGE_TABLES.reindex_jobs(schema))}
           SET processed = processed + ${result.processed},
@@ -1533,7 +1580,7 @@ export async function handleQueue(batch: MessageBatch<ReindexBatchMessage>, env:
               deleted = deleted + ${result.deleted},
               completed_batches = completed_batches + 1,
               completed_batch_indexes = array_append(completed_batch_indexes, ${batch_index}),
-              last_heartbeat_at = GREATEST(last_heartbeat_at, NOW()),
+              last_heartbeat_at = GREATEST(last_heartbeat_at, NOW(), to_timestamp(${result.reserve_until ?? 0}::double precision)),
               errors = COALESCE(errors, '[]'::jsonb) || ${errorsJson}::jsonb
           WHERE id = ${job_id}::uuid AND NOT (${batch_index} = ANY(completed_batch_indexes))
           RETURNING completed_batches, expected_batches, errors, processed, skipped
