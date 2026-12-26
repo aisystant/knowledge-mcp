@@ -69,6 +69,8 @@ export const KNOWLEDGE_TABLES = {
   retrieval_feedback: (schema: string) => qualifyTable("retrieval_feedback", schema),
   reindex_jobs: (schema: string) => qualifyTable("reindex_jobs", schema),
   user_sources: (schema: string) => qualifyTable("user_sources", schema),
+  // WP-589 F31 (migration 043): the person's search list; see layers/search-list.ts.
+  source_search_list: (schema: string) => qualifyTable("source_search_list", schema),
   github_installations: (schema: string) => qualifyTable("github_installations", schema),
   // WP-410 срез-2b: legacy per-user table (personal-knowledge-mcp), predates the WP-268
   // knowledge_chunk migration — never migrated because it only ever held personal notes.

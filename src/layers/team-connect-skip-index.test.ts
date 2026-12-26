@@ -37,7 +37,12 @@ function existingRow(row: Record<string, unknown> | null): void {
   queryQueue.push([], row ? [row] : []);
 }
 
-const writes = () => sqlTexts.filter((text) => /INSERT|UPDATE|DELETE/.test(text));
+// The search list statements (WP-589 F31) run on every team connect, before any branch: kept
+// apart so "no write to the source" still means exactly that.
+const isListing = (text: string) => text.includes("AS listing") || text.includes("AS legacy")
+  || (text.includes("DELETE FROM") && text.includes("state = 'legacy_pending'"));
+const writes = () => sqlTexts.filter((text) => /INSERT|UPDATE|DELETE/.test(text) && !isListing(text));
+const listingWrites = () => sqlTexts.filter(isListing);
 
 describe("team connect with skip_index (free path)", () => {
   beforeEach(() => {
@@ -63,6 +68,9 @@ describe("team connect with skip_index (free path)", () => {
     const result = await connectSource(env, "user-1", "acme/notes", {}, { skipIndex: true });
     expect(result.status).toBe("already_connected");
     expect(writes()).toEqual([]);
+    // the explicit connect still puts the repository on the person's search list
+    expect(listingWrites()).toHaveLength(3); // bind a legacy name row, upsert 'listed', drop a leftover
+    expect(listingWrites()[1]).toContain("'listed'");
   });
 
   it("does not leave a source stuck in reindexing when no indexing job is alive", async () => {
@@ -83,7 +91,8 @@ describe("team connect with skip_index (free path)", () => {
 
   it("a paid reconnect of a free-connected source starts indexing instead of answering already_connected", async () => {
     existingRow({ github_repository_id: 77, github_user_binding_id: 77, active: true, index_state: "ready", indexed: false });
-    queryQueue.push([], [{ index_generation: 2 }], [], [], [], [], [{ id: "job-1" }]);
+    // set_config, upsert, two deletes, cancel jobs, subscription, three search list statements, job
+    queryQueue.push([], [{ index_generation: 2 }], [], [], [], [], [], [], [], [{ id: "job-1" }]);
     const result = await connectSource(env, "user-1", "acme/notes");
     expect(result).toMatchObject({ status: "rebound", reindex_job_id: "job-1" });
     const sqlWrites = writes().join("\n");

@@ -14,6 +14,7 @@
 
 import { getKnowledgeSchema, KNOWLEDGE_TABLES } from "../utils/db.js";
 import { isClosedToPlatform } from "./platform-closed.js";
+import { NOT_ON_SEARCH_LIST, searchableCondition, searchListTableFor, searchState } from "./search-list.js";
 import { keptOutReason, screenForIndex } from "./index-screen.js";
 import {
   resolveUserContext,
@@ -100,10 +101,10 @@ function generationFence(sql: ReturnType<typeof personalDb>, userSourcesTable: s
   return sql`
     SELECT 1 / (
       SELECT COUNT(*) FROM (
-        SELECT index_generation FROM ${sql.unsafe(userSourcesTable)}
+        SELECT index_generation FROM ${sql.unsafe(userSourcesTable)} AS user_source
         WHERE user_id = ${userId} AND source = ${source} AND index_generation = ${generation}
-          AND active = true
-        FOR UPDATE
+          AND ${sql.unsafe(searchableCondition("user_source", searchListTableFor(userSourcesTable)))}
+        FOR UPDATE OF user_source
       ) AS locked_source
     )::int AS fence
   `;
@@ -129,10 +130,11 @@ async function setSourceIndexState(
     sql`SELECT source FROM ${sql.unsafe(userSourcesTable)}
         WHERE user_id = ${userId} AND source = ${source} FOR UPDATE`,
     sql`
-    UPDATE ${sql.unsafe(userSourcesTable)}
+    UPDATE ${sql.unsafe(userSourcesTable)} AS user_source
     SET index_state = ${state}
     WHERE user_id = ${userId} AND source = ${source}
-      AND active = true AND index_state = 'reindexing' AND index_generation = ${generation}
+      AND ${sql.unsafe(searchableCondition("user_source", searchListTableFor(userSourcesTable)))}
+      AND index_state = 'reindexing' AND index_generation = ${generation}
       AND EXISTS (
         SELECT 1 FROM ${sql.unsafe(reindexJobsTable)}
         WHERE id = ${jobId}::uuid AND user_id = ${userId} AND source = ${source}
@@ -938,7 +940,7 @@ async function listMdFilesViaTrees(env: ReindexEnv, ctx: UserContext, source: st
 
 export interface ReindexSourceResult {
   job_id: string;
-  status: "running" | "cooldown" | "failed";
+  status: "running" | "cooldown" | "failed" | "skipped";
   message: string;
   source: string;
 }
@@ -1043,6 +1045,15 @@ export interface StartReindexJobOptions {
   jobId?: string;
 }
 
+function notOnSearchList(jobId: string, source: string): ReindexSourceResult {
+  return {
+    job_id: jobId,
+    status: "skipped",
+    message: `${source} is connected but not on the person's search list (${NOT_ON_SEARCH_LIST}); connect_source puts it there`,
+    source,
+  };
+}
+
 export async function startReindexJob(
   env: ReindexEnv,
   userId: string,
@@ -1117,17 +1128,21 @@ export async function startReindexJob(
           // An active source whose index is 'failed' (disconnected and cleaned, then reactivated
           // outside connect_source, e.g. by the GitHub app) would be rebuilt but never become
           // 'ready': only 'reindexing' may turn 'ready'. Start it as a recovery: new generation.
+          // Both statements require the source to be on the person's search list, so a source the
+          // GitHub service created without an explicit act gets no job and no state change.
           sql`
-            UPDATE ${sql.unsafe(userSourcesTable)}
+            UPDATE ${sql.unsafe(userSourcesTable)} AS user_source
             SET index_state = 'reindexing', index_generation = index_generation + 1
-            WHERE user_id = ${userId} AND source = ${source} AND active = true AND index_state = 'failed'
+            WHERE user_id = ${userId} AND source = ${source} AND index_state = 'failed'
+              AND ${sql.unsafe(searchableCondition("user_source", searchListTableFor(userSourcesTable)))}
           `,
           sql`
             INSERT INTO ${sql.unsafe(reindexJobsTable)} (user_id, source, status, generation)
             SELECT ${userId}, ${source}, 'pending', index_generation
-            FROM ${sql.unsafe(userSourcesTable)}
+            FROM ${sql.unsafe(userSourcesTable)} AS user_source
             WHERE user_id = ${userId} AND source = ${source}
-            FOR UPDATE
+              AND ${sql.unsafe(searchableCondition("user_source", searchListTableFor(userSourcesTable)))}
+            FOR UPDATE OF user_source
             RETURNING id, generation, status
           `,
         ]))[1];
@@ -1137,6 +1152,9 @@ export async function startReindexJob(
     return { job_id: options.jobId ?? "", status: "failed", message: `Failed to start reindex: ${msg}`, source };
   }
   if (rows.length === 0) {
+    if (!options.jobId && await searchState(sql, userSourcesTable, userId, source) === NOT_ON_SEARCH_LIST) {
+      return notOnSearchList("", source);
+    }
     return {
       job_id: options.jobId ?? "",
       status: "failed",
@@ -1155,6 +1173,17 @@ export async function startReindexJob(
   }
   const jobId = rows[0].id as string;
   const generation = generationColumn(rows[0].generation);
+
+  // A pre-created job (rebind) is created together with the listing; a legacy listing may still
+  // have expired since. Cancel it before any GitHub call: a missing consent is not a failure.
+  if (options.jobId && await searchState(sql, userSourcesTable, userId, source) === NOT_ON_SEARCH_LIST) {
+    await sql`
+      UPDATE ${sql.unsafe(reindexJobsTable)}
+      SET status = 'cancelled', finished_at = NOW(), errors = ${JSON.stringify([NOT_ON_SEARCH_LIST])}::jsonb
+      WHERE id = ${jobId}::uuid AND status = 'pending'
+    `;
+    return notOnSearchList(jobId, source);
+  }
 
   try {
     const ctx = await resolveUserContext(env, userId, { includeReindexing: true });
@@ -1236,6 +1265,11 @@ export async function startIncrementalReindexJob(
   const userSourcesTable = KNOWLEDGE_TABLES.user_sources(schema);
 
   if (source.includes("/")) {
+    // Checked before the team lease: an unlisted team source is missing from the context, which
+    // the lease would otherwise report as lost GitHub access.
+    if (await searchState(sql, userSourcesTable, userId, source) === NOT_ON_SEARCH_LIST) {
+      return { status: "skipped", reason: NOT_ON_SEARCH_LIST, message: `Not indexing ${source}: ${NOT_ON_SEARCH_LIST}` };
+    }
     const context = await resolveUserContext(env, userId);
     const lease = await repositoryToken(env, context, source, "read", async () => null);
     if (!lease) return { status: "skipped", reason: "github_permission_removed",
@@ -1273,7 +1307,9 @@ export async function startIncrementalReindexJob(
   }
 
   const { value: probe, ms: probeMs } = await timedStage("probe", { source }, () => sql`
-    SELECT active, auto_reindex_enabled FROM ${sql.unsafe(userSourcesTable)}
+    SELECT active, auto_reindex_enabled,
+      ${sql.unsafe(searchableCondition("user_source", searchListTableFor(userSourcesTable)))} AS searchable
+    FROM ${sql.unsafe(userSourcesTable)} AS user_source
     WHERE user_id = ${userId} AND source = ${source}
     LIMIT 1
   `);
@@ -1284,10 +1320,11 @@ export async function startIncrementalReindexJob(
     ({ value: rows, ms: insertMs } = await timedStage("insert", { source }, () => sql`
       INSERT INTO ${sql.unsafe(reindexJobsTable)} (user_id, source, status, generation, kind)
       SELECT ${userId}, ${source}, 'pending', index_generation, 'incremental'
-      FROM ${sql.unsafe(userSourcesTable)}
+      FROM ${sql.unsafe(userSourcesTable)} AS user_source
       WHERE user_id = ${userId} AND source = ${source}
-        AND active = true AND auto_reindex_enabled = true
-      FOR UPDATE
+        AND auto_reindex_enabled = true
+        AND ${sql.unsafe(searchableCondition("user_source", searchListTableFor(userSourcesTable)))}
+      FOR UPDATE OF user_source
       RETURNING id, generation
     `));
   } catch (err) {
@@ -1301,6 +1338,7 @@ export async function startIncrementalReindexJob(
       const row = probe[0];
       if (row.active === true && row.auto_reindex_enabled === false) reason = "auto_reindex_disabled";
       else if (row.active === false) reason = "source_not_active_for_user";
+      else if (row.searchable !== true) reason = NOT_ON_SEARCH_LIST;
       else reason = "state_changed_during_check";
     }
     return { status: "skipped", reason, message: `Not indexing ${source}: ${reason}` };
