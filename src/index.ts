@@ -128,7 +128,6 @@ import {
   type WpListStatusFilter,
 } from "./layers/work-products.js";
 import { handleQueue, handleWatchdog, startReindexJob, startIncrementalReindexJob, getReindexJobStatus, type ReindexBatchMessage } from "./layers/reindex.js";
-import { NOT_ON_SEARCH_LIST, searchableCondition, searchListTableFor } from "./layers/search-list.js";
 import { buildIngressEvent, PARSE_FAILED } from "./ingress-observation.js";
 
 // --- Types ---
@@ -5419,41 +5418,22 @@ export async function reindexFiles(env: Env, req: ReindexRequest): Promise<{ pro
     return { ...result, status: "skipped", reason: "texts_from_translated_edition" };
   }
 
-  // Resolve user_id: L2 platform → NULL (visible to all). L4 personal → user_sources.user_id (required).
-  // WP-268: user_sources перенесён в новую `knowledge` БД через mvp/016 (DDL+ETL).
-  const isL2 = L2_PLATFORM_SOURCES.has(req.source);
+  // WP-589 F31 (DP.ARCH.015 §3.4): a personal (L4) source is indexed only by the personal pipeline,
+  // which checks the person's search list. This call carries no user, and this database keeps an old
+  // copy of user_sources without repository ids or a search list, so it cannot apply that rule.
+  if (!L2_PLATFORM_SOURCES.has(req.source)) {
+    console.warn(JSON.stringify({ phase: "platform_l4_skipped", source: req.source }));
+    return { ...result, status: "skipped", reason: "personal_source_indexed_by_personal_pipeline" };
+  }
   const registered = await sql`SELECT 1 FROM user_sources WHERE source = ${req.source} LIMIT 1`;
-
-  if (isL2 && registered.length > 0) {
+  if (registered.length > 0) {
     result.errors.push(`Conflict: ${req.source} is L2 platform but registered in user_sources`);
     return result;
   }
-  if (!isL2 && registered.length === 0) {
-    result.errors.push(`Unregistered L4 source: ${req.source}. Add to user_sources or L2_PLATFORM_SOURCES.`);
-    return result;
-  }
-  // WP-589 F31: an L4 source is indexed only for an owner whose copy is on their search list, and
-  // only when that owner is unambiguous: this call carries no user, so two searchable owners of
-  // the same name are refused rather than one picked at random.
-  const userRows = isL2 ? [] : await sql`
-    SELECT user_id, github_owner FROM user_sources AS user_source
-    WHERE source = ${req.source} AND ${sql.unsafe(searchableCondition("user_source", searchListTableFor("user_sources")))}
-    LIMIT 2
-  `;
-  if (!isL2 && userRows.length !== 1) {
-    const reason = userRows.length === 0 ? NOT_ON_SEARCH_LIST : "ambiguous_owner";
-    console.warn(JSON.stringify({ phase: "platform_l4_skipped", source: req.source, reason }));
-    return { ...result, status: "skipped", reason };
-  }
 
-  const uid = isL2 ? null : (userRows[0].user_id as string);
-  // WP-596 Ф7: classification metadata (not access control — collection_kind/account_id
-  // above still decide that). L2 sources are platform-wide methodology; L4 sources are
-  // owned by whoever registered them in user_sources (github_owner, a human-readable
-  // name — never the UUID, to avoid colliding with account_id downstream, see
-  // migrations/031-source-class-owner.sql).
-  const sourceClass: "methodology" | "personal" = isL2 ? "methodology" : "personal";
-  const sourceOwner = isL2 ? "platform" : (userRows[0].github_owner as string);
+  // WP-596 F7: classification metadata (not access control). Only L2 platform methodology reaches here.
+  const sourceClass = "methodology";
+  const sourceOwner = "platform";
 
   const sourceType = resolveSourceType(req.source);
   const sourceConfig = SOURCE_GITHUB_BASE[req.source];
@@ -5472,15 +5452,15 @@ export async function reindexFiles(env: Env, req: ReindexRequest): Promise<{ pro
       : file.path;
 
     // WP-268 cut-over notes для INSERT в knowledge_chunk:
-    //  - collection_kind: 'platform' (uid IS NULL) | 'personal' (uid != NULL)
-    //  - account_id: UUID (cast from uid TEXT). Для platform — NULL.
+    //  - collection_kind: 'platform' (only L2 sources are indexed here, WP-589 F31)
+    //  - account_id: NULL for platform rows
     //  - source_uri = legacy filename
     //  - source_kind = legacy source_type
     //  - search_vector — generated stored, не передаём
     //  - Уникальность для ON CONFLICT: idx_kc_source_account (source_uri, source, COALESCE(account_id, '00000000-0000-0000-0000-000000000000'::uuid))
     //    создаётся в mvp/016 одновременно с retrieval_feedback DDL.
-    const collectionKind = uid ? 'personal' : 'platform';
-    const accountUuid = uid; // pg cast TEXT→UUID при подстановке параметра
+    const collectionKind = "platform";
+    const accountUuid: string | null = null;
     try {
       if (file.action === "removed") {
         // WP-7 Ф-L2-PRIVACY: account_id фильтр чтобы L4-источник не прибил чужие L2 чанки с тем же source_uri

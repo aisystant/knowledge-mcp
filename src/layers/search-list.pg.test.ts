@@ -280,24 +280,15 @@ describe.skipIf(!PG_URL)("search list on real PostgreSQL (WP-589 F31)", () => {
     expect(sources).toEqual([{ source: "from-github-app", source_type: "ds", doc_count: 0, search_state: "not_on_search_list" }]);
   });
 
-  it("the legacy platform indexer refuses an L4 source with no searchable owner or with two of them", async () => {
+  it("the legacy platform indexer refuses a personal (L4) source even when it is listed", async () => {
     await migrate();
     const source = "DS-autonomous-agents"; // an L4 source of the platform registry
-    await seedSource(source, { repositoryId: 40 }); // created by the GitHub service, not listed
+    await seedSource(source, { repositoryId: 40 });
+    await list(source, "listed", 40);
     const fetchSpy = vi.spyOn(globalThis, "fetch");
 
     expect(await reindexFiles(ENV, { source, files: [{ path: "a.md", action: "modified" }] } as any))
-      .toMatchObject({ status: "skipped", reason: "not_on_search_list", processed: 0 });
-
-    await list(source, "listed", 40);
-    await query(
-      `INSERT INTO knowledge.user_sources (user_id, source, github_owner, github_repo, github_repository_id)
-       VALUES ('test-person-b', $1, 'other-owner', $1, 41)`, [source]);
-    await query(
-      `INSERT INTO knowledge.source_search_list (user_id, github_repository_id, source, state, listed_at)
-       VALUES ('test-person-b', 41, $1, 'listed', now())`, [source]);
-    expect(await reindexFiles(ENV, { source, files: [{ path: "a.md", action: "modified" }] } as any))
-      .toMatchObject({ status: "skipped", reason: "ambiguous_owner", processed: 0 });
+      .toMatchObject({ status: "skipped", reason: "personal_source_indexed_by_personal_pipeline", processed: 0 });
     expect(fetchSpy).not.toHaveBeenCalled();
     fetchSpy.mockRestore();
   });
