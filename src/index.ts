@@ -4491,7 +4491,8 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
                 }));
               }
             } else if (
-              (connectResult.status === "newly_connected" || connectResult.status === "reactivated") &&
+              (connectResult.status === "newly_connected" || connectResult.status === "reactivated"
+                || connectResult.status === "newly_listed") &&
               connectResult.scope_provisioning === "ok"
             ) {
               const reindexResult = await startReindexJob(env, principal.userId, connectResult.source);

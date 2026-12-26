@@ -18,7 +18,7 @@ import {
   buildPostScaffold, verifyExistingScaffold, type PostScaffoldFile, type PostConvention,
 } from "../post-scaffold.js";
 import { getKnowledgeSchema, KNOWLEDGE_TABLES } from "../utils/db.js";
-import { listSourceStatements, searchableCondition, searchListTable } from "./search-list.js";
+import { listSourceStatements, searchableCondition, searchListTable, searchState } from "./search-list.js";
 import { provisionBridgeScopes } from "../scope.js";
 import { buildPathTree, extractTitle, utf8ByteLength, type PathEntry } from "../path-tree.js";
 import {
@@ -2515,7 +2515,7 @@ export interface ConnectSourceResult {
    * documents). The old index is purged and a reindex job is created in the same transaction;
    * the caller (../index.ts) must start that job. Until it finishes the source is fail-closed.
    */
-  status: "newly_connected" | "reactivated" | "already_connected" | "rebound" | "connected_without_index" | "error";
+  status: "newly_connected" | "reactivated" | "newly_listed" | "already_connected" | "rebound" | "connected_without_index" | "error";
   scope_provisioning: "ok" | "failed" | "skipped";
   reindex_triggered: boolean;
   /** Set by the caller alongside reindex_triggered; poll with personal_reindex_status.
@@ -3015,7 +3015,10 @@ export async function connectSource(
       resultStatus = "rebound";
     } else {
       // Fingerprint matches (or first verified binding of an empty legacy row): plain
-      // reconnect/reactivation, identity recorded where it was still NULL.
+      // reconnect/reactivation, identity recorded where it was still NULL. A source that was
+      // active but not on the search list (created by the GitHub app) has never been indexed:
+      // "newly_listed" tells the caller to build its index now (WP-589 F31).
+      const wasSearchable = await searchState(sql, userSourcesTable, userId, source) === "searchable";
       await sql.transaction([
         sql`
           UPDATE ${sql.unsafe(userSourcesTable)}
@@ -3025,7 +3028,8 @@ export async function connectSource(
         `,
         ...listing(),
       ]);
-      resultStatus = wasActive === false ? "reactivated" : "already_connected";
+      resultStatus = wasActive === false ? "reactivated"
+        : !wasSearchable && !liveJobId ? "newly_listed" : "already_connected";
       if (liveJobId) rebindJobId = liveJobId;
     }
   }
