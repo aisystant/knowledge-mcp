@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="300" viewBox="0 0 1200 300" role="img" aria-labelledby="title description">
+  <title id="title">knowledge-mcp</title>
+  <desc id="description">Search and read shared knowledge from your AI assistant</desc>
+  <rect width="1200" height="300" rx="18" fill="#26343b"/>
+  <rect x="72" y="62" width="72" height="6" rx="3" fill="#d8a26a"/>
+  <text x="72" y="137" fill="#ffffff" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="54" font-weight="650" letter-spacing="-1">knowledge-mcp</text>
+  <text x="72" y="190" fill="#e8edef" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="26">Search and read shared knowledge from your AI assistant</text>
+  <text x="72" y="239" fill="#d8a26a" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="17" font-weight="600" letter-spacing="2">MCP SERVER  ·  HYBRID SEARCH  ·  CONCEPT GRAPH</text>
+  <line x1="930" y1="95" x2="1040" y2="70" stroke="#5c7079" stroke-width="3" stroke-linecap="round"/>
+  <line x1="1040" y1="70" x2="1110" y2="150" stroke="#5c7079" stroke-width="3" stroke-linecap="round"/>
+  <line x1="930" y1="95" x2="1020" y2="175" stroke="#5c7079" stroke-width="3" stroke-linecap="round"/>
+  <line x1="1040" y1="70" x2="1020" y2="175" stroke="#5c7079" stroke-width="3" stroke-linecap="round"/>
+  <line x1="1110" y1="150" x2="1020" y2="175" stroke="#5c7079" stroke-width="3" stroke-linecap="round"/>
+  <line x1="1020" y1="175" x2="925" y2="215" stroke="#5c7079" stroke-width="3" stroke-linecap="round"/>
+  <line x1="1020" y1="175" x2="1095" y2="235" stroke="#5c7079" stroke-width="3" stroke-linecap="round"/>
+  <line x1="1110" y1="150" x2="1095" y2="235" stroke="#5c7079" stroke-width="3" stroke-linecap="round"/>
+  <circle cx="930" cy="95" r="11" fill="#e8edef"/>
+  <circle cx="1040" cy="70" r="11" fill="#e8edef"/>
+  <circle cx="1110" cy="150" r="11" fill="#e8edef"/>
+  <circle cx="1020" cy="175" r="18" fill="#d8a26a"/>
+  <circle cx="925" cy="215" r="11" fill="#e8edef"/>
+  <circle cx="1095" cy="235" r="11" fill="#e8edef"/>
+</svg>
