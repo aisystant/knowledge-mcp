@@ -51,3 +51,7 @@ The server runs on Cloudflare Workers and keeps its index in PostgreSQL with pgv
 | [`scripts/`](scripts/) | Indexing, evaluation, and deployment |
 | [`docs/technical-notes.md`](docs/technical-notes.md) | Search evaluation, observations, team repositories, personal search |
 | [`docs/concept-graph-process.md`](docs/concept-graph-process.md) | How the concept graph is maintained |
+
+## License
+
+MIT, see [`LICENSE`](LICENSE).
