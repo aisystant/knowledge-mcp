@@ -18,6 +18,7 @@ import {
   buildPostScaffold, verifyExistingScaffold, type PostScaffoldFile, type PostConvention,
 } from "../post-scaffold.js";
 import { getKnowledgeSchema, KNOWLEDGE_TABLES } from "../utils/db.js";
+import { listSourceStatements, searchableCondition, searchListTable } from "./search-list.js";
 import { provisionBridgeScopes } from "../scope.js";
 import { buildPathTree, extractTitle, utf8ByteLength, type PathEntry } from "../path-tree.js";
 import {
@@ -333,8 +334,8 @@ export async function resolveUserContext(
       const includeInitialTeamWrite = options.includeInitialTeamWrite === true;
       const rows = await withReadDeadline("context", async () => sql`
         SELECT source, github_owner, github_repo, path_prefix, source_type
-        FROM ${sql.unsafe(userSourcesTable)}
-        WHERE user_id = ${userId} AND active = true
+        FROM ${sql.unsafe(userSourcesTable)} AS user_source
+        WHERE user_id = ${userId} AND ${sql.unsafe(searchableCondition("user_source", searchListTable(env)))}
           AND (index_state = 'ready' OR ${includeReindexing} = true
             OR (${includeInitialTeamWrite} = true AND index_state = 'reindexing' AND index_generation = 1
               AND github_user_binding_id = github_repository_id AND source LIKE '%/%'))
@@ -2344,10 +2345,11 @@ export async function personalGetDocumentHistory(
 export async function personalListSources(
   env: PersonalEnv,
   ctx: UserContext
-): Promise<{ source: string; source_type: string; doc_count: number }[]> {
+): Promise<{ source: string; source_type: string; doc_count: number; search_state?: "not_on_search_list" }[]> {
   const sql = personalDb(env);
   const sourceNames = ctx.sourceNames.filter(name => !name.includes("/"));
   const docsTable = KNOWLEDGE_TABLES.documents(getKnowledgeSchema(env));
+  const userSourcesTable = KNOWLEDGE_TABLES.user_sources(getKnowledgeSchema(env));
 
   const rows = await withReadDeadline("database", async () => sql`
     SELECT source, source_type, COUNT(DISTINCT filename)::int AS doc_count
@@ -2368,7 +2370,19 @@ export async function personalListSources(
     source: s.source, source_type: s.sourceType,
     doc_count: (await teamMarkdownFiles(env, ctx, s.source)).length,
   })));
-  return [...personal, ...team];
+  // Connected but not on the person's search list (WP-589 F31): shown by name only, so the person
+  // and their agent see why search is empty. No document, path or excerpt is read for them.
+  const unlisted = ctx.userId ? await withReadDeadline("database", async () => sql`
+    SELECT source, source_type FROM ${sql.unsafe(userSourcesTable)} AS user_source
+    WHERE user_id = ${ctx.userId} AND active = true AND source_type IS DISTINCT FROM 'platform'
+      AND NOT ${sql.unsafe(searchableCondition("user_source", searchListTable(env)))}
+    ORDER BY source
+  `, 5_000) : [];
+  const waiting = unlisted.map(r => ({
+    source: (r.source as string) || "", source_type: (r.source_type as string) || "",
+    doc_count: 0, search_state: "not_on_search_list" as const,
+  }));
+  return [...personal, ...team, ...waiting];
 }
 
 /** Private-mode `list_documents`: personal corpus only. WP-7 Ф117 — before this, list_documents
@@ -2566,20 +2580,32 @@ async function connectTeamSource(env: PersonalEnv, userId: string, source: strin
   const fileStatus = KNOWLEDGE_TABLES.file_index_status(schema);
   const jobs = KNOWLEDGE_TABLES.reindex_jobs(schema);
   const scopeProvisioning = await provisionTeamSourceScope(env, userId, source);
-  const [, connected] = await sql.transaction([
+  // connect_team_source is the person's explicit act: every branch below puts the repository on
+  // their search list in the transaction that connects it, or on its own when it is already
+  // connected and nothing else changes (WP-589 F31).
+  const listing: TeamListing = {
+    statements: () => listSourceStatements(sql, searchListTable(env), userId, source, String(binding.repositoryId)),
+    alone: async () => {
+      await sql.transaction([sql`SELECT set_config('app.user_id', ${userId}, true)`,
+        ...listSourceStatements(sql, searchListTable(env), userId, source, String(binding.repositoryId))]);
+    },
+  };
+  const opening = await sql.transaction([
     sql`SELECT set_config('app.user_id', ${userId}, true)`,
     sql`SELECT github_repository_id, github_user_binding_id, active, index_state,
           EXISTS (SELECT 1 FROM knowledge.github_team_reindex_subscriptions s
                   WHERE s.user_id = ${userId} AND s.source = ${source} AND s.active = true) AS indexed
         FROM ${sql.unsafe(userSources)} WHERE user_id = ${userId} AND source = ${source}`,
   ]);
+  const connected = opening[1] as Record<string, unknown>[];
   const existing = connected[0];
-  if (skipIndex) return connectTeamSourceWithoutIndex(sql, userId, source, binding, existing, scopeProvisioning, { userSources, documents, fileStatus, jobs });
+  if (skipIndex) return connectTeamSourceWithoutIndex(sql, userId, source, binding, existing, scopeProvisioning, { userSources, documents, fileStatus, jobs }, listing);
   // A source connected for free has no index (indexed=false): a paid reconnect falls through
   // to the full path below and starts indexing instead of answering "already connected".
   if (existing && existing.active === true && existing.index_state === "ready" && existing.indexed === true
     && Number(existing.github_repository_id) === binding.repositoryId
     && Number(existing.github_user_binding_id) === binding.repositoryId) {
+    await listing.alone();
     return { source, status: "already_connected", scope_provisioning: scopeProvisioning,
       reindex_triggered: false, message: scopeProvisioning === "failed"
         ? "Репозиторий подключён для чтения; право записи через IWE пока не настроено."
@@ -2591,9 +2617,12 @@ async function connectTeamSource(env: PersonalEnv, userId: string, source: strin
       SELECT id FROM ${sql.unsafe(jobs)} WHERE user_id = ${userId} AND source = ${source}
         AND status IN ('pending', 'running') ORDER BY started_at DESC LIMIT 1
     `;
-    if (live.length) return { source, status: "already_connected", scope_provisioning: scopeProvisioning,
+    if (live.length) {
+      await listing.alone();
+      return { source, status: "already_connected", scope_provisioning: scopeProvisioning,
       reindex_triggered: false, reindex_job_id: String(live[0].id),
       message: "Индекс репозитория уже строится." };
+    }
   }
   let jobId: string;
   try {
@@ -2625,6 +2654,7 @@ async function connectTeamSource(env: PersonalEnv, userId: string, source: strin
         ON CONFLICT (user_id, repository_id) DO UPDATE SET
           installation_id = EXCLUDED.installation_id, source = EXCLUDED.source, active = true
       `,
+      ...listing.statements(),
       sql`
         INSERT INTO ${sql.unsafe(jobs)} (user_id, source, status, generation)
         SELECT ${userId}, ${source}, 'pending', index_generation
@@ -2655,6 +2685,12 @@ async function connectTeamSource(env: PersonalEnv, userId: string, source: strin
  * go live to GitHub and do not need the index; the source only has to be active and 'ready'
  * to appear in the caller's context. Leftover documents of an earlier binding are removed.
  */
+/** Search list statements of one team connect: inside a branch's transaction, or alone. */
+interface TeamListing {
+  statements: () => ReturnType<typeof listSourceStatements>;
+  alone: () => Promise<void>;
+}
+
 async function connectTeamSourceWithoutIndex(
   sql: ReturnType<typeof personalDb>,
   userId: string,
@@ -2663,9 +2699,11 @@ async function connectTeamSourceWithoutIndex(
   existing: Record<string, unknown> | undefined,
   scopeProvisioning: ConnectSourceResult["scope_provisioning"],
   tables: { userSources: string; documents: string; fileStatus: string; jobs: string },
+  listing: TeamListing,
 ): Promise<ConnectSourceResult> {
   const sameRepository = existing?.active === true && Number(existing.github_repository_id) === binding.repositoryId;
   if (sameRepository && existing?.index_state === "ready") {
+    await listing.alone();
     return { source, status: "already_connected", scope_provisioning: scopeProvisioning, reindex_triggered: false,
       message: "Репозиторий уже подключён." };
   }
@@ -2678,6 +2716,7 @@ async function connectTeamSourceWithoutIndex(
         AND status IN ('pending', 'running') LIMIT 1
     `;
     if (live.length) {
+      await listing.alone();
       return { source, status: "already_connected", scope_provisioning: scopeProvisioning, reindex_triggered: false,
         message: "Индекс репозитория уже строится." };
     }
@@ -2705,6 +2744,7 @@ async function connectTeamSourceWithoutIndex(
           WHERE user_id = ${userId} AND source = ${source} AND status IN ('pending', 'running')`,
       sql`UPDATE knowledge.github_team_reindex_subscriptions SET active = false
           WHERE user_id = ${userId} AND source = ${source}`,
+      ...listing.statements(),
     ]);
   } catch (err) {
     console.error(JSON.stringify({ phase: "connect_team_source_without_index_failed", user_id_prefix: userId.slice(0, 8),
@@ -2865,6 +2905,9 @@ export async function connectSource(
     return rows[0];
   };
   let current = await readCurrentRow();
+  // connect_source is the person's explicit act: every branch below puts the repository on the
+  // search list in the same transaction as the activation (WP-589 F31, DP.ARCH.015 §3.4).
+  const listing = () => listSourceStatements(sql, searchListTable(env), userId, source, repositoryId);
 
   let resultStatus: ConnectSourceResult["status"] | undefined;
   let rebindReason: ConnectSourceResult["rebind_reason"];
@@ -2876,13 +2919,16 @@ export async function connectSource(
     // DO NOTHING, not DO UPDATE: two racing first connects must not let the loser overwrite
     // the winner's identity without the purge/generation path below. Losing the race just
     // means "there is a row now" — fall through to the existing-row reconciliation.
-    const inserted = await sql`
-      INSERT INTO ${sql.unsafe(userSourcesTable)}
-        (user_id, source, github_owner, github_repo, source_type, active, github_repository_id)
-      VALUES (${userId}, ${source}, ${githubUsername}, ${source}, ${inferSourceType(source)}, true, ${repositoryId}::bigint)
-      ON CONFLICT (user_id, source) DO NOTHING
-      RETURNING user_id
-    `;
+    const [inserted] = await sql.transaction([
+      sql`
+        INSERT INTO ${sql.unsafe(userSourcesTable)}
+          (user_id, source, github_owner, github_repo, source_type, active, github_repository_id)
+        VALUES (${userId}, ${source}, ${githubUsername}, ${source}, ${inferSourceType(source)}, true, ${repositoryId}::bigint)
+        ON CONFLICT (user_id, source) DO NOTHING
+        RETURNING user_id
+      `,
+      ...listing(),
+    ]) as [Record<string, unknown>[], ...unknown[]];
     if (inserted.length > 0) {
       resultStatus = "newly_connected";
     } else {
@@ -2954,6 +3000,7 @@ export async function connectSource(
           SELECT 1 / COUNT(*)::int AS source_fence FROM rebound
         `,
         ...purge(),
+        ...listing(),
         sql`
           INSERT INTO ${sql.unsafe(reindexJobsTable)} (user_id, source, status, generation)
           SELECT ${userId}, ${source}, 'pending', index_generation
@@ -2969,12 +3016,15 @@ export async function connectSource(
     } else {
       // Fingerprint matches (or first verified binding of an empty legacy row): plain
       // reconnect/reactivation, identity recorded where it was still NULL.
-      await sql`
-        UPDATE ${sql.unsafe(userSourcesTable)}
-        SET active = true,
-            github_repository_id = COALESCE(github_repository_id, ${repositoryId}::bigint)
-        WHERE user_id = ${userId} AND source = ${source}
-      `;
+      await sql.transaction([
+        sql`
+          UPDATE ${sql.unsafe(userSourcesTable)}
+          SET active = true,
+              github_repository_id = COALESCE(github_repository_id, ${repositoryId}::bigint)
+          WHERE user_id = ${userId} AND source = ${source}
+        `,
+        ...listing(),
+      ]);
       resultStatus = wasActive === false ? "reactivated" : "already_connected";
       if (liveJobId) rebindJobId = liveJobId;
     }

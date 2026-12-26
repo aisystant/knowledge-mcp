@@ -832,8 +832,14 @@ describe("generation fencing (WP-560 Ф3)", () => {
     await handleQueue({ messages: [msg], queue: "reindex", ackAll: vi.fn(), retryAll: vi.fn() } as unknown as MessageBatch<ReindexBatchMessage>, ENV);
     expect(msg.ack).toHaveBeenCalledOnce();
     const ready = latestSourceIndexStateUpdate();
-    expect(ready[2]).toBe("ready"); // params: [table, state, userId, source, generation]
-    expect(ready[5]).toBe(3);
+    expect(ready[2]).toBe("ready"); // params: [table, state, userId, source, searchable predicate, generation]
+    expect(ready[5]).toContain("source_search_list");
+    expect(ready[6]).toBe(3);
+    // The publishing fence itself requires the search list, so a listing that expires after the
+    // context lookup still stops the write (WP-589 F31).
+    const fence = sqlCalls.find(([t]) => (t as TemplateStringsArray).join(" ").includes("SELECT 1 / ("));
+    expect(fence?.join(" ")).toContain("knowledge.source_search_list");
+    expect(fence?.join(" ")).toContain("confirmation_due_at > now()");
     expect(ready).toContain("job-3");
     expect((ready[0] as TemplateStringsArray).join(" ")).toContain("AND EXISTS");
     const stateLock = sqlCalls.find(([t]) => (t as TemplateStringsArray).join(" ").includes("SELECT source FROM")
@@ -844,6 +850,7 @@ describe("generation fencing (WP-560 Ф3)", () => {
 
   it("startReindexJob with a pre-created rebind job skips cooldown and reads the job's generation", async () => {
     queryQueue.push([{ id: "job-rebind", generation: "2", status: "pending" }]); // SELECT job
+    queryQueue.push([{ active: true, searchable: true }]); // searchState: the listing still holds
     queryQueue.push([sourceRow()]); // resolveUserContext (includeReindexing)
     queryQueue.push([]); // UPDATE running (0 files)
     queryQueue.push([]); // UPDATE succeeded
@@ -858,7 +865,7 @@ describe("generation fencing (WP-560 Ф3)", () => {
     expect(result.job_id).toBe("job-rebind");
     expect(sqlCalls.some(([t]) => (t as TemplateStringsArray).join(" ").includes("INTERVAL '1 second'"))).toBe(false); // no cooldown query
     const ready = latestSourceIndexStateUpdate();
-    expect(ready[5]).toBe(2);
+    expect(ready[6]).toBe(2);
     globalThis.fetch = originalFetch;
   });
 
@@ -981,7 +988,7 @@ describe("generation fencing (WP-560 Ф3)", () => {
     expect((abandoned[0] as TemplateStringsArray).join(" ")).toContain("status = 'pending'");
     const failed = latestSourceIndexStateUpdate();
     expect(failed[2]).toBe("failed");
-    expect(failed[5]).toBe(4);
+    expect(failed[6]).toBe(4);
   });
 
   it("new jobs carry the source's current generation", async () => {
@@ -1005,7 +1012,9 @@ describe("generation fencing (WP-560 Ф3)", () => {
     const texts = sqlCalls.map(([t]) => (t as TemplateStringsArray).join(" "));
     const recover = texts.findIndex((t) => t.includes("SET index_state = 'reindexing', index_generation = index_generation + 1"));
     expect(recover).toBeGreaterThan(-1);
-    expect(texts[recover]).toContain("active = true AND index_state = 'failed'");
+    expect(texts[recover]).toContain("index_state = 'failed'");
+    // only for a source on the person's search list (which also requires active = true)
+    expect(sqlCalls[recover].join(" ")).toContain("user_source.active = true AND EXISTS");
     expect(recover).toBeLessThan(texts.findIndex((t) => t.includes("(user_id, source, status, generation)")));
     globalThis.fetch = originalFetch;
   });
@@ -1246,7 +1255,7 @@ describe("startIncrementalReindexJob (WP-545 Ф13)", () => {
   });
 
   it("rejects a path-traversal file without touching the DB, alongside real files", async () => {
-    queryQueue.push([{ active: true, auto_reindex_enabled: true }]); // probe
+    queryQueue.push([{ active: true, auto_reindex_enabled: true, searchable: true }]); // probe
     queryQueue.push([{ id: "job-inc-1", generation: 5 }]); // INSERT ... RETURNING
     queryQueue.push([]); // UPDATE running
 
@@ -1259,7 +1268,7 @@ describe("startIncrementalReindexJob (WP-545 Ф13)", () => {
   });
 
   it("creates an incremental job and enqueues to REINDEX_QUEUE for an active, enabled source", async () => {
-    queryQueue.push([{ active: true, auto_reindex_enabled: true }]); // probe
+    queryQueue.push([{ active: true, auto_reindex_enabled: true, searchable: true }]); // probe
     queryQueue.push([{ id: "job-inc-2", generation: 5 }]); // INSERT ... SELECT ... RETURNING
     queryQueue.push([]); // UPDATE running
 
@@ -1302,7 +1311,7 @@ describe("startIncrementalReindexJob (WP-545 Ф13)", () => {
     // The probe read "active" a moment before a concurrent disconnect flipped it — the
     // informational SELECT is stale, but the atomic INSERT...SELECT...RETURNING is still the
     // authoritative gate and correctly returns no job.
-    queryQueue.push([{ active: true, auto_reindex_enabled: true }]); // probe (now stale)
+    queryQueue.push([{ active: true, auto_reindex_enabled: true, searchable: true }]); // probe (now stale)
     queryQueue.push([]); // INSERT ... RETURNING: 0 rows (source deactivated in the gap)
 
     const result = await startIncrementalReindexJob(queueEnv(), USER_ID, "DS-my-strategy", [
@@ -1312,7 +1321,7 @@ describe("startIncrementalReindexJob (WP-545 Ф13)", () => {
   });
 
   it("marks the job failed, never the source's index_state, when enqueueing throws", async () => {
-    queryQueue.push([{ active: true, auto_reindex_enabled: true }]); // probe
+    queryQueue.push([{ active: true, auto_reindex_enabled: true, searchable: true }]); // probe
     queryQueue.push([{ id: "job-inc-3", generation: 5 }]); // INSERT ... RETURNING
     queryQueue.push(new Error("connection reset")); // UPDATE running throws
 
@@ -1332,7 +1341,7 @@ describe("startIncrementalReindexJob (WP-545 Ф13)", () => {
   }
 
   it("logs how long the probe, the insert, the status update and the queue send each took", async () => {
-    queryQueue.push([{ active: true, auto_reindex_enabled: true }]); // probe
+    queryQueue.push([{ active: true, auto_reindex_enabled: true, searchable: true }]); // probe
     queryQueue.push([{ id: "job-inc-4", generation: 5 }]); // INSERT ... RETURNING
     queryQueue.push([]); // UPDATE running
     const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
@@ -1368,7 +1377,7 @@ describe("startIncrementalReindexJob (WP-545 Ф13)", () => {
   });
 
   it("logs the duration of an insert that fails and still answers with a failed result", async () => {
-    queryQueue.push([{ active: true, auto_reindex_enabled: true }]); // probe
+    queryQueue.push([{ active: true, auto_reindex_enabled: true, searchable: true }]); // probe
     queryQueue.push(new Error("insert deadlock")); // INSERT throws
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
@@ -1383,7 +1392,7 @@ describe("startIncrementalReindexJob (WP-545 Ф13)", () => {
   });
 
   it("logs the duration of a status update that fails before the job is enqueued", async () => {
-    queryQueue.push([{ active: true, auto_reindex_enabled: true }]); // probe
+    queryQueue.push([{ active: true, auto_reindex_enabled: true, searchable: true }]); // probe
     queryQueue.push([{ id: "job-inc-6", generation: 5 }]); // INSERT ... RETURNING
     queryQueue.push(new Error("connection reset")); // UPDATE running throws
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -1401,7 +1410,7 @@ describe("startIncrementalReindexJob (WP-545 Ф13)", () => {
   });
 
   it("logs the queue send duration and fails the job when sendBatch rejects", async () => {
-    queryQueue.push([{ active: true, auto_reindex_enabled: true }]); // probe
+    queryQueue.push([{ active: true, auto_reindex_enabled: true, searchable: true }]); // probe
     queryQueue.push([{ id: "job-inc-5", generation: 5 }]); // INSERT ... RETURNING
     queryQueue.push([]); // UPDATE running
     const env = queueEnv();

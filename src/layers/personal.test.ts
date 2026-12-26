@@ -14,6 +14,12 @@ function nextSqlResult(): unknown[] | Promise<unknown[]> {
   return next ?? [];
 }
 
+// The search list statements of every connect (WP-589 F31) are left out of the connect tests'
+// statement searches, so "no purge" and "no identity overwrite" keep meaning the source's
+// documents and row.
+const isSearchListStatement = (text: string) =>
+  text.includes("AS listing") || text.includes("AS legacy") || text.includes("state = 'legacy_pending'");
+
 function makeMockSql() {
   const sql = ((...args: unknown[]) => {
     sqlCalls.push(args);
@@ -2234,7 +2240,8 @@ describe("connectSource", () => {
   }
 
   function sqlTextContaining(fragment: string): string | undefined {
-    return sqlCalls.map(([t]) => (t as TemplateStringsArray).join(" ")).find((s) => s.includes(fragment));
+    return sqlCalls.map(([t]) => (t as TemplateStringsArray).join(" "))
+      .filter((s) => !isSearchListStatement(s)).find((s) => s.includes(fragment));
   }
 
   it("errors when the user has no GitHub App installation", async () => {
@@ -2334,6 +2341,7 @@ describe("connectSource", () => {
     queryQueue.push([{ index_generation: 2 }]); // UPDATE ... RETURNING index_generation
     queryQueue.push([]); // DELETE documents
     queryQueue.push([]); // DELETE file_index_status
+    queryQueue.push([], [], []); // search list: bind a legacy name row, upsert 'listed', drop a leftover legacy row
     queryQueue.push([{ id: "job-rebind", generation: "2" }]); // INSERT reindex_jobs ... RETURNING
 
     const result = await connectSource(ENV, "user-1", "DS-my-strategy", githubIdentity(Number(REPO_ID)).dependencies);
@@ -2370,6 +2378,7 @@ describe("connectSource", () => {
     queryQueue.push([{ index_generation: 5 }]);
     queryQueue.push([]); // DELETE documents
     queryQueue.push([]); // DELETE file_index_status
+    queryQueue.push([], [], []); // search list: bind a legacy name row, upsert 'listed', drop a leftover legacy row
     queryQueue.push([{ id: "job-legacy", generation: 5 }]);
 
     const result = await connectSource(ENV, "user-1", "DS-my-strategy", githubIdentity(Number(REPO_ID)).dependencies);
@@ -2403,7 +2412,7 @@ describe("connectSource — review fixes (WP-560 Ф3, cold review 02.09)", () =>
     return { getInstallationToken: vi.fn().mockResolvedValue("ghs_test_token"), fetch: fetchMock as unknown as typeof globalThis.fetch };
   }
   function sqlTexts(): string[] {
-    return sqlCalls.map(([t]) => (t as TemplateStringsArray).join(" "));
+    return sqlCalls.map(([t]) => (t as TemplateStringsArray).join(" ")).filter((s) => !isSearchListStatement(s));
   }
 
   it("same repository but index stuck in 'reindexing' → recovery job with a new generation, no purge", async () => {
@@ -2411,6 +2420,7 @@ describe("connectSource — review fixes (WP-560 Ф3, cold review 02.09)", () =>
     queryQueue.push([{ id: 17, index_generation: 1, active: true, github_repository_id: REPO_ID, index_state: "reindexing" }]);
     queryQueue.push([]); // findLiveReindexJob → nothing alive
     queryQueue.push([{ index_generation: 9 }]); // UPDATE ... RETURNING (no DELETEs before it)
+    queryQueue.push([], [], []); // search list: bind a legacy name row, upsert 'listed', drop a leftover legacy row
     queryQueue.push([{ id: "job-recover", generation: 9 }]); // INSERT reindex_jobs
 
     const result = await connectSource(ENV, "user-1", "DS-my-strategy", deps(Number(REPO_ID)));
@@ -2433,6 +2443,7 @@ describe("connectSource — review fixes (WP-560 Ф3, cold review 02.09)", () =>
     queryQueue.push([{ index_generation: 3 }]); // UPDATE ... RETURNING
     queryQueue.push([]); // DELETE documents: a row without a verified binding is cleaned up anyway
     queryQueue.push([]); // DELETE file_index_status
+    queryQueue.push([], [], []); // search list: bind a legacy name row, upsert 'listed', drop a leftover legacy row
     queryQueue.push([{ id: "job-legacy-reconnect", generation: 3 }]);
     const result = await connectSource(ENV, "user-1", "DS-my-strategy", deps(Number(REPO_ID)));
     expect(result.status).toBe("rebound");
@@ -2452,6 +2463,7 @@ describe("connectSource — review fixes (WP-560 Ф3, cold review 02.09)", () =>
     queryQueue.push([{ id: 17, index_generation: 4, active: false, github_repository_id: REPO_ID, index_state: "failed" }]);
     queryQueue.push([]); // findLiveReindexJob → nothing alive
     queryQueue.push([{ index_generation: 5 }]);
+    queryQueue.push([], [], []); // search list: bind a legacy name row, upsert 'listed', drop a leftover legacy row
     queryQueue.push([{ id: "job-reconnect", generation: 5 }]);
     const info = vi.spyOn(console, "log").mockImplementation(() => {});
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -2475,6 +2487,7 @@ describe("connectSource — review fixes (WP-560 Ф3, cold review 02.09)", () =>
     queryQueue.push([{ id: 17, index_generation: 1, active: true, github_repository_id: REPO_ID, index_state: "failed" }]);
     queryQueue.push([]); // findLiveReindexJob → nothing alive
     queryQueue.push([{ index_generation: 3 }]);
+    queryQueue.push([], [], []); // search list: bind a legacy name row, upsert 'listed', drop a leftover legacy row
     queryQueue.push([{ id: "job-recover-2", generation: 3 }]);
     const result = await connectSource(ENV, "user-1", "DS-my-strategy", deps(Number(REPO_ID)));
     expect(result.status).toBe("rebound");
@@ -2507,17 +2520,20 @@ describe("connectSource — review fixes (WP-560 Ф3, cold review 02.09)", () =>
     queryQueue.push([INSTALL_ROW]);
     queryQueue.push([]); // currentRows — none yet
     queryQueue.push([]); // INSERT ... DO NOTHING RETURNING → conflict, nothing inserted
+    queryQueue.push([], [], []); // search list in the same transaction
     queryQueue.push([{ id: 17, index_generation: 1, active: true, github_repository_id: "111", index_state: "ready" }]); // winner bound another repo id
     queryQueue.push([{ index_generation: 2 }]);
     queryQueue.push([]); // DELETE documents
     queryQueue.push([]); // DELETE status
+    queryQueue.push([], [], []); // search list: bind a legacy name row, upsert 'listed', drop a leftover legacy row
     queryQueue.push([{ id: "job-race", generation: 2 }]);
 
     const result = await connectSource(ENV, "user-1", "DS-my-strategy", deps(Number(REPO_ID)));
 
     expect(result.status).toBe("rebound");
     expect(result.rebind_reason).toBe("fingerprint_mismatch");
-    expect(sqlTexts().some((s) => s.includes("DO UPDATE SET"))).toBe(false); // no silent identity overwrite
+    // no silent identity overwrite (the search list upsert, "AS listing", is the person's own list)
+    expect(sqlTexts().some((s) => s.includes("DO UPDATE SET") && !s.includes("AS listing"))).toBe(false);
   });
 });
 
@@ -2526,15 +2542,18 @@ describe("resolveUserContext read gate (WP-560 Ф3)", () => {
     queryQueue.push([]);
     await resolveUserContext(ENV, "user-1");
     const text = (sqlCalls[0][0] as TemplateStringsArray).join(" ");
-    expect(text).toContain("active = true");
+    // params: [table, userId, searchable predicate, includeReindexing, includeInitialTeamWrite]
+    const searchable = sqlCalls[0][3] as string;
+    expect(searchable).toContain("user_source.active = true");
+    expect(searchable).toContain("knowledge.source_search_list");
     expect(text).toContain("index_state = 'ready'");
-    expect(sqlCalls[0][3]).toBe(false); // params: [table, userId, includeReindexing]
+    expect(sqlCalls[0][4]).toBe(false);
   });
 
   it("the indexer opts in to sources that are being rebuilt", async () => {
     queryQueue.push([]);
     await resolveUserContext(ENV, "user-1", { includeReindexing: true });
-    expect(sqlCalls[0][3]).toBe(true);
+    expect(sqlCalls[0][4]).toBe(true);
   });
 
   it("admits a newly bound team source for its first write during indexing", async () => {
@@ -2550,7 +2569,7 @@ describe("resolveUserContext read gate (WP-560 Ф3)", () => {
     );
 
     expect(result.sourceNames).toEqual([source]);
-    expect(sqlCalls[0][4]).toBe(true);
+    expect(sqlCalls[0][5]).toBe(true);
     const query = (sqlCalls[0][0] as TemplateStringsArray).join(" ");
     expect(query).toContain("index_state = 'reindexing'");
     expect(query).toContain("index_generation = 1");

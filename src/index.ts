@@ -128,6 +128,7 @@ import {
   type WpListStatusFilter,
 } from "./layers/work-products.js";
 import { handleQueue, handleWatchdog, startReindexJob, startIncrementalReindexJob, getReindexJobStatus, type ReindexBatchMessage } from "./layers/reindex.js";
+import { NOT_ON_SEARCH_LIST, searchableCondition, searchListTableFor } from "./layers/search-list.js";
 import { buildIngressEvent, PARSE_FAILED } from "./ingress-observation.js";
 
 // --- Types ---
@@ -5421,15 +5422,28 @@ export async function reindexFiles(env: Env, req: ReindexRequest): Promise<{ pro
   // Resolve user_id: L2 platform → NULL (visible to all). L4 personal → user_sources.user_id (required).
   // WP-268: user_sources перенесён в новую `knowledge` БД через mvp/016 (DDL+ETL).
   const isL2 = L2_PLATFORM_SOURCES.has(req.source);
-  const userRows = await sql`SELECT user_id, github_owner FROM user_sources WHERE source = ${req.source} LIMIT 1`;
+  const registered = await sql`SELECT 1 FROM user_sources WHERE source = ${req.source} LIMIT 1`;
 
-  if (isL2 && userRows.length > 0) {
+  if (isL2 && registered.length > 0) {
     result.errors.push(`Conflict: ${req.source} is L2 platform but registered in user_sources`);
     return result;
   }
-  if (!isL2 && userRows.length === 0) {
+  if (!isL2 && registered.length === 0) {
     result.errors.push(`Unregistered L4 source: ${req.source}. Add to user_sources or L2_PLATFORM_SOURCES.`);
     return result;
+  }
+  // WP-589 F31: an L4 source is indexed only for an owner whose copy is on their search list, and
+  // only when that owner is unambiguous: this call carries no user, so two searchable owners of
+  // the same name are refused rather than one picked at random.
+  const userRows = isL2 ? [] : await sql`
+    SELECT user_id, github_owner FROM user_sources AS user_source
+    WHERE source = ${req.source} AND ${sql.unsafe(searchableCondition("user_source", searchListTableFor("user_sources")))}
+    LIMIT 2
+  `;
+  if (!isL2 && userRows.length !== 1) {
+    const reason = userRows.length === 0 ? NOT_ON_SEARCH_LIST : "ambiguous_owner";
+    console.warn(JSON.stringify({ phase: "platform_l4_skipped", source: req.source, reason }));
+    return { ...result, status: "skipped", reason };
   }
 
   const uid = isL2 ? null : (userRows[0].user_id as string);
