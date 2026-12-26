@@ -2360,9 +2360,22 @@ describe("connectSource", () => {
     expect(sqlTextContaining("(user_id, source, status, generation)")).toContain("SELECT");
   });
 
+  it("a source the GitHub app created (active, not on the search list) comes back newly_listed, so its index is built", async () => {
+    queryQueue.push([INSTALL_ROW]);
+    queryQueue.push([{ id: 17, index_generation: 1, active: true, github_repository_id: REPO_ID, index_state: "ready" }]);
+    queryQueue.push([{ active: true, searchable: false }]); // searchState: created by the GitHub app, never listed
+    queryQueue.push([]); // UPDATE (COALESCE no-op)
+
+    const result = await connectSource(ENV, "user-1", "DS-my-strategy", githubIdentity(Number(REPO_ID)).dependencies);
+
+    expect(result.status).toBe("newly_listed");
+    expect(sqlCalls.some(([t]) => (t as TemplateStringsArray).join(" ").includes("AS listing"))).toBe(true);
+  });
+
   it("compares the BIGINT identity as a string — a driver string equals the live numeric id", async () => {
     queryQueue.push([INSTALL_ROW]);
     queryQueue.push([{ id: 17, index_generation: 1, active: true, github_repository_id: REPO_ID, index_state: "ready" }]); // driver returns BIGINT as string
+    queryQueue.push([{ active: true, searchable: true }]); // searchState: already on the search list
     queryQueue.push([]); // UPDATE (COALESCE no-op)
 
     const result = await connectSource(ENV, "user-1", "DS-my-strategy", githubIdentity(Number(REPO_ID)).dependencies);
