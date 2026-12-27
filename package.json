@@ -1,6 +1,7 @@
 {
   "name": "knowledge-mcp",
   "version": "4.1.0",
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
