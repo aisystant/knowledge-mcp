@@ -63,6 +63,7 @@ vi.mock("./layers/personal.js", () => ({
   AmbiguousSourceError: class extends Error {
     constructor(public readonly sources: string[]) { super("Ambiguous source"); }
   },
+  withNamedTeamSource: vi.fn().mockResolvedValue(null),
   resolveUserContext: vi.fn().mockResolvedValue({
     userId: "user-private-1",
     sources: [{ source: "DS-my-strategy", githubOwner: "TserenTserenov", githubRepo: "DS-my-strategy", pathPrefix: "", sourceType: "ds" }],
@@ -140,7 +141,7 @@ vi.mock("./layers/plan-snapshot.js", async (importOriginal) => {
 
 const { handleMcpRequest, TOOLS, default: worker } = await import("./index.js");
 const { personalPlanSnapshot, personalWeekResultProof } = await import("./layers/plan-snapshot.js");
-const { AmbiguousSourceError, resolveUserContext, personalSearchDocuments, personalGetDocument, personalGetDocumentWithSha, personalGetDocumentHistory, personalGetDocumentLive, personalListDirectoryLive, personalListSources, personalListDocuments, personalListPath, writeToGitHub, appendToGitHub, strReplaceInGitHub, deleteFromGitHub, disconnectSource, purgeSource, listOwnedSourceNames } = await import("./layers/personal.js");
+const { AmbiguousSourceError, resolveUserContext, withNamedTeamSource, personalSearchDocuments, personalGetDocument, personalGetDocumentWithSha, personalGetDocumentHistory, personalGetDocumentLive, personalListDirectoryLive, personalListSources, personalListDocuments, personalListPath, writeToGitHub, appendToGitHub, strReplaceInGitHub, deleteFromGitHub, disconnectSource, purgeSource, listOwnedSourceNames } = await import("./layers/personal.js");
 
 const ENV = {
   KNOWLEDGE_DATABASE_URL: "postgres://fake-public",
@@ -704,6 +705,26 @@ describe("dual-mode routing: private mode reaches the personal layer, never the 
     expect(JSON.parse(res.result.content[0].text)).toMatchObject({ content: "private note content", sha: "a".repeat(40) });
     expect(personalGetDocumentWithSha).toHaveBeenCalledTimes(1);
     expect(personalGetDocument).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["get_document", { filename: "a.md", source: "acme/notes", include_sha: true }, "read"],
+    ["list_path", { source: "acme/notes" }, "read"],
+    ["write", { source: "acme/notes", path: "a.md", content: "x" }, "write"],
+  ] as const)("%s: a named team repository without a manual connect reaches the handler under GitHub's spelling", async (tool, args, access) => {
+    const named = { userId: "user-private-1", sources: [], sourceNames: ["acme/Notes"] };
+    vi.mocked(withNamedTeamSource).mockResolvedValueOnce({ ctx: named, source: "acme/Notes" });
+    await callTool(tool, { ...args }, "private");
+    expect(withNamedTeamSource).toHaveBeenCalledWith(ENV, expect.anything(), "acme/notes", access);
+    const handler = { get_document: personalGetDocumentWithSha, list_path: personalListPath, write: writeToGitHub }[tool];
+    expect(vi.mocked(handler).mock.calls.at(-1)).toEqual(expect.arrayContaining([named, "acme/Notes"]));
+  });
+
+  it("delete and search never connect a repository on their own", async () => {
+    vi.mocked(withNamedTeamSource).mockClear();
+    await callTool("search", { query: "x", source: "acme/notes" }, "private");
+    await callTool("delete", { source: "acme/notes", path: "a.md" }, "private");
+    expect(withNamedTeamSource).not.toHaveBeenCalled();
   });
 
   it("get_document: a file closed to the platform answers closed_to_platform (validation), not unavailable", async () => {

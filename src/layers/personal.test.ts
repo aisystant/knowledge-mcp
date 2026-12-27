@@ -2773,6 +2773,7 @@ describe("purgeSource", () => {
     queryQueue.push([{ cnt: 1 }]);
     queryQueue.push([]);
     queryQueue.push([{ cnt: 0 }]);
+    queryQueue.push([], []); // set_config and the search list row left behind
     queryQueue.push([]);
     queryQueue.push([]); // team subscription DELETE
     queryQueue.push([{ documents: 0, file_index_status: 0, reindex_jobs: 0, user_sources: 0 }]);

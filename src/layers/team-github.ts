@@ -44,6 +44,39 @@ export async function activeTeamBinding(env: PersonalEnv, userId: string, source
   return { repositoryId, installationId, owner: String(row.github_owner), repository: String(row.github_repo), generation };
 }
 
+/** A read must not hang on a slow listing; the service finishes it anyway and a retry gets the answer. */
+const BINDINGS_REFRESH_BUDGET_MS = 6_000;
+
+/** Ask the GitHub service to pick up repositories added to the App after the person signed in. */
+async function refreshTeamBindings(env: PersonalEnv, userId: string): Promise<boolean> {
+  if (!teamReposEnabled(env) || !env.GITHUB_INTEGRATION_URL || !env.GITHUB_BROKER_SHARED_SECRET) return false;
+  const base = new URL(env.GITHUB_INTEGRATION_URL);
+  if (base.protocol !== "https:" && base.hostname !== "localhost" && base.hostname !== "127.0.0.1") return false;
+  try {
+    const response = await fetch(new URL("/internal/github-user-token/refresh-bindings", base), {
+      method: "POST", redirect: "manual",
+      headers: { "Content-Type": "application/json", "x-github-broker-secret": env.GITHUB_BROKER_SHARED_SECRET },
+      body: JSON.stringify({ user_id: userId }),
+      signal: AbortSignal.timeout(BINDINGS_REFRESH_BUDGET_MS),
+    });
+    if (!response.ok) {
+      console.warn(JSON.stringify({ event: "team_bindings_refresh_failed", status: response.status }));
+      return false;
+    }
+    return (await response.json() as { refreshed?: unknown }).refreshed === true;
+  } catch (err) {
+    console.warn(JSON.stringify({ event: "team_bindings_refresh_failed", error: err instanceof Error ? err.name : "unknown" }));
+    return false;
+  }
+}
+
+/** The stored binding, or the one found after a refresh: a new repository needs no new sign-in (WP-604). */
+export async function discoverTeamBinding(env: PersonalEnv, userId: string, source: string): Promise<TeamBinding | null> {
+  const known = await activeTeamBinding(env, userId, source);
+  if (known || !teamRepositoryName(source)) return known;
+  return await refreshTeamBindings(env, userId) ? activeTeamBinding(env, userId, source) : null;
+}
+
 export interface TeamTokenLease {
   token: string;
   repositoryId: number;

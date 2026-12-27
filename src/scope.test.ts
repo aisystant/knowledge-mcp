@@ -488,6 +488,15 @@ describe("provisionBridgeScopes (WP-410 срез-2b, explicit connect_source)", 
     expect(serverScopeCall.values).toContainEqual(["plimr/DS-my-strategy"]);
   });
 
+  it.each([[undefined, false], [{ keepRevoked: true }, true]])("lifts a revoked bridge grant only on an explicit connect (%j)", async (options, keeps) => {
+    const { sql, calls } = recordingSql();
+
+    await provisionBridgeScopes(sql, "user-1", "acme/notes", "acme/notes", options);
+
+    expect(calls[0].strings).toContain("WHERE NOT ?::boolean OR agent_scopes_mvp.revoked_at IS NULL");
+    expect(calls[0].values.at(-1)).toBe(keeps);
+  });
+
   it("never lifts a revoked server-scope grant on re-provisioning", async () => {
     const { sql, calls } = recordingSql();
 

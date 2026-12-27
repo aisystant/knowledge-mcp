@@ -477,6 +477,7 @@ export async function provisionBridgeScopes(
   userId: string,
   source: string,
   fullRepo?: string,
+  { keepRevoked = false }: { keepRevoked?: boolean } = {},
 ): Promise<void> {
   const allowedRepos = [source];
   const serverRepo = fullRepo ?? (OWNER_REPO_RE.test(source) ? source : null);
@@ -495,6 +496,8 @@ export async function provisionBridgeScopes(
       allowed_paths = EXCLUDED.allowed_paths,
       allowed_operations = EXCLUDED.allowed_operations,
       revoked_at = NULL
+    -- WP-604: only an explicit connect lifts a revoke; an implicit one leaves the row alone.
+    WHERE NOT ${keepRevoked}::boolean OR agent_scopes_mvp.revoked_at IS NULL
   `;
   // WP-7 (found 2026-10-28, single-user incident): bridge connect never
   // granted server-scope for run_strategist/run_extractor (agent-runner,
