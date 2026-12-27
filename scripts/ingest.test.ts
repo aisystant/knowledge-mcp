@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
-import { ingestSource, contentHash, chunkLargeFile, validateSourceConfigs, SERVER_OWNED_SOURCES, draftReason, parseExcludeArgs, type SourceConfig } from "./ingest.js";
+import { ingestSource, contentHash, chunkLargeFile, validateSourceConfigs, SERVER_OWNED_SOURCES, draftReason, parseExcludeArgs, shouldSkip, type SourceConfig } from "./ingest.js";
 
 type MockQuery = { text: string; type: "select" | "delete" | "insert" | "lock" };
 
@@ -238,6 +238,18 @@ describe("validateSourceConfigs — exclude_drafts (WP-596 Ф10 п.5)", () => {
 
   it("rejects a non-boolean exclude_drafts so a typo cannot silently disable the filter", () => {
     expect(() => validateSourceConfigs([platform({ exclude_drafts: "true" as unknown as boolean })])).toThrow(/true\/false/);
+  });
+});
+
+describe("shouldSkip — exclude patterns match whole path segments", () => {
+  it("skips the excluded folder at any depth", () => {
+    expect(shouldSkip("docs/guide.md", ["docs/"])).toBe(true);
+    expect(shouldSkip("a/docs/guide.md", ["docs/"])).toBe(true);
+    expect(shouldSkip("x/docs/2020/post.md", ["docs/2020/"])).toBe(true);
+  });
+
+  it("keeps a folder whose name only ends with the pattern", () => {
+    expect(shouldSkip(".claude/skills/audit-docs/SKILL.md", ["docs/"])).toBe(false);
   });
 });
 
