@@ -99,6 +99,7 @@ import {
   personalListPath,
   personalMemorySearch,
   connectSource,
+  withNamedTeamSource,
   disconnectSource,
   purgeSource,
   listOwnedSourceNames,
@@ -3286,7 +3287,7 @@ export const TOOLS = [
       type: "object",
       properties: {
         filename: { type: "string", description: "Document filename (relative path). Required unless pattern_id is given; with pattern_id it only picks a file when the id is ambiguous." },
-        source: { type: "string", description: "Source name to disambiguate a document, or to restrict a pattern_id read to one platform source" },
+        source: { type: "string", description: "Source name to disambiguate a document, or to restrict a pattern_id read to one platform source. A team repository is named owner/repo and needs no connect_source call first." },
         pattern_id: { type: "string", maxLength: 64, description: "Platform reads only: the id of one identified level-2 section. Matched exactly: A.1 never returns A.1.1 or A.10. Returns the text from the section heading to the next level-2 heading, in pages of up to 40000 characters cut at paragraph boundaries. Errors: pattern_not_found (with nearest ids), pattern_ambiguous (pass source or filename), pattern_id_source_unsupported (source outside the platform allowlist). Not combinable with format=headings." },
         cursor: { type: "string", maxLength: 1024, description: "Platform pattern reads only: next_cursor from the previous pattern_id page, passed with the same pattern_id. On revision_changed the file was re-indexed: discard the pages and start again without cursor." },
         format: {
@@ -3865,7 +3866,7 @@ export const PRIVATE_TOOLS = [
   },
   {
     name: "purge_source",
-    description: "GDPR hard delete: удалить из личной базы знаний индекс репозитория: документы вместе с векторами поиска (documents), статусы файлов, задачи индексации (reindex_jobs) и запись об источнике (user_source). Необратимо. Работает и для отключённого (неактивного) репозитория: так удаляют данные после disconnect_source или после потери доступа GitHub App. Файлы в самом GitHub не меняются. Другие записи об источнике (ящик заметок, места приёма записей, права агентов) эта команда не трогает. Ответ status=purged приходит только после повторной проверки, что в перечисленных таблицах (поле verified_tables) ничего не осталось; status=partial с полем remaining означает, что удалено не всё: повтори вызов, он дочистит остаток. Для мягкого отключения с сохранением данных используй disconnect_source.",
+    description: "GDPR hard delete: удалить из личной базы знаний индекс репозитория: документы вместе с векторами поиска (documents), статусы файлов, задачи индексации (reindex_jobs) и запись об источнике (user_source). Необратимо. Работает и для отключённого (неактивного) репозитория: так удаляют данные после disconnect_source или после потери доступа GitHub App. Файлы в самом GitHub не меняются. Другие записи об источнике (ящик заметок, места приёма записей, права агентов, имя репозитория в списке поиска) эта команда не трогает. Ответ status=purged приходит только после повторной проверки, что в перечисленных таблицах (поле verified_tables) ничего не осталось; status=partial с полем remaining означает, что удалено не всё: повтори вызов, он дочистит остаток. Для мягкого отключения с сохранением данных используй disconnect_source.",
     inputSchema: {
       type: "object",
       properties: {
@@ -4081,9 +4082,16 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
               ...(proof.ok || proof.reason === "result_pending" ? {} : { isError: true }) } };
           }
 
-          const ctx = await resolveUserContext(env, principal.userId, {
+          let ctx = await resolveUserContext(env, principal.userId, {
             includeInitialTeamWrite: toolName === "write",
           });
+          if (toolName === "write") {
+            const named = await withNamedTeamSource(env, ctx, args.source, "write");
+            if (named) {
+              ctx = named.ctx;
+              args.source = named.source;
+            }
+          }
           const meta = (params as { _meta?: Record<string, unknown> })._meta;
           const requestId = typeof meta?.request_id === "string" ? meta.request_id : undefined;
 
@@ -4593,7 +4601,14 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
               error: { code: -32001, message: "unauthenticated", data: { reason: "unauthenticated", attempted_tool: toolName } },
             }, "auth");
           }
-          const ctx = await resolveUserContext(env, principal.userId);
+          let ctx = await resolveUserContext(env, principal.userId);
+          if (toolName === "get_document" || toolName === "list_path") {
+            const named = await withNamedTeamSource(env, ctx, args.source, "read");
+            if (named) {
+              ctx = named.ctx;
+              args.source = named.source;
+            }
+          }
 
           if (toolName === "search") {
             const results = await personalSearchDocuments(

@@ -24,7 +24,7 @@ vi.mock("@neondatabase/serverless", () => ({ neon: vi.fn(() => makeMockSql()) })
 
 vi.mock("./team-github.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./team-github.js")>()),
-  activeTeamBinding: vi.fn(async () => ({ repositoryId: 77, installationId: 9, owner: "acme", repository: "notes", generation: 1 })),
+  discoverTeamBinding: vi.fn(async () => ({ repositoryId: 77, installationId: 9, owner: "acme", repository: "notes", generation: 1 })),
   issueTeamToken: vi.fn(async () => ({ token: "t", repositoryId: 77, repository: "acme/notes", visibility: "private", generation: 1, release: async () => true })),
 }));
 

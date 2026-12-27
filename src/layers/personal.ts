@@ -1,7 +1,7 @@
 import { ReadFailure, createReadTrace, embeddingsTraceHeaders, fetchReadResponse, readEmbeddingsFailure, readJson, withReadDeadline, type ReadTrace } from "../read-failure.js";
 import { assertOpenToPlatform, isClosedToPlatform } from "./platform-closed.js";
 import { normalizeSearchResultLimit } from "../search-limits.js";
-import { activeTeamBinding, issueTeamToken, repositoryToken, type TeamBinding, teamMarkdownFiles, teamRepositoryName, teamReposEnabled } from "./team-github.js";
+import { activeTeamBinding, discoverTeamBinding, issueTeamToken, repositoryToken, type TeamBinding, teamMarkdownFiles, teamRepositoryName, teamReposEnabled } from "./team-github.js";
 // Personal-corpus data layer for the private MCP mode (WP-410 срез-2b).
 // Ported from personal-knowledge-mcp/src/index.ts, then hardened in this private-mode layer:
 // resolveUserContext, GitHub App JWT signing, writeToGitHub, getInstallationToken.
@@ -2530,6 +2530,8 @@ export interface ConnectSourceResult {
 /** WP-560 Ф18: the gateway sets skipIndex on a free (no subscription) team connection. */
 export interface ConnectSourceOptions {
   skipIndex?: boolean;
+  /** WP-604: connect without an index, and only a source this person has never had a record of. */
+  onlyIfAbsent?: boolean;
 }
 
 export interface ConnectSourceDependencies {
@@ -2537,30 +2539,31 @@ export interface ConnectSourceDependencies {
   fetch?: typeof globalThis.fetch;
 }
 
-async function provisionTeamSourceScope(env: PersonalEnv, userId: string, source: string): Promise<ConnectSourceResult["scope_provisioning"]> {
+async function provisionTeamSourceScope(env: PersonalEnv, userId: string, source: string, keepRevoked: boolean): Promise<ConnectSourceResult["scope_provisioning"]> {
   if (!env.INDICATORS_DATABASE_URL) return "skipped";
   try {
     // Team sources are already 'owner/repo' (connectSource routes here only when
     // source.includes("/")) — pass it through as the server-scope fullRepo too.
-    await provisionBridgeScopes(neon(env.INDICATORS_DATABASE_URL), userId, source, source);
+    await provisionBridgeScopes(neon(env.INDICATORS_DATABASE_URL), userId, source, source, { keepRevoked });
     return "ok";
   } catch {
     return "failed";
   }
 }
 
-async function connectTeamSource(env: PersonalEnv, userId: string, source: string, skipIndex: boolean): Promise<ConnectSourceResult> {
+async function connectTeamSource(env: PersonalEnv, userId: string, source: string, { skipIndex = false, onlyIfAbsent = false }: ConnectSourceOptions): Promise<ConnectSourceResult> {
   const name = teamRepositoryName(source);
   if (!name || !teamReposEnabled(env)) {
     return { source, status: "error", scope_provisioning: "skipped", reindex_triggered: false,
       error: "Командный репозиторий недоступен." };
   }
-  const binding = await activeTeamBinding(env, userId, source);
+  const binding = await discoverTeamBinding(env, userId, source);
   if (!binding) {
     return { source, status: "error", scope_provisioning: "skipped", reindex_triggered: false,
-      error: "Репозиторий отсутствует среди доступных вам установок GitHub App. Повторите github_connect." };
+      error: "Репозиторий отсутствует среди доступных вам установок GitHub App. Проверьте, что владелец включил его в приложение, а у вас есть к нему доступ в GitHub. Если вы ещё не входили через GitHub, выполните github_connect." };
   }
-  const lease = await issueTeamToken(env, userId, binding, "read");
+  // The first write stores a connection only for a person who may write: a refused write leaves no trace.
+  const lease = await issueTeamToken(env, userId, binding, onlyIfAbsent ? "write" : "read");
   if (!lease) {
     return { source, status: "error", scope_provisioning: "skipped", reindex_triggered: false,
       error: "GitHub не подтвердил ваше право читать этот репозиторий." };
@@ -2579,7 +2582,7 @@ async function connectTeamSource(env: PersonalEnv, userId: string, source: strin
   const documents = KNOWLEDGE_TABLES.documents(schema);
   const fileStatus = KNOWLEDGE_TABLES.file_index_status(schema);
   const jobs = KNOWLEDGE_TABLES.reindex_jobs(schema);
-  const scopeProvisioning = await provisionTeamSourceScope(env, userId, source);
+  const scopeProvisioning = await provisionTeamSourceScope(env, userId, source, onlyIfAbsent);
   // connect_team_source is the person's explicit act: every branch below puts the repository on
   // their search list in the transaction that connects it, or on its own when it is already
   // connected and nothing else changes (WP-589 F31).
@@ -2599,6 +2602,7 @@ async function connectTeamSource(env: PersonalEnv, userId: string, source: strin
   ]);
   const connected = opening[1] as Record<string, unknown>[];
   const existing = connected[0];
+  if (onlyIfAbsent) return connectAbsentTeamSource(sql, userId, source, binding, existing, scopeProvisioning, userSources, listing);
   if (skipIndex) return connectTeamSourceWithoutIndex(sql, userId, source, binding, existing, scopeProvisioning, { userSources, documents, fileStatus, jobs }, listing);
   // A source connected for free has no index (indexed=false): a paid reconnect falls through
   // to the full path below and starts indexing instead of answering "already connected".
@@ -2799,6 +2803,83 @@ async function fetchGitHubRepositoryId(
   return null;
 }
 
+/**
+ * First write to a repository nobody connected by hand (WP-604). Never touches an existing row, so
+ * a parallel explicit connect keeps its index job and a source the person disconnected stays so.
+ */
+async function connectAbsentTeamSource(
+  sql: ReturnType<typeof personalDb>,
+  userId: string,
+  source: string,
+  binding: TeamBinding,
+  existing: Record<string, unknown> | undefined,
+  scopeProvisioning: ConnectSourceResult["scope_provisioning"],
+  userSources: string,
+  listing: TeamListing,
+): Promise<ConnectSourceResult> {
+  if (existing) {
+    return { source, status: "error", scope_provisioning: scopeProvisioning, reindex_triggered: false,
+      error: "У репозитория уже есть запись о подключении." };
+  }
+  await sql.transaction([
+    sql`SELECT set_config('app.user_id', ${userId}, true)`,
+    sql`
+      INSERT INTO ${sql.unsafe(userSources)}
+        (user_id, source, github_owner, github_repo, source_type, active,
+         github_repository_id, github_user_binding_id, index_state)
+      VALUES (${userId}, ${source}, ${binding.owner}, ${binding.repository},
+              ${inferSourceType(binding.repository)}, true, ${binding.repositoryId},
+              ${binding.repositoryId}, 'ready')
+      ON CONFLICT (user_id, source) DO NOTHING
+    `,
+    ...listing.statements(),
+  ]);
+  return { source, status: "connected_without_index", scope_provisioning: scopeProvisioning, reindex_triggered: false };
+}
+
+/**
+ * A team repository named explicitly as "owner/repo" needs no manual connect (WP-604).
+ *
+ * Reading stores nothing: the source is added to this request's context only, and the live read
+ * then asks GitHub for the person's right as always. Writing needs a write scope, so the first
+ * write stores a connection without a search index (indexing stays an explicit choice).
+ * A source with any earlier record, under this or an older name, is left to that record: one the
+ * person disconnected is not brought back. The search list row counts too, because it survives a
+ * purge while the user_sources row does not. The returned source carries GitHub's own spelling.
+ */
+export async function withNamedTeamSource(
+  env: PersonalEnv, ctx: UserContext, source: unknown, access: "read" | "write",
+): Promise<{ ctx: UserContext; source: string } | null> {
+  if (typeof source !== "string" || !ctx.userId || !teamReposEnabled(env) || !teamRepositoryName(source)
+    || ctx.sourceNames.includes(source)) return null;
+  const userId = ctx.userId;
+  const binding = await discoverTeamBinding(env, userId, source);
+  if (!binding) return null;
+  const name = `${binding.owner}/${binding.repository}`;
+  if (ctx.sourceNames.includes(name)) return { ctx, source: name };
+  const sql = personalDb(env);
+  const [, recorded] = await sql.transaction([
+    sql`SELECT set_config('app.user_id', ${userId}, true)`,
+    sql`SELECT 1 FROM ${sql.unsafe(KNOWLEDGE_TABLES.user_sources(getKnowledgeSchema(env)))}
+        WHERE user_id = ${userId}
+          AND (LOWER(source) = ${name.toLowerCase()} OR github_repository_id = ${binding.repositoryId})
+        UNION ALL
+        SELECT 1 FROM ${sql.unsafe(searchListTable(env))}
+        WHERE user_id = ${userId}
+          AND (LOWER(source) = ${name.toLowerCase()} OR github_repository_id = ${binding.repositoryId})
+        LIMIT 1`,
+  ]);
+  if (recorded.length > 0) return null;
+  if (access === "write") {
+    const connected = await connectSource(env, userId, name, {}, { onlyIfAbsent: true });
+    if (connected.status === "error") return null;
+    return { ctx: await resolveUserContext(env, userId, { includeInitialTeamWrite: true }), source: name };
+  }
+  const sources = [...ctx.sources, { source: name, githubOwner: binding.owner, githubRepo: binding.repository,
+    pathPrefix: "", sourceType: inferSourceType(binding.repository) }];
+  return { ctx: { ...ctx, sources, sourceNames: sources.map(item => item.source) }, source: name };
+}
+
 /** Mirrors DEFAULT_WATCHDOG_STALE_MINUTES in ./reindex.ts: a job silent longer than this is
  * dead as far as the watchdog is concerned, so a reconnect may take over its source. */
 const LIVE_REINDEX_JOB_WINDOW_MINUTES = 30;
@@ -2836,7 +2917,7 @@ export async function connectSource(
   options: ConnectSourceOptions = {},
 ): Promise<ConnectSourceResult> {
   // skipIndex applies to team sources only; a personal source ignores it (Kimi, peer session 2026-11-13-19).
-  if (source.includes("/")) return connectTeamSource(env, userId, source, options.skipIndex === true);
+  if (source.includes("/")) return connectTeamSource(env, userId, source, options);
   const sql = personalDb(env);
   const schema = getKnowledgeSchema(env);
   const githubInstallationsTable = KNOWLEDGE_TABLES.github_installations(schema);
@@ -3306,6 +3387,16 @@ export async function purgeSource(
       )
       SELECT COUNT(*)::int AS cnt FROM deleted
     `,
+    // A team source connected before the search list existed has no row there. Leave one, so that
+    // naming the repository later does not bring back what the person removed (WP-604). An inactive
+    // source is not searchable, and an explicit connect turns the row into 'listed'.
+    ...(teamCleanup
+      ? [sql`SELECT set_config('app.user_id', ${userId}, true)`,
+        sql`INSERT INTO ${sql.unsafe(searchListTable(env))} (user_id, github_repository_id, source, state)
+            SELECT user_id, github_repository_id, source, 'legacy_pending' FROM ${sql.unsafe(userSourcesTable)}
+            WHERE user_id = ${userId} AND source = ${source}
+            ON CONFLICT DO NOTHING`]
+      : []),
     sql`DELETE FROM ${sql.unsafe(userSourcesTable)} WHERE user_id = ${userId} AND source = ${source}`,
     ...(teamCleanup
       ? [sql`DELETE FROM knowledge.github_team_reindex_subscriptions

@@ -1,6 +1,11 @@
-import { describe, expect, it, vi } from "vitest";
-import { enumerateTeamMarkdownFiles, repositoryToken, teamMarkdownFiles, teamRepositoryName, teamReposEnabled } from "./team-github.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { discoverTeamBinding, enumerateTeamMarkdownFiles, repositoryToken, teamMarkdownFiles, teamRepositoryName, teamReposEnabled } from "./team-github.js";
 import type { UserContext } from "./personal.js";
+
+let bindingRows: Array<Record<string, unknown>[]> = [];
+vi.mock("@neondatabase/serverless", () => ({ neon: () => Object.assign(() => [], {
+  transaction: async () => [[], bindingRows.shift() ?? []],
+}) }));
 
 const context: UserContext = {
   userId: "user-1",
@@ -91,5 +96,47 @@ describe("team repository Markdown listing", () => {
     } finally {
       warn.mockRestore();
     }
+  });
+});
+
+describe("discovering a repository added after the sign-in", () => {
+  const env = { DATABASE_URL: "postgres://test", GITHUB_TEAM_REPOS_ENABLED: "true",
+    GITHUB_INTEGRATION_URL: "https://github-service.test", GITHUB_BROKER_SHARED_SECRET: "broker-secret" };
+  const row = { repository_id: 5, installation_id: 6, github_owner: "Acme", github_repo: "Notes", generation: 1 };
+  const refresh = vi.fn();
+
+  beforeEach(() => {
+    bindingRows = [];
+    refresh.mockReset().mockResolvedValue(Response.json({ refreshed: true }));
+    vi.stubGlobal("fetch", refresh);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("does not ask the GitHub service about a known repository", async () => {
+    bindingRows = [[row]];
+    expect(await discoverTeamBinding(env, "user-1", "acme/notes")).toMatchObject({ repositoryId: 5 });
+    expect(refresh).not.toHaveBeenCalled();
+  });
+
+  it("finds a new repository after one refresh for this person", async () => {
+    bindingRows = [[], [row]];
+    expect(await discoverTeamBinding(env, "user-1", "acme/notes")).toMatchObject({ owner: "Acme", repository: "Notes" });
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(String(refresh.mock.calls[0][0])).toBe("https://github-service.test/internal/github-user-token/refresh-bindings");
+    expect(JSON.parse(refresh.mock.calls[0][1].body)).toEqual({ user_id: "user-1" });
+  });
+
+  it.each([
+    ["an older GitHub service", () => Promise.resolve(new Response(null, { status: 404 }))],
+    ["a timeout", () => Promise.reject(new DOMException("slow", "TimeoutError"))],
+    ["a skipped refresh", () => Promise.resolve(Response.json({ refreshed: false }))],
+  ])("answers as before on %s", async (_name, answer) => {
+    bindingRows = [[], [row]];
+    refresh.mockImplementation(answer);
+    expect(await discoverTeamBinding(env, "user-1", "acme/notes")).toBeNull();
   });
 });

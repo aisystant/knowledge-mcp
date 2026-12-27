@@ -18,7 +18,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { reindexFiles } from "../index.js";
-import { personalListSources, resolveUserContext } from "./personal.js";
+import { disconnectSource, personalListSources, purgeSource, resolveUserContext, withNamedTeamSource } from "./personal.js";
 import { startIncrementalReindexJob, startReindexJob } from "./reindex.js";
 import { listSourceStatements, searchState } from "./search-list.js";
 
@@ -301,5 +301,36 @@ describe.skipIf(!PG_URL)("search list on real PostgreSQL (WP-589 F31)", () => {
 
     expect(result).toMatchObject({ status: "skipped", reason: "not_on_search_list" });
     expect(await count("knowledge.reindex_jobs", "from-github-app")).toBe(0);
+  });
+
+  it("a named team repository opens without a manual connect, but not once the person disconnected or purged it", async () => {
+    await migrate();
+    await query(`CREATE TABLE knowledge.github_user_repo_bindings (
+      user_id TEXT, repository_id BIGINT, installation_id BIGINT, github_owner TEXT, github_repo TEXT,
+      generation BIGINT DEFAULT 1, active BOOLEAN DEFAULT true)`);
+    await query(`CREATE TABLE knowledge.github_team_reindex_subscriptions (user_id TEXT, source TEXT, active BOOLEAN)`);
+    await query(`INSERT INTO knowledge.github_user_repo_bindings (user_id, repository_id, installation_id, github_owner, github_repo)
+      VALUES ($1, 41, 9, 'acme', 'Fresh'), ($1, 42, 9, 'acme', 'Used'), ($1, 43, 9, 'acme', 'Old')`, [PERSON]);
+    const env = { ...ENV, GITHUB_TEAM_REPOS_ENABLED: "true" };
+    const open = async (source: string) => (await withNamedTeamSource(
+      env, { userId: PERSON, sources: [], sourceNames: [] }, source, "read"))?.source ?? null;
+
+    expect(await open("acme/fresh")).toBe("acme/Fresh");
+    expect(await count(USER_SOURCES, "acme/Fresh")).toBe(0);
+
+    await seedSource("acme/Used", { repositoryId: 42 });
+    await list("acme/Used", "listed", 42);
+    await disconnectSource(env, PERSON, "acme/Used");
+    expect(await open("acme/used")).toBeNull();
+    await purgeSource(env, PERSON, "acme/Used");
+    expect(await count(USER_SOURCES, "acme/Used")).toBe(0);
+    expect(await open("acme/used")).toBeNull();
+
+    // Disconnected before the search list existed: no list row until the purge leaves one.
+    await seedSource("acme/Old", { active: false, repositoryId: 43, indexState: "failed" });
+    await purgeSource(env, PERSON, "acme/Old");
+    expect(await count(USER_SOURCES, "acme/Old")).toBe(0);
+    expect(await open("acme/old")).toBeNull();
+    expect(await visible()).toEqual([]);
   });
 });
