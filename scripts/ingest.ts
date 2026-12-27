@@ -199,13 +199,15 @@ async function getEmbeddings(
 
 // --- File scanning ---
 
-function shouldSkip(filepath: string, extraExclude?: string[]): boolean {
+// An exclude pattern is a folder name with a slash: "docs/" is that folder at any
+// depth, not "audit-docs/".
+export function shouldSkip(filepath: string, extraExclude?: string[]): boolean {
   for (const pattern of SKIP_PATTERNS) {
     if (pattern.test(filepath)) return true;
   }
   if (extraExclude) {
     for (const pattern of extraExclude) {
-      if (filepath.includes(pattern)) return true;
+      if (filepath.startsWith(pattern) || filepath.includes("/" + pattern)) return true;
     }
   }
   return false;
