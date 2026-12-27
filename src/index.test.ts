@@ -1,9 +1,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { detectQueryType, resolveGithubUrl, hashQuery, rerankWithLLM, enrichWithParentContent, getEmbedding, reindexFiles, searchDocuments, compactSearchResultsForResponse, buildSearchToolResponse, SEARCH_TOOL_RESPONSE_BUDGET_BYTES, normalizeSearchResultLimit, resolveDocument, normalizeDocumentLookupQuery, classifyDocumentResolution, handleMcpRequest, TOOLS, PRIVATE_TOOLS, PUBLIC_ONLY_TOOL_NAMES, WITHDRAWN_TOOL_MESSAGES, extractTitle, buildPathTree, checkFileSizeAdmission, partitionFilesBySize, SKILL_FILE_PATTERN, resolveScheduledJob, FULL_INGEST_SOURCES, HEARTBEAT_PACK_SOURCES, heartbeatSourceOrder, buildFullIngestBatchRanges, fullIngestDisabled, splitForSendBatch, groupStagingRows, fullIngestRetryDelaySeconds, dedupeChunkFilenames, PLATFORM_ALLOWED_SOURCES, isPlatformAllowedSource, conceptGraphBase } from "./index.js";
+import { detectQueryType, resolveGithubUrl, hashQuery, rerankWithLLM, enrichWithParentContent, getEmbedding, reindexFiles, searchDocuments, compactSearchResultsForResponse, buildSearchToolResponse, SEARCH_TOOL_RESPONSE_BUDGET_BYTES, normalizeSearchResultLimit, resolveDocument, normalizeDocumentLookupQuery, classifyDocumentResolution, handleMcpRequest, TOOLS, PRIVATE_TOOLS, PUBLIC_ONLY_TOOL_NAMES, WITHDRAWN_TOOL_MESSAGES, extractTitle, buildPathTree, checkFileSizeAdmission, partitionFilesBySize, SKILL_FILE_PATTERN, resolveSourceType, L2_PLATFORM_SOURCES, resolveScheduledJob, FULL_INGEST_SOURCES, HEARTBEAT_PACK_SOURCES, heartbeatSourceOrder, buildFullIngestBatchRanges, fullIngestDisabled, splitForSendBatch, groupStagingRows, fullIngestRetryDelaySeconds, dedupeChunkFilenames, PLATFORM_ALLOWED_SOURCES, isPlatformAllowedSource, conceptGraphBase } from "./index.js";
 import type { SearchResult, Env } from "./index.js";
 import worker from "./index.js";
 import { PRIVATE_TOOL_NAMES } from "./layers/private.js";
 import { chunkLargeFile, contentHash } from "../scripts/ingest.js";
+import { readFileSync } from "node:fs";
 import { neon } from "@neondatabase/serverless";
 import { withUserContext } from "./rls.js";
 
@@ -668,8 +669,8 @@ describe("partitionFilesBySize", () => {
 });
 
 // --- SKILL_FILE_PATTERN (WP-560 Ф11 — the narrow filter that keeps
-// rebuildSkillsIndex() from ever handing reindexFiles() anything but SKILL.md
-// files, satisfying the ArchGate condition that the 15-min cron must not touch
+// rebuildSkillsIndex() from ever handing reindexFiles() anything but the .md
+// files of a skill folder, satisfying the ArchGate condition that the 15-min cron must not touch
 // the rest of FMT-exocortex-template's index) ---
 describe("SKILL_FILE_PATTERN", () => {
   it("matches a top-level skill's SKILL.md", () => {
@@ -678,6 +679,15 @@ describe("SKILL_FILE_PATTERN", () => {
 
   it("matches a skill name containing digits and hyphens", () => {
     expect(SKILL_FILE_PATTERN.test(".claude/skills/day-open-2/SKILL.md")).toBe(true);
+  });
+
+  it("matches the files a skill loads from its own folder", () => {
+    expect(SKILL_FILE_PATTERN.test(".claude/skills/practicum-onboarding/s1.md")).toBe(true);
+    expect(SKILL_FILE_PATTERN.test(".claude/skills/practicum-onboarding/repository.md")).toBe(true);
+  });
+
+  it("rejects a file that is not Markdown", () => {
+    expect(SKILL_FILE_PATTERN.test(".claude/skills/verify/falsification_lint.py")).toBe(false);
   });
 
   it("rejects a file inside a skill's own subdirectory (e.g. its scripts/)", () => {
@@ -695,6 +705,23 @@ describe("SKILL_FILE_PATTERN", () => {
 
   it("rejects SKILL.md with no skill-name directory", () => {
     expect(SKILL_FILE_PATTERN.test(".claude/skills/SKILL.md")).toBe(false);
+    expect(SKILL_FILE_PATTERN.test(".claude/skills/README.md")).toBe(false);
+  });
+});
+
+// A live refresh and the bulk ingest write the same rows, so they must give them the same type.
+describe("resolveSourceType", () => {
+  const registry = JSON.parse(
+    readFileSync(new URL("../scripts/sources-platform.json", import.meta.url), "utf8"),
+  ) as Array<{ source: string; source_type: string }>;
+  const liveSources = registry.filter((entry) => L2_PLATFORM_SOURCES.has(entry.source));
+
+  it.each(liveSources)("$source is $source_type, as in the bulk registry", ({ source, source_type }) => {
+    expect(resolveSourceType(source)).toBe(source_type);
+  });
+
+  it("covers the template that carries the skills", () => {
+    expect(liveSources.map((entry) => entry.source)).toContain("FMT-exocortex-template");
   });
 });
 
