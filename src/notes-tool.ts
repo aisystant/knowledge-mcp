@@ -5,7 +5,7 @@ import { resolveSourcePath } from "./repository-path.js";
 import { hasDotfileSegment } from "./scope.js";
 import {
   undoNote, validateOperationId, writeNote,
-  type NoteDependencies, type NoteResult, type NoteSourceLabel, type NoteStore, type NoteTargetRef,
+  type NoteDependencies, type NoteInbox, type NoteResult, type NoteSourceLabel, type NoteStore, type NoteTargetRef,
 } from "./layers/notes.js";
 import type { NoteRepositoryAccess } from "./layers/notes-github.js";
 import type { UserContext } from "./layers/personal.js";
@@ -48,7 +48,7 @@ function fromResult(result: NoteResult): NoteToolResponse {
   return result.outcome === "scope_denied" ? { kind: "denied", denyResponse: result.deny } : { kind: "ok", payload: result };
 }
 
-const INBOX_ACTIONS: ReadonlySet<unknown> = new Set(["get", "set", "status"]);
+const INBOX_ACTIONS: ReadonlySet<unknown> = new Set(["get", "set", "status", "revoke"]);
 
 export async function handleNoteToolCall(
   toolName: string, args: Record<string, unknown>, tool: NoteToolContext,
@@ -97,19 +97,33 @@ async function handleWriteMode(args: Record<string, unknown>, tool: NoteToolCont
 
 async function handleInbox(args: Record<string, unknown>, tool: NoteToolContext): Promise<NoteToolResponse> {
   switch (args.action) {
-    case "get": {
-      const inbox = await tool.store.getInbox();
-      return { kind: "ok", payload: inbox
-        ? { outcome: "ok", configured: true, source: inbox.source, path: inbox.path, enabled: inbox.enabled }
-        : { outcome: "ok", configured: false } };
-    }
+    case "get":
+      return storedInbox(await tool.store.getInbox());
+    case "revoke":
+      return revokeInbox(tool);
     case "set":
       return setInbox(args, tool);
     case "status":
       return inboxStatus(args, tool);
     default:
-      return { kind: "invalid", message: "action: 'get', 'set' или 'status'." };
+      return { kind: "invalid", message: "action: 'get', 'set', 'status' или 'revoke'." };
   }
+}
+
+function storedInbox(inbox: NoteInbox | null): NoteToolResponse {
+  return { kind: "ok", payload: inbox
+    ? { outcome: "ok", configured: true, source: inbox.source, path: inbox.path, enabled: inbox.enabled }
+    : { outcome: "ok", configured: false } };
+}
+
+/**
+ * Withdraws the person's own consent. It takes no target, so it cannot repoint the inbox, and it
+ * works after the source is disconnected; the gateway lets it through without a subscription.
+ */
+async function revokeInbox(tool: NoteToolContext): Promise<NoteToolResponse> {
+  const inbox = await tool.store.getInbox();
+  if (!inbox?.enabled) return storedInbox(inbox);
+  return storedInbox(await tool.store.setInbox({ source: inbox.source, path: inbox.path, enabled: false }));
 }
 
 async function setInbox(args: Record<string, unknown>, tool: NoteToolContext): Promise<NoteToolResponse> {
