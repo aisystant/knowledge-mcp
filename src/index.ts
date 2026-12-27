@@ -3626,11 +3626,11 @@ export const PRIVATE_TOOLS = [
   {
     // WP-262 F4 stage 2: the person's notes inbox and their standing consent to append to it.
     name: "note_inbox",
-    description: "The person's quick-notes inbox (WP-262 F4). action:'get' — current setting. action:'set' — source, path (a Markdown file inside a connected source) and enabled; with enabled:true the service first checks that it can write there (and that expected_repository / expected_branch / expected_path match, when given) and answers not_ready without saving if not; enabled:true means the person explicitly turned on platform-written notes, enabled:false revokes it (new notes and retries are refused, undo keeps working). Call 'set' only on the person's own explicit action, never on your own initiative. action:'status' — readiness to write (configured, enabled, source connected, write access, optional expected_branch equals the repository default branch).",
+    description: "The person's quick-notes inbox (WP-262 F4). action:'get' — current setting. action:'set' — source, path (a Markdown file inside a connected source) and enabled; with enabled:true the service first checks that it can write there (and that expected_repository / expected_branch / expected_path match, when given) and answers not_ready without saving if not; enabled:true means the person explicitly turned on platform-written notes, enabled:false revokes it (new notes and retries are refused, undo keeps working). Call 'set' only on the person's own explicit action, never on your own initiative. action:'revoke' — switch the current inbox off: no other arguments, no subscription needed, works even when the source is no longer connected. action:'status' — readiness to write (configured, enabled, source connected, write access, optional expected_branch equals the repository default branch).",
     inputSchema: {
       type: "object",
       properties: {
-        action: { type: "string", enum: ["get", "set", "status"] },
+        action: { type: "string", enum: ["get", "set", "status", "revoke"] },
         source: { type: "string", description: "action:'set' only. A connected source name." },
         path: { type: "string", description: "action:'set' only. Markdown file of the inbox, e.g. inbox/fleeting-notes.md." },
         enabled: { type: "boolean", description: "action:'set' only. The person's own choice: true = append notes, false = revoked." },

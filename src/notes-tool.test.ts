@@ -176,6 +176,34 @@ describe("inbox changes and the write scope", () => {
   });
 });
 
+describe("revoke", () => {
+  const revoke = (tool: NoteToolContext, extra: Record<string, unknown> = {}) =>
+    handleNoteToolCall("note_inbox", { action: "revoke", ...extra }, tool);
+
+  it("switches the stored inbox off without a write right, even after the source is disconnected", async () => {
+    const { tool, authorized } = context();
+    await handleNoteToolCall("note_inbox", { action: "set", source: "DS-my-strategy", path: "inbox/n.md", enabled: true }, tool);
+    authorized.length = 0;
+    tool.ctx.sources = [];
+    tool.ctx.sourceNames = [];
+    const off = { kind: "ok", payload: { outcome: "ok", configured: true, source: "DS-my-strategy", path: "inbox/n.md", enabled: false } };
+    expect(await revoke(tool)).toEqual(off);
+    expect(await handleNoteToolCall("note_inbox", { action: "get" }, tool)).toEqual(off);
+    expect(authorized).toEqual([]);
+  });
+
+  it("never repoints the inbox or switches it on, whatever else is sent", async () => {
+    const { tool } = context();
+    await handleNoteToolCall("note_inbox", { action: "set", source: "DS-my-strategy", path: "inbox/n.md", enabled: true }, tool);
+    expect(await revoke(tool, { path: "other.md", enabled: true })).toMatchObject({ payload: { path: "inbox/n.md", enabled: false } });
+  });
+
+  it("without an inbox saves nothing", async () => {
+    const { tool } = context();
+    expect(await revoke(tool)).toEqual({ kind: "ok", payload: { outcome: "ok", configured: false } });
+  });
+});
+
 describe("gateway review fixes (07.12)", () => {
   it("an inbox in a dot directory is refused regardless of the scope guard mode", async () => {
     const { tool, authorized } = context();
