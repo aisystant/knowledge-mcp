@@ -1,10 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import { classifyNoteRead, createNoteFileAccessFactory, treeEntries } from "./notes-github.js";
-import type { PersonalEnv, UserContext } from "./personal.js";
+import { getInstallationToken, type PersonalEnv, type UserContext } from "./personal.js";
+import { ReadFailure } from "../read-failure.js";
 
 vi.mock("./personal.js", async importOriginal => ({
   ...await importOriginal<typeof import("./personal.js")>(),
-  getInstallationToken: async () => "token",
+  getInstallationToken: vi.fn(async () => "token"),
 }));
 
 const SHA = "a".repeat(40);
@@ -160,5 +161,23 @@ describe("listFileNames of a note directory", () => {
     await file.read(HEAD);
     await file.read();
     expect(api.urls).toEqual([`${repo}/contents/notes/a.md?ref=${HEAD}`, `${repo}/contents/notes/a.md`]);
+  });
+});
+
+describe("access refusals when opening a note repository (WP-560)", () => {
+  const ctx: UserContext = {
+    userId: "user-1", sourceNames: ["PD-memory"],
+    sources: [{ source: "PD-memory", githubOwner: "owner", githubRepo: "PD-memory", pathPrefix: "", sourceType: "ds" }],
+  };
+  const open = () => createNoteFileAccessFactory({} as PersonalEnv, ctx)({ source: "PD-memory", path: "notes/a.md" });
+
+  it.each(["github_account_mismatch", "github_repository_not_granted"] as const)("reports %s as no confirmed access", async code => {
+    vi.mocked(getInstallationToken).mockRejectedValueOnce(new ReadFailure(code, "github_token"));
+    expect(await open()).toBeNull();
+  });
+
+  it("does not hide any other failure as a missing access", async () => {
+    vi.mocked(getInstallationToken).mockRejectedValueOnce(new ReadFailure("dependency_unavailable", "github_token"));
+    await expect(open()).rejects.toMatchObject({ code: "dependency_unavailable" });
   });
 });

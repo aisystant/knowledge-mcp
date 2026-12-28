@@ -529,7 +529,7 @@ export function defaultPlanSnapshotDependencies(env: PersonalEnv): PlanSnapshotD
     // (a full reindex, a fresh connect) is still connected for it.
     resolveContext: userId => resolveUserContext(env, userId, { includeReindexing: true }),
     lease: (ctx, source, signal) => repositoryToken(env, ctx, source.source, "read", () => getInstallationToken(
-      env, ctx.userId, source.githubRepo,
+      env, ctx.userId, source.githubOwner, source.githubRepo,
       (input, init) => fetchReadResponse(input, init ?? {}, "github_token", signal), "read")),
     timeoutMs: 15_000,
   };

@@ -240,10 +240,8 @@ describe("dual-mode routing: private mode reaches the personal layer, never the 
   describe("error_code for delete/history success:false (WP-596 Ф4)", () => {
     const sha = "a".repeat(40);
 
-    it("classifies a GitHub write-permission refusal as auth", async () => {
-      vi.mocked(deleteFromGitHub).mockResolvedValueOnce({
-        success: false, reason: "github_write_denied", error: "GitHub не подтвердил право записи",
-      });
+    it.each(["github_write_denied", "github_account_mismatch", "github_repository_not_granted"])("classifies the GitHub refusal %s as auth", async reason => {
+      vi.mocked(deleteFromGitHub).mockResolvedValueOnce({ success: false, reason, error: "refused" });
       const response = await callTool("delete", { source: "DS-my-strategy", path: "notes/a.md", expected_sha: sha }, "private");
       expect((response.result as { isError?: boolean; error_code?: string }).isError).toBe(true);
       expect((response.result as { error_code?: string }).error_code).toBe("auth");

@@ -175,7 +175,7 @@ describe("personalReindexFiles at the rate limit", () => {
   });
 
   it("pauses when the token itself is refused at the rate limit", async () => {
-    vi.mocked(getInstallationToken).mockImplementation(async (_env, _userId, _repo, request = fetch) => {
+    vi.mocked(getInstallationToken).mockImplementation(async (_env, _userId, _owner, _repo, request = fetch) => {
       const resp = await request("https://api.github.com/app/installations/1/access_tokens", { method: "POST" });
       return resp.ok ? "ghs_token" : null;
     });

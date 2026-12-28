@@ -284,6 +284,14 @@ describe("embeddings outage (WP-568 Ф10, 14.11)", () => {
       .toBe("внешний сервис отказал");
   });
 
+  it.each([
+    ["github_account_mismatch", "выдача ключа GitHub невозможна: хранилище на другом аккаунте GitHub"],
+    ["github_repository_not_granted", "выдача ключа GitHub отклонена: у приложения нет доступа к хранилищу или нужных прав"],
+  ])("names the GitHub access refusal %s (WP-560)", (code, detail) => {
+    const reason = tagDependencyFailure("x", { stage: "github_token", code });
+    expect(renderCenterEvent({ status: "failed", kind: "full", source: "DS-x", userId: "u-2", reason }, "op-1")?.detail).toBe(detail);
+  });
+
   it("shows the operator's own reason without the machine tag", () => {
     expect(renderNotice({ status: "failed", kind: "incremental", source: "DS-x", userId: "op-1", reason: DENIED }, "op-1"))
       .toBe("Инкрементальная переиндексация источника DS-x не удалась: guide/2026-11-14.md: Сервис отклонил доступ. Проверь подключение; повтор того же запроса не восстановит права.");

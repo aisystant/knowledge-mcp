@@ -28,7 +28,7 @@ describe("readLease", () => {
 
   it("returns the token issued on a retry after a transient refusal", async () => {
     vi.mocked(repositoryToken).mockResolvedValueOnce(null).mockResolvedValueOnce(lease("second"));
-    const pending = readLease(ENV, CTX, TEAM_SOURCE, "wp5-f64-index-race-test");
+    const pending = readLease(ENV, CTX, TEAM_SOURCE, "MimEcoSys", "wp5-f64-index-race-test");
     await vi.advanceTimersByTimeAsync(totalDelay);
     expect((await pending)?.token).toBe("second");
     expect(repositoryToken).toHaveBeenCalledTimes(2);
@@ -36,14 +36,14 @@ describe("readLease", () => {
 
   it("retries after a thrown broker error (timeout) too", async () => {
     vi.mocked(repositoryToken).mockRejectedValueOnce(new Error("timeout")).mockResolvedValueOnce(lease("after-throw"));
-    const pending = readLease(ENV, CTX, TEAM_SOURCE, "wp5-f64-index-race-test");
+    const pending = readLease(ENV, CTX, TEAM_SOURCE, "MimEcoSys", "wp5-f64-index-race-test");
     await vi.advanceTimersByTimeAsync(totalDelay);
     expect((await pending)?.token).toBe("after-throw");
   });
 
   it("gives up after the last retry when every attempt is refused (revoked access stays revoked)", async () => {
     vi.mocked(repositoryToken).mockResolvedValue(null);
-    const pending = readLease(ENV, CTX, TEAM_SOURCE, "wp5-f64-index-race-test");
+    const pending = readLease(ENV, CTX, TEAM_SOURCE, "MimEcoSys", "wp5-f64-index-race-test");
     await vi.advanceTimersByTimeAsync(totalDelay);
     expect(await pending).toBeNull();
     expect(repositoryToken).toHaveBeenCalledTimes(TEAM_TOKEN_RETRY_DELAYS_MS.length + 1);
@@ -52,13 +52,13 @@ describe("readLease", () => {
   it("does not retry once the local binding is no longer active", async () => {
     vi.mocked(repositoryToken).mockResolvedValue(null);
     vi.mocked(activeTeamBinding).mockResolvedValue(null);
-    expect(await readLease(ENV, CTX, TEAM_SOURCE, "wp5-f64-index-race-test")).toBeNull();
+    expect(await readLease(ENV, CTX, TEAM_SOURCE, "MimEcoSys", "wp5-f64-index-race-test")).toBeNull();
     expect(repositoryToken).toHaveBeenCalledOnce();
   });
 
   it("does not retry a personal source", async () => {
     vi.mocked(repositoryToken).mockResolvedValue(null);
-    expect(await readLease(ENV, CTX, "DS-my-strategy", "DS-my-strategy")).toBeNull();
+    expect(await readLease(ENV, CTX, "DS-my-strategy", "TserenTserenov", "DS-my-strategy")).toBeNull();
     expect(repositoryToken).toHaveBeenCalledOnce();
     expect(activeTeamBinding).not.toHaveBeenCalled();
   });

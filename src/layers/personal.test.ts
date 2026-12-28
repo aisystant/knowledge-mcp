@@ -158,7 +158,7 @@ describe("team repository write diagnostics", () => {
  * helper right before its queuedFetch setup) and then issues exactly one HTTP call
  * (POST .../access_tokens) before any Contents API call. */
 function installationTokenResponses(): Response[] {
-  queryQueue.push([{ installation_id: 42 }]);
+  queryQueue.push([{ installation_id: 42, github_username: "TserenTserenov" }]);
   return [
     responseJson({ token: "installation-token" }), // POST /access_tokens
   ];
@@ -1363,7 +1363,7 @@ describe("allocatePostNumber (WP-560 Ф12)", () => {
     const result = await git.scaffold(scaffoldInput);
     const filename = result.scaffold!.paths[0];
     expect(result.next_action).toContain("include_sha:true");
-    queryQueue.push([{ installation_id: 42 }]);
+    queryQueue.push([{ installation_id: 42, github_username: "TserenTserenov" }]);
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) =>
       String(input).endsWith("/access_tokens") ? responseJson({ token: "fake-token" }) : git.request(input, init));
     const live = await personalGetDocumentWithSha(ENV_WITH_APP, allocatorContext, filename, knowledgeIndexTarget.source);
@@ -1744,7 +1744,7 @@ describe("appendToGitHub (WP-7 Ф204)", () => {
   });
 
   it("replays a prior commit by operation_id instead of appending the fragment again", async () => {
-    queryQueue.push([{ installation_id: 42 }]);
+    queryQueue.push([{ installation_id: 42, github_username: "TserenTserenov" }]);
     const calls = queuedFetch([
       responseJson({ token: "installation-token" }), // personalGetDocumentHistory's own token
       responseJson([
@@ -1757,7 +1757,7 @@ describe("appendToGitHub (WP-7 Ф204)", () => {
   });
 
   it("tags the commit message with operation_id so a later retry can find it", async () => {
-    queryQueue.push([{ installation_id: 42 }]); // personalGetDocumentHistory
+    queryQueue.push([{ installation_id: 42, github_username: "TserenTserenov" }]); // personalGetDocumentHistory
     const calls = queuedFetch([
       responseJson({ token: "installation-token" }),
       responseJson([]), // no prior commit carries this operation_id yet
@@ -1774,7 +1774,7 @@ describe("appendToGitHub (WP-7 Ф204)", () => {
   });
 
   it("still appends when the history lookup itself fails, rather than blocking the write", async () => {
-    queryQueue.push([{ installation_id: 42 }]); // personalGetDocumentHistory
+    queryQueue.push([{ installation_id: 42, github_username: "TserenTserenov" }]); // personalGetDocumentHistory
     queuedFetch([
       responseJson({ token: "installation-token" }),
       responseJson({ message: "rate limited" }, 403), // history lookup fails
@@ -1988,7 +1988,7 @@ describe("strReplaceInGitHub (WP-7 Ф204)", () => {
   });
 
   it("replays a prior commit by operation_id instead of applying the replace again", async () => {
-    queryQueue.push([{ installation_id: 42 }]);
+    queryQueue.push([{ installation_id: 42, github_username: "TserenTserenov" }]);
     const calls = queuedFetch([
       responseJson({ token: "installation-token" }),
       responseJson([
@@ -2036,8 +2036,7 @@ describe("INDEXING_ASYNC_NOTICE wording (WP-7 Ф144)", () => {
   });
 });
 
-// getInstallationToken's signature changed from (env, owner) to (env, userId, repository)
-// on 2026-08-31 (pagination fix, WP-7) — every other test here injects a fixed-return mock
+// getInstallationToken takes (env, userId, owner, repository) — every other test here injects a fixed-return mock
 // via `installationTokenResponses()`'s queryQueue side effect and never inspects call
 // arguments, so a caller silently passing the wrong value (e.g. owner where userId belongs)
 // would pass every other test in this file. These two pin the contract directly.
@@ -2046,7 +2045,7 @@ describe("getInstallationToken call contract (WP-7 2026-08-31 pagination fix)", 
     queryQueue.push([{ installation_id: 42, github_user_id: 99, github_username: "MimEcoSys" }]);
     const calls = queuedFetch([responseJson({ account: { id: 99, login: "MimEcoSys", type: "Organization" } })]);
     const token = await getInstallationToken({ ...ENV_WITH_APP, GITHUB_TEAM_REPOS_ENABLED: "true" },
-      ctx().userId, "editorial-lpf");
+      ctx().userId, "MimEcoSys", "editorial-lpf");
     expect(token).toBeNull();
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toContain("/app/installations/42");
@@ -2056,9 +2055,9 @@ describe("getInstallationToken call contract (WP-7 2026-08-31 pagination fix)", 
     [undefined, "write"],
     ["read", "read"],
   ] as const)("narrows the token to one repository with contents access %s (WP-602 F18)", async (access, expected) => {
-    queryQueue.push([{ installation_id: 42 }]);
+    queryQueue.push([{ installation_id: 42, github_username: "TserenTserenov" }]);
     const calls = queuedFetch([responseJson({ token: "installation-token" })]);
-    const token = await getInstallationToken(ENV_WITH_APP, ctx().userId, "DS-my-strategy", fetch, access);
+    const token = await getInstallationToken(ENV_WITH_APP, ctx().userId, "TserenTserenov", "DS-my-strategy", fetch, access);
     expect(token).toBe("installation-token");
     expect(calls[0].url).toBe("https://api.github.com/app/installations/42/access_tokens");
     expect(JSON.parse(calls[0].body ?? "{}")).toEqual({
@@ -2067,7 +2066,7 @@ describe("getInstallationToken call contract (WP-7 2026-08-31 pagination fix)", 
     });
   });
 
-  it("writeToGitHub calls getInstallationToken with (env, userId, repo) — not owner", async () => {
+  it("writeToGitHub calls getInstallationToken with (env, userId, owner, repo)", async () => {
     const getInstallationToken = vi.fn().mockResolvedValue("ghs_test_token");
     const request = vi.fn()
       .mockResolvedValueOnce(responseJson({ message: "Not Found" }, 404)) // existence check: new file
@@ -2077,10 +2076,10 @@ describe("getInstallationToken call contract (WP-7 2026-08-31 pagination fix)", 
       { getInstallationToken, fetch: request as unknown as typeof globalThis.fetch },
     );
     expect(result.success).toBe(true);
-    expect(getInstallationToken).toHaveBeenCalledWith(ENV, ctx().userId, "DS-my-strategy");
+    expect(getInstallationToken).toHaveBeenCalledWith(ENV, ctx().userId, "TserenTserenov", "DS-my-strategy");
   });
 
-  it("deleteFromGitHub calls getInstallationToken with (env, userId, repo) — not owner", async () => {
+  it("deleteFromGitHub calls getInstallationToken with (env, userId, owner, repo)", async () => {
     const getInstallationToken = vi.fn().mockResolvedValue("ghs_test_token");
     const request = vi.fn()
       .mockResolvedValueOnce(responseJson({ sha: "a".repeat(40), content: "", encoding: "base64" })) // GET existing
@@ -2092,7 +2091,112 @@ describe("getInstallationToken call contract (WP-7 2026-08-31 pagination fix)", 
       { getInstallationToken, fetch: request as unknown as typeof globalThis.fetch },
     );
     expect(result.success).toBe(true);
-    expect(getInstallationToken).toHaveBeenCalledWith(ENV, ctx().userId, "DS-my-strategy");
+    expect(getInstallationToken).toHaveBeenCalledWith(ENV, ctx().userId, "TserenTserenov", "DS-my-strategy");
+  });
+});
+
+describe("choice of the GitHub installation by repository owner (WP-560)", () => {
+  // Newest first, as the query returns them: the repository belongs to the older connection.
+  const TWO_ACCOUNTS = [
+    { installation_id: 7, github_user_id: 700, github_username: "second-account" },
+    { installation_id: 42, github_user_id: 420, github_username: "tserentserenov" },
+  ];
+  const OTHER_ACCOUNT = [TWO_ACCOUNTS[0]];
+  const SOURCE = "DS-my-strategy";
+  const otherAccount = () => responseJson({ account: { id: 700, login: "second-account", type: "User" } });
+  const notGranted = () => responseJson({ message: "not accessible to the parent installation" }, 422);
+
+  it("uses the owner's installation, not the most recently updated one, ignoring login case", async () => {
+    queryQueue.push(TWO_ACCOUNTS);
+    const calls = queuedFetch([responseJson({ token: "installation-token" })]);
+    expect(await getInstallationToken(ENV_WITH_APP, ctx().userId, "TserenTserenov", SOURCE)).toBe("installation-token");
+    expect(calls.map(call => call.url)).toEqual(["https://api.github.com/app/installations/42/access_tokens"]);
+  });
+
+  it("verifies the chosen account, not the newest one, when team access is enabled", async () => {
+    queryQueue.push(TWO_ACCOUNTS);
+    const calls = queuedFetch([
+      responseJson({ account: { id: 420, login: "TserenTserenov", type: "User" } }),
+      responseJson({ token: "installation-token" }),
+    ]);
+    const token = await getInstallationToken({ ...ENV_WITH_APP, GITHUB_TEAM_REPOS_ENABLED: "true" },
+      ctx().userId, "TserenTserenov", SOURCE);
+    expect(token).toBe("installation-token");
+    expect(calls[0].url).toBe("https://api.github.com/app/installations/42");
+  });
+
+  it("names another GitHub account after GitHub confirms its login, without asking for a token", async () => {
+    queryQueue.push(OTHER_ACCOUNT);
+    const calls = queuedFetch([otherAccount()]);
+    await expect(personalGetDocumentLive(ENV_WITH_APP, ctx(), "note.md", SOURCE))
+      .rejects.toMatchObject({ code: "github_account_mismatch", stage: "github_token" });
+    expect(calls.map(call => call.url)).toEqual(["https://api.github.com/app/installations/7"]);
+  });
+
+  it.each([{}, { GITHUB_TEAM_REPOS_ENABLED: "true" }])("keeps a renamed account working while the stored login is old: %j", async flags => {
+    queryQueue.push([{ installation_id: 42, github_user_id: 420, github_username: "old-login" }]);
+    const renamed = () => responseJson({ account: { id: 420, login: "TserenTserenov", type: "User" } });
+    const calls = queuedFetch([renamed(), ...("GITHUB_TEAM_REPOS_ENABLED" in flags ? [renamed()] : []), responseJson({ token: "installation-token" })]);
+    expect(await getInstallationToken({ ...ENV_WITH_APP, ...flags }, ctx().userId, "TserenTserenov", SOURCE)).toBe("installation-token");
+    expect(calls.at(-1)?.url).toBe("https://api.github.com/app/installations/42/access_tokens");
+  });
+
+  it("does not trust a login taken over by another account id", async () => {
+    queryQueue.push([{ installation_id: 42, github_user_id: 420, github_username: "old-login" }]);
+    queuedFetch([responseJson({ account: { id: 999, login: "TserenTserenov", type: "User" } })]);
+    await expect(getInstallationToken(ENV_WITH_APP, ctx().userId, "TserenTserenov", SOURCE))
+      .rejects.toMatchObject({ code: "github_account_mismatch" });
+  });
+
+  it("skips an uninstalled connection but does not call a GitHub outage another account", async () => {
+    queryQueue.push(OTHER_ACCOUNT, OTHER_ACCOUNT);
+    queuedFetch([responseJson({}, 404), responseJson({}, 503)]);
+    const read = () => personalGetDocumentLive(ENV_WITH_APP, ctx(), "note.md", SOURCE);
+    await expect(read()).rejects.toMatchObject({ code: "github_account_mismatch" });
+    await expect(read()).rejects.toMatchObject({ code: "dependency_unavailable" });
+  });
+
+  it("treats a source without an owner as unconfirmed access", async () => {
+    expect(await getInstallationToken(ENV_WITH_APP, ctx().userId, "", SOURCE)).toBeNull();
+  });
+
+  it("still reports no connection at all as a missing connection", async () => {
+    queryQueue.push([]);
+    await expect(personalGetDocumentLive(ENV_WITH_APP, ctx(), "note.md", SOURCE))
+      .rejects.toMatchObject({ code: "github_not_connected" });
+  });
+
+  it("names a repository not granted to the App instead of a damaged response", async () => {
+    queryQueue.push(TWO_ACCOUNTS);
+    queuedFetch([notGranted()]);
+    const failure = await personalGetDocumentLive(ENV_WITH_APP, ctx(), "note.md", SOURCE).catch((error: unknown) => error);
+    expect(failure).toMatchObject({ code: "github_repository_not_granted", stage: "github_token", status: 422 });
+    expect((failure as { toJSON(): unknown }).toJSON()).toMatchObject({ retryable: false, error_code: "auth" });
+  });
+
+  const SHA = "a".repeat(40);
+  const operations = [
+    ["write", () => writeToGitHub(ENV_WITH_APP, ctx(), SOURCE, "note.md", "text", "msg")],
+    ["history", () => personalGetDocumentHistory(ENV_WITH_APP, ctx(), SOURCE, "note.md")],
+    ["delete", () => {
+      queryQueue.unshift([{ id: 17, index_generation: 3 }]); // source snapshot read before the token
+      return deleteFromGitHub(ENV_WITH_APP, ctx(), SOURCE, "note.md", "msg", SHA);
+    }],
+  ] as const;
+
+  it.each(operations)("%s returns the reason and touches no file when the account differs", async (_name, run) => {
+    queryQueue.push(OTHER_ACCOUNT);
+    const calls = queuedFetch([otherAccount()]);
+    expect(await run()).toMatchObject({ success: false, reason: "github_account_mismatch",
+      error: expect.stringContaining("другом аккаунте GitHub") });
+    expect(calls).toHaveLength(1);
+  });
+
+  it.each(operations)("%s returns the reason when GitHub does not grant the repository", async (_name, run) => {
+    queryQueue.push(TWO_ACCOUNTS);
+    const calls = queuedFetch([notGranted()]);
+    expect(await run()).toMatchObject({ success: false, reason: "github_repository_not_granted" });
+    expect(calls).toHaveLength(1);
   });
 });
 
@@ -3028,7 +3132,7 @@ describe("read failures remain distinguishable from missing documents", () => {
   });
 
   it.each([null, {}, { token: "" }])("identifies malformed installation-token responses at their own stage: %j", async body => {
-    queryQueue.push([{ installation_id: 42 }]);
+    queryQueue.push([{ installation_id: 42, github_username: "TserenTserenov" }]);
     queuedFetch([responseJson(body)]);
     await expect(personalGetDocumentLive(ENV_WITH_APP, ctx(), "note.md", "DS-my-strategy"))
       .rejects.toMatchObject({ code: "dependency_invalid_response", stage: "github_token" });
@@ -3056,7 +3160,7 @@ describe("read failures remain distinguishable from missing documents", () => {
   });
 
   it("preserves a GitHub installation-token refusal rather than claiming the file is absent", async () => {
-    queryQueue.push([{ installation_id: 42 }]);
+    queryQueue.push([{ installation_id: 42, github_username: "TserenTserenov" }]);
     queuedFetch([responseJson({ message: "private upstream body" }, 403)]);
     await expect(personalGetDocumentLive(ENV_WITH_APP, ctx(), "notes/idea.md", "DS-my-strategy"))
       .rejects.toMatchObject({ stage: "github_token", status: 403 });
