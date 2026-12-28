@@ -332,5 +332,27 @@ describe.skipIf(!PG_URL)("search list on real PostgreSQL (WP-589 F31)", () => {
     expect(await count(USER_SOURCES, "acme/Old")).toBe(0);
     expect(await open("acme/old")).toBeNull();
     expect(await visible()).toEqual([]);
+
+    // Disconnected under a short name the GitHub App stored without a repository id.
+    await query(`INSERT INTO knowledge.github_user_repo_bindings (user_id, repository_id, installation_id, github_owner, github_repo)
+      VALUES ($1, 44, 9, 'acme', 'Short')`, [PERSON]);
+    await seedSource("Short", { active: false });
+    await query(`UPDATE ${USER_SOURCES} SET github_owner = 'Acme', github_repo = 'Short' WHERE user_id = $1 AND source = 'Short'`, [PERSON]);
+    expect(await open("acme/short")).toBeNull();
+
+    // The same row active and never listed: stored by the GitHub App, not connected by the person.
+    await query(`UPDATE ${USER_SOURCES} SET active = true WHERE user_id = $1 AND source = 'Short'`, [PERSON]);
+    expect(await open("acme/short")).toBe("acme/Short");
+    expect(await count(USER_SOURCES, "acme/Short")).toBe(0);
+
+    // Connected by the person, index still building: readable live, and a write adds no second connection.
+    await list("Short", "listed", 44);
+    expect(await open("acme/short")).toBe("acme/Short");
+    expect(await withNamedTeamSource(env, { userId: PERSON, sources: [], sourceNames: [] }, "acme/short", "write")).toBeNull();
+    expect(await count(USER_SOURCES, "acme/Short")).toBe(0);
+
+    // Purged afterwards: only the search list row is left, and it still blocks.
+    await query(`DELETE FROM ${USER_SOURCES} WHERE user_id = $1 AND source = 'Short'`, [PERSON]);
+    expect(await open("acme/short")).toBeNull();
   });
 });

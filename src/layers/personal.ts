@@ -2846,6 +2846,11 @@ async function connectAbsentTeamSource(
  * A source with any earlier record, under this or an older name, is left to that record: one the
  * person disconnected is not brought back. The search list row counts too, because it survives a
  * purge while the user_sources row does not. The returned source carries GitHub's own spelling.
+ *
+ * The person's own repository may already be connected under its short name. The full name then
+ * means the same source: a write goes through that connection instead of storing a second one, and
+ * a read goes live to GitHub under the full name. The GitHub App also stores active short-name rows
+ * the person never connected (absent from the search list); those block neither reads nor writes.
  */
 export async function withNamedTeamSource(
   env: PersonalEnv, ctx: UserContext, source: unknown, access: "read" | "write",
@@ -2857,27 +2862,36 @@ export async function withNamedTeamSource(
   if (!binding) return null;
   const name = `${binding.owner}/${binding.repository}`;
   if (ctx.sourceNames.includes(name)) return { ctx, source: name };
+  const sources = [...ctx.sources, { source: name, githubOwner: binding.owner, githubRepo: binding.repository,
+    pathPrefix: "", sourceType: inferSourceType(binding.repository) }];
+  const live = { ctx: { ...ctx, sources, sourceNames: sources.map(item => item.source) }, source: name };
+  const shortNamed = ctx.sources.find(item => !item.source.includes("/") && !item.pathPrefix
+    && `${item.githubOwner}/${item.githubRepo}`.toLowerCase() === name.toLowerCase());
+  if (shortNamed) return access === "write" ? { ctx, source: shortNamed.source } : live;
   const sql = personalDb(env);
   const [, recorded] = await sql.transaction([
     sql`SELECT set_config('app.user_id', ${userId}, true)`,
-    sql`SELECT 1 FROM ${sql.unsafe(KNOWLEDGE_TABLES.user_sources(getKnowledgeSchema(env)))}
+    sql`SELECT source, active FROM ${sql.unsafe(KNOWLEDGE_TABLES.user_sources(getKnowledgeSchema(env)))}
         WHERE user_id = ${userId}
-          AND (LOWER(source) = ${name.toLowerCase()} OR github_repository_id = ${binding.repositoryId})
+          AND (LOWER(source) = ${name.toLowerCase()} OR github_repository_id = ${binding.repositoryId}
+            OR LOWER(github_owner || '/' || github_repo) = ${name.toLowerCase()})
         UNION ALL
-        SELECT 1 FROM ${sql.unsafe(searchListTable(env))}
+        SELECT source, NULL::boolean AS active FROM ${sql.unsafe(searchListTable(env))}
         WHERE user_id = ${userId}
-          AND (LOWER(source) = ${name.toLowerCase()} OR github_repository_id = ${binding.repositoryId})
-        LIMIT 1`,
-  ]);
-  if (recorded.length > 0) return null;
+          AND (LOWER(source) = ${name.toLowerCase()} OR github_repository_id = ${binding.repositoryId})`,
+  ]) as { source: string; active: boolean | null }[][];
+  const connections = recorded.filter(row => row.active !== null);
+  const onSearchList = recorded.length > connections.length;
+  const activeShortNameOnly = connections.length > 0
+    && connections.every(row => row.active && !row.source.includes("/"));
+  if (activeShortNameOnly && access === "read") return live;
+  if (activeShortNameOnly ? onSearchList : recorded.length > 0) return null;
   if (access === "write") {
     const connected = await connectSource(env, userId, name, {}, { onlyIfAbsent: true });
     if (connected.status === "error") return null;
     return { ctx: await resolveUserContext(env, userId, { includeInitialTeamWrite: true }), source: name };
   }
-  const sources = [...ctx.sources, { source: name, githubOwner: binding.owner, githubRepo: binding.repository,
-    pathPrefix: "", sourceType: inferSourceType(binding.repository) }];
-  return { ctx: { ...ctx, sources, sourceNames: sources.map(item => item.source) }, source: name };
+  return live;
 }
 
 /** Mirrors DEFAULT_WATCHDOG_STALE_MINUTES in ./reindex.ts: a job silent longer than this is

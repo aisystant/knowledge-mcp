@@ -47,15 +47,46 @@ describe("withNamedTeamSource", () => {
   });
 
   it.each(["read", "write"] as const)("leaves a source with an earlier record alone on %s", async access => {
-    recorded = [{ "?column?": 1 }];
+    recorded = [{ source: "acme/Notes", active: false }];
     expect(await withNamedTeamSource(env, ctx, "acme/notes", access)).toBeNull();
     expect(writes()).toEqual([]);
   });
 
+  describe("own repository already connected under its short name", () => {
+    const own = { source: "Notes", githubOwner: "Acme", githubRepo: "notes", pathPrefix: "", sourceType: "ds" };
+    const connected: UserContext = { userId: "user-1", sources: [own], sourceNames: ["Notes"] };
+
+    beforeEach(() => { recorded = [{ source: "Notes", active: true }, { source: "Notes", active: null }]; });
+
+    it("reads live under the full name and stores nothing", async () => {
+      const named = await withNamedTeamSource(env, connected, "acme/notes", "read");
+      expect(named?.source).toBe("acme/Notes");
+      expect(named?.ctx.sourceNames).toEqual(["Notes", "acme/Notes"]);
+      expect(writes()).toEqual([]);
+    });
+
+    it("writes through the existing connection instead of adding a second one", async () => {
+      const named = await withNamedTeamSource(env, connected, "acme/notes", "write");
+      expect(named).toEqual({ ctx: connected, source: "Notes" });
+      expect(writes()).toEqual([]);
+    });
+
+    it("stores the first connection when only the GitHub App knows the short name", async () => {
+      recorded = [{ source: "Notes", active: true }];
+      const named = await withNamedTeamSource(env, ctx, "acme/notes", "write");
+      expect(named?.source).toBe("acme/Notes");
+      expect(writes().join("\n")).toContain("ON CONFLICT (user_id, source) DO NOTHING");
+    });
+
+    it.each([{ githubOwner: "other" }, { pathPrefix: "docs/" }])("is not matched by a different source %j", async change => {
+      const different = { ...connected, sources: [{ ...own, ...change }] };
+      expect(await withNamedTeamSource(env, different, "acme/notes", "write")).toBeNull();
+    });
+  });
+
   it("counts a search list row, which survives a purge, as an earlier record", async () => {
     await withNamedTeamSource(env, ctx, "acme/notes", "read");
-    const lookup = sqlTexts.find(text => text.includes("SELECT 1 FROM"));
-    expect(lookup).toContain("UNION ALL");
+    const lookup = sqlTexts.find(text => text.includes("UNION ALL"));
     expect(lookup).toContain("LOWER(source)");
   });
 
