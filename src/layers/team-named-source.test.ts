@@ -47,7 +47,7 @@ describe("withNamedTeamSource", () => {
   });
 
   it.each(["read", "write"] as const)("leaves a source with an earlier record alone on %s", async access => {
-    recorded = [{ source: "acme/Notes", active: false }];
+    recorded = [{ source: "acme/Notes", disconnected: true }];
     expect(await withNamedTeamSource(env, ctx, "acme/notes", access)).toBeNull();
     expect(writes()).toEqual([]);
   });
@@ -56,7 +56,7 @@ describe("withNamedTeamSource", () => {
     const own = { source: "Notes", githubOwner: "Acme", githubRepo: "notes", pathPrefix: "", sourceType: "ds" };
     const connected: UserContext = { userId: "user-1", sources: [own], sourceNames: ["Notes"] };
 
-    beforeEach(() => { recorded = [{ source: "Notes", active: true }, { source: "Notes", active: null }]; });
+    beforeEach(() => { recorded = [{ source: "Notes", disconnected: false }, { source: "Notes", disconnected: null }]; });
 
     it("reads live under the full name and stores nothing", async () => {
       const named = await withNamedTeamSource(env, connected, "acme/notes", "read");
@@ -72,7 +72,7 @@ describe("withNamedTeamSource", () => {
     });
 
     it("stores the first connection when only the GitHub App knows the short name", async () => {
-      recorded = [{ source: "Notes", active: true }];
+      recorded = [{ source: "Notes", disconnected: false }];
       const named = await withNamedTeamSource(env, ctx, "acme/notes", "write");
       expect(named?.source).toBe("acme/Notes");
       expect(writes().join("\n")).toContain("ON CONFLICT (user_id, source) DO NOTHING");
