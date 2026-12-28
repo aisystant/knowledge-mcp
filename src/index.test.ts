@@ -2247,6 +2247,55 @@ describe("searchDocuments empty-vector keyword fallback", () => {
     expect(results.find((r) => r.source === "DS-Knowledge-Index-Tseren")).toBeUndefined();
   });
 
+  describe("exclude_sources", () => {
+    const callSearch = async (args: Record<string, unknown>) => {
+      globalThis.fetch = vi.fn().mockResolvedValue(mockEmbeddingResponse([0.1, 0.2, 0.3]));
+      vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      const keywordRows = [
+        { id: 1, filename: "course.md", content: "курс", source: "docs-courses", source_type: "guides", score: 0.95 },
+        { id: 2, filename: "pack.md", content: "a pack text", source: "PACK-personal", source_type: "pack", score: 0.9 },
+      ];
+      // DB call order: vectorSearch (empty) → keywordSearch (both rows) → enrichWithParentContent.
+      const rowBatches: unknown[][] = [[], keywordRows, []];
+      const values: unknown[][] = [];
+      const sql = (_text: TemplateStringsArray, ...params: unknown[]) => {
+        values.push(params);
+        return Promise.resolve(rowBatches[values.length - 1] ?? []);
+      };
+      sql.unsafe = (value: string) => value;
+      mockWithUserContextImpl = (fn) => fn(sql as never);
+      const response = await handleMcpRequest(
+        { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "search", arguments: { query: "что такое роль", ...args } } } as never,
+        { KNOWLEDGE_DATABASE_URL: "fake", HEALTH_DATABASE_URL: "fake", OPENROUTER_API_KEY: "fake" } as Env,
+      ) as { result: { isError?: boolean; content: { text: string }[] } };
+      return { values, result: response.result, text: response.result.content[0].text };
+    };
+
+    it("narrows the vector query itself and the keyword fallback", async () => {
+      const { values, text } = await callSearch({ exclude_sources: ["docs-courses", "PACK-digital-platform"] });
+
+      const allowed = PLATFORM_ALLOWED_SOURCES.filter((name) => name !== "docs-courses" && name !== "PACK-digital-platform");
+      expect(values[0]).toContainEqual(allowed);
+      expect(text).toContain("pack.md");
+      expect(text).not.toContain("course.md");
+    });
+
+    it.each([{}, { exclude_sources: null }, { exclude_sources: [] }, { exclude_sources: ["no-such-source"] }])("keeps every allowed source with %j", async (args) => {
+      const { values, text } = await callSearch(args);
+
+      expect(values[0]).toContainEqual([...PLATFORM_ALLOWED_SOURCES]);
+      expect(text).toContain("course.md");
+    });
+
+    it.each(["docs-courses", [1], [null]])("refuses a malformed list %j before any search", async (exclude_sources) => {
+      const { values, result, text } = await callSearch({ exclude_sources });
+
+      expect(result.isError).toBe(true);
+      expect(JSON.parse(text).error).toBe("invalid_argument");
+      expect(values).toEqual([]);
+    });
+  });
+
   it("does not repeat keyword search for a keyword-typed query that already found nothing", async () => {
     const fetchMock = vi.fn().mockResolvedValue(mockEmbeddingResponse([0.1, 0.2, 0.3]));
     globalThis.fetch = fetchMock;
