@@ -452,9 +452,13 @@ export async function ingestSource(
 
   // Read files and compute hashes (chunk large files)
   const documents: { filename: string; content: string; hash: string; parentFile?: string; isParent?: boolean }[] = [];
+  const blankFiles: string[] = [];
   for (const file of files) {
     const content = readFileSync(file.filepath, "utf-8");
-    if (content.trim().length < 10) continue;
+    if (content.trim().length < 10) {
+      blankFiles.push(file.relative);
+      continue;
+    }
 
     if (content.length > LARGE_FILE_THRESHOLD) {
       const chunks = chunkLargeFile(content, file.relative);
@@ -497,6 +501,10 @@ export async function ingestSource(
     }
   }
 
+  // A file emptied in place is still on disk, so prune_missing never sees it.
+  const blankRows = await deleteFileRows(sql, source, accountId, blankFiles, false);
+  if (blankRows > 0) console.log(`  Deleted ${blankRows} rows of files that are now blank`);
+
   console.log(`  ${documents.length} documents to process`);
 
   // Check existing hashes for this source + owner
@@ -522,8 +530,16 @@ export async function ingestSource(
     if (d.parentFile) dirtyParents.add(d.parentFile);
   }
 
+  // A file that used to be split into sections and now fits in one row keeps its old "::section"
+  // rows until it is written again (WP-581: Russian sections stayed next to the shorter English
+  // edition), so such a file counts as changed even when its own hash matches.
+  const filesWithSectionRows = new Set(
+    existingRows.filter((r) => r.source_uri.includes("::")).map((r) => r.source_uri.split("::")[0])
+  );
+
   const toIndex = documents.filter((d) => {
     if (dirtyParents.has(d.filename) || (d.parentFile && dirtyParents.has(d.parentFile))) return true;
+    if (!d.isParent && !d.parentFile && filesWithSectionRows.has(d.filename)) return true;
     return existingHashes.get(d.filename) !== d.hash;
   });
 
@@ -602,7 +618,7 @@ export async function ingestSource(
       DELETE FROM public.knowledge_chunk
       WHERE source = ${source}
         AND account_id IS NOT DISTINCT FROM ${accountId}::uuid
-        AND (source_uri = ${parentFile} OR source_uri LIKE ${parentFile + '::%'})
+        AND (source_uri = ${parentFile} OR starts_with(source_uri, ${parentFile + '::'}))
     `;
 
     const inserts: ReturnType<typeof sql>[] = [];
@@ -646,7 +662,7 @@ export async function ingestSource(
       DELETE FROM public.knowledge_chunk
       WHERE source = ${source}
         AND account_id IS NOT DISTINCT FROM ${accountId}::uuid
-        AND source_uri = ${filename}
+        AND (source_uri = ${filename} OR starts_with(source_uri, ${filename + '::'}))
     `;
     const pos = (posCounter[filename] ?? 0) + 1;
     posCounter[filename] = pos;

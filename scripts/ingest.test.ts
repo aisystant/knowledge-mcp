@@ -121,6 +121,54 @@ describe("ingestSource — transactional DELETE+INSERT (WP-443)", () => {
     expect(parentInsert).toBeDefined();
   });
 
+  it("removes the old section rows of a file that now fits in one row, even when its hash matches", async () => {
+    const content = "# Short\n\nThe text became shorter.\n";
+    writeFileSync(join(dir, "short.md"), content);
+    writeFileSync(join(dir, "other.md"), "# Other\n\nNothing changed here.\n");
+    const { sql, transactionCalls } = makeMockSql([
+      { source_uri: "short.md", content_hash: contentHash(content) },
+      { source_uri: "short.md::Old section", content_hash: "old" },
+      { source_uri: "other.md", content_hash: contentHash("# Other\n\nNothing changed here.\n") },
+    ]);
+
+    const indexed = await ingestSource(config(), sql, "fake-api-key");
+
+    expect(indexed).toBe(1);
+    expect(transactionCalls).toHaveLength(1);
+    const del = transactionCalls[0].find((q) => q.type === "delete");
+    expect(del?.text).toContain("source_uri = short.md OR starts_with(source_uri, short.md::)");
+  });
+
+  it("leaves a large file alone when neither it nor its sections changed", async () => {
+    const content = "# Big doc\n\n## Section 1\n\n" + "Lorem ipsum ".repeat(1000);
+    writeFileSync(join(dir, "big.md"), content);
+    const { sql, transactionCalls } = makeMockSql([
+      { source_uri: "big.md", content_hash: contentHash(content) },
+      ...chunkLargeFile(content, "big.md").map((c) => ({ source_uri: c.filename, content_hash: contentHash(c.content) })),
+    ]);
+
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    expect(await ingestSource(config(), sql, "fake-api-key")).toBe(0);
+    const lines = log.mock.calls.map((c) => String(c[0]));
+    log.mockRestore();
+    expect(lines).toContain("  Nothing to index");
+    expect(transactionCalls).toHaveLength(0);
+  });
+
+  it("deletes the rows of a file that became blank and indexes nothing for it", async () => {
+    writeFileSync(join(dir, "blank.md"), "\n");
+    const { sql, allQueries, transactionCalls } = makeMockSql([
+      { source_uri: "blank.md", content_hash: "old" },
+      { source_uri: "blank.md::Old section", content_hash: "old" },
+    ]);
+
+    expect(await ingestSource(config(), sql, "fake-api-key")).toBe(0);
+    const deletes = allQueries.filter((q) => q.type === "delete");
+    expect(deletes).toHaveLength(1);
+    expect(deletes[0].text).toContain("ANY(blank.md::text[])");
+    expect(transactionCalls).toHaveLength(0);
+  });
+
   it("continues indexing remaining units when one unit's transaction fails", async () => {
     writeFileSync(join(dir, "a.md"), "# Doc A\n\nContent A.\n");
     writeFileSync(join(dir, "b.md"), "# Doc B\n\nContent B.\n");
