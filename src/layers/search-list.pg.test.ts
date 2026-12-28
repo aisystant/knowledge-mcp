@@ -340,6 +340,18 @@ describe.skipIf(!PG_URL)("search list on real PostgreSQL (WP-589 F31)", () => {
     await query(`UPDATE ${USER_SOURCES} SET github_owner = 'Acme', github_repo = 'Short' WHERE user_id = $1 AND source = 'Short'`, [PERSON]);
     expect(await open("acme/short")).toBeNull();
 
+    // Disconnected with the index marked, and paused by a GitHub App suspension during a rebuild.
+    for (const indexState of ["failed", "reindexing", "ready"]) {
+      await query(`UPDATE ${USER_SOURCES} SET index_state = $2 WHERE user_id = $1 AND source = 'Short'`, [PERSON, indexState]);
+      expect(await open("acme/short")).toBeNull();
+    }
+
+    // A forked platform template: stored inactive from the start, never disconnected.
+    await query(`UPDATE ${USER_SOURCES} SET source_type = 'platform' WHERE user_id = $1 AND source = 'Short'`, [PERSON]);
+    expect(await open("acme/short")).toBe("acme/Short");
+    await disconnectSource(env, PERSON, "Short");
+    expect(await open("acme/short")).toBeNull();
+
     // The same row active and never listed: stored by the GitHub App, not connected by the person.
     await query(`UPDATE ${USER_SOURCES} SET active = true WHERE user_id = $1 AND source = 'Short'`, [PERSON]);
     expect(await open("acme/short")).toBe("acme/Short");

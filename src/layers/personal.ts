@@ -2850,7 +2850,9 @@ async function connectAbsentTeamSource(
  * The person's own repository may already be connected under its short name. The full name then
  * means the same source: a write goes through that connection instead of storing a second one, and
  * a read goes live to GitHub under the full name. The GitHub App also stores active short-name rows
- * the person never connected (absent from the search list); those block neither reads nor writes.
+ * the person never connected (absent from the search list), and a forked platform template is stored
+ * inactive from the start; those block neither reads nor writes. Any other inactive row counts as
+ * disconnected. A template row the person did disconnect has its index marked 'failed'.
  */
 export async function withNamedTeamSource(
   env: PersonalEnv, ctx: UserContext, source: unknown, access: "read" | "write",
@@ -2871,21 +2873,22 @@ export async function withNamedTeamSource(
   const sql = personalDb(env);
   const [, recorded] = await sql.transaction([
     sql`SELECT set_config('app.user_id', ${userId}, true)`,
-    sql`SELECT source, active FROM ${sql.unsafe(KNOWLEDGE_TABLES.user_sources(getKnowledgeSchema(env)))}
+    sql`SELECT source, (active = false AND (source_type IS DISTINCT FROM 'platform' OR index_state = 'failed')) AS disconnected
+        FROM ${sql.unsafe(KNOWLEDGE_TABLES.user_sources(getKnowledgeSchema(env)))}
         WHERE user_id = ${userId}
           AND (LOWER(source) = ${name.toLowerCase()} OR github_repository_id = ${binding.repositoryId}
             OR LOWER(github_owner || '/' || github_repo) = ${name.toLowerCase()})
         UNION ALL
-        SELECT source, NULL::boolean AS active FROM ${sql.unsafe(searchListTable(env))}
+        SELECT source, NULL::boolean AS disconnected FROM ${sql.unsafe(searchListTable(env))}
         WHERE user_id = ${userId}
           AND (LOWER(source) = ${name.toLowerCase()} OR github_repository_id = ${binding.repositoryId})`,
-  ]) as { source: string; active: boolean | null }[][];
-  const connections = recorded.filter(row => row.active !== null);
+  ]) as { source: string; disconnected: boolean | null }[][];
+  const connections = recorded.filter(row => row.disconnected !== null);
   const onSearchList = recorded.length > connections.length;
-  const activeShortNameOnly = connections.length > 0
-    && connections.every(row => row.active && !row.source.includes("/"));
-  if (activeShortNameOnly && access === "read") return live;
-  if (activeShortNameOnly ? onSearchList : recorded.length > 0) return null;
+  const openShortNameOnly = connections.length > 0
+    && connections.every(row => !row.disconnected && !row.source.includes("/"));
+  if (openShortNameOnly && access === "read") return live;
+  if (openShortNameOnly ? onSearchList : recorded.length > 0) return null;
   if (access === "write") {
     const connected = await connectSource(env, userId, name, {}, { onlyIfAbsent: true });
     if (connected.status === "error") return null;
