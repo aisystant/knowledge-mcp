@@ -44,6 +44,7 @@ import {
   type ReindexBatchMessage,
 } from "./reindex.js";
 import { getInstallationToken } from "./personal.js";
+import { ReadFailure } from "../read-failure.js";
 import { activeTeamBinding, repositoryToken, type TeamBinding } from "./team-github.js";
 
 const USER_ID = "11111111-1111-1111-1111-111111111111";
@@ -129,6 +130,18 @@ describe("personalReindexFiles token per batch", () => {
     expect(result.skipped).toBe(2);
     expect(getInstallationToken).toHaveBeenCalledTimes(2);
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("records a GitHub access refusal as a tagged file error without reading the file (WP-560)", async () => {
+    vi.mocked(getInstallationToken).mockRejectedValue(new ReadFailure("github_repository_not_granted", "github_token", 422));
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await reindex(personalRow, ["a.md"]);
+
+    expect(result.errors).toEqual([expect.stringMatching(/^a\.md: .*\[dependency:github_token:github_repository_not_granted\]$/)]);
+    expect(result.skipped).toBe(0);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("keeps a fresh broker lease per file for a team source and releases each one", async () => {

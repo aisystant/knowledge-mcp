@@ -641,7 +641,7 @@ describe("defaultPlanSnapshotDependencies (WP-602 F18)", () => {
   it("mints a read-only token narrowed to the source's repository", async () => {
     const lease = await defaultPlanSnapshotDependencies(env).lease(context(), source(), new AbortController().signal);
     expect(lease?.token).toBe("ghs_from_app");
-    expect(getInstallationToken).toHaveBeenCalledWith(env, USER_ID, REPO, expect.any(Function), "read");
+    expect(getInstallationToken).toHaveBeenCalledWith(env, USER_ID, source().githubOwner, REPO, expect.any(Function), "read");
   });
 
   it("resolves sources including those whose index is being rebuilt", async () => {

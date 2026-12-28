@@ -1,4 +1,4 @@
-import { ReadFailure, createReadTrace, embeddingsTraceHeaders, fetchReadResponse, readEmbeddingsFailure, readJson, withReadDeadline, type ReadTrace } from "../read-failure.js";
+import { ReadFailure, createReadTrace, embeddingsTraceHeaders, fetchReadResponse, readEmbeddingsFailure, readHttpFailure, readJson, withReadDeadline, type ReadTrace } from "../read-failure.js";
 import { assertOpenToPlatform, isClosedToPlatform } from "./platform-closed.js";
 import { normalizeSearchResultLimit } from "../search-limits.js";
 import { activeTeamBinding, discoverTeamBinding, issueTeamToken, repositoryToken, type TeamBinding, teamMarkdownFiles, teamRepositoryName, teamReposEnabled } from "./team-github.js";
@@ -110,7 +110,7 @@ export interface PersonalWriteResult {
   indexing?: IndexingNotice;
   error?: string;
   reason?: "post_scaffold_required" | "existence_check_unavailable" | "version_mismatch" | "invalid_expected_sha"
-    | "github_write_denied"
+    | "github_write_denied" | GitHubAccessRefusalCode
     | "sha_required" | "github_validation_error" | "fragment_not_found" | "fragment_ambiguous"
     | "closed_to_platform";
   next_action?: string;
@@ -454,32 +454,34 @@ async function createGitHubAppJWT(appId: string, privateKeyPem: string): Promise
 export async function getInstallationToken(
   env: PersonalEnv,
   userId: string | null,
+  owner: string,
   repository: string,
   request: typeof fetch = fetch,
   // Callers that only read may ask for a read-only token (WP-602 F18: plan snapshot proof).
   contentsAccess: "read" | "write" = "write",
 ): Promise<string | null> {
   if (!env.GITHUB_APP_ID || !env.GITHUB_APP_PRIVATE_KEY) return null;
-  if (!userId) return null;
+  if (!userId || !owner) return null;
 
   const sql = personalDb(env);
   const installationsTable = KNOWLEDGE_TABLES.github_installations(getKnowledgeSchema(env));
-  // user_id is only unique together with github_user_id (a pilot who re-links a
-  // different GitHub account keeps the old row) — order explicitly so a
-  // multi-row user_id deterministically picks the most recently (re)authorized
-  // installation instead of whatever order Postgres happens to return
-  // (peer-review finding, WP-7 2026-08-31).
+  // One person may connect several GitHub accounts, one row each. An installation only opens
+  // repositories of its own account, so the row is chosen by the repository owner (WP-560):
+  // the most recently updated one may belong to another account, where GitHub refuses the token.
+  // Newest first keeps the choice deterministic if two rows ever carry one login.
   const rows = await sql`
     SELECT installation_id, github_user_id, github_username
     FROM ${sql.unsafe(installationsTable)}
     WHERE user_id = ${userId}
     ORDER BY updated_at DESC
-    LIMIT 1
   `;
-  const installationId = rows[0]?.installation_id as number | undefined;
-  if (!installationId) return null;
+  if (rows.length === 0) return null;
 
   const jwt = await createGitHubAppJWT(env.GITHUB_APP_ID, env.GITHUB_APP_PRIVATE_KEY);
+  const connected = rows.find(row => sameLogin(row.github_username, owner))
+    ?? await findRenamedInstallation(rows, owner, jwt, request);
+  if (!connected) throw new ReadFailure("github_account_mismatch", "github_token");
+  const installationId = connected.installation_id as number;
 
   if (teamReposEnabled(env)) {
     const installation = await request(`https://api.github.com/app/installations/${installationId}`, {
@@ -492,14 +494,14 @@ export async function getInstallationToken(
       account?: { id?: number; login?: string; type?: string };
     } | null;
     if (body?.account?.type !== "User"
-      || Number(body.account.id) !== Number(rows[0].github_user_id)
-      || body.account.login?.toLowerCase() !== String(rows[0].github_username).toLowerCase()) {
+      || Number(body.account.id) !== Number(connected.github_user_id)
+      || !sameLogin(body.account.login, owner)) {
       return null;
     }
   }
 
   // Token is narrowed to one repository even when the App was installed for all repos.
-  const tokenResp = await request(`https://api.github.com/app/installations/${installationId}/access_tokens`, {
+  const tokenResp = await requestInstallationToken(() => request(`https://api.github.com/app/installations/${installationId}/access_tokens`, {
     method: "POST",
     redirect: "manual",
     headers: {
@@ -512,7 +514,7 @@ export async function getInstallationToken(
       repositories: [repository],
       permissions: { contents: contentsAccess, metadata: "read" },
     }),
-  });
+  }));
 
   if (!tokenResp.ok) return null;
 
@@ -521,6 +523,64 @@ export async function getInstallationToken(
     throw new ReadFailure("dependency_invalid_response", "github_token");
   }
   return tokenData.token;
+}
+
+function sameLogin(login: unknown, owner: string): boolean {
+  return typeof login === "string" && login.toLowerCase() === owner.toLowerCase();
+}
+
+/**
+ * The stored login is refreshed only by installation events, so it goes stale when a person renames
+ * the GitHub account. Before calling the owner another account, ask GitHub for the current login of
+ * each connection; the account id does not change on a rename.
+ */
+async function findRenamedInstallation(
+  rows: Record<string, unknown>[], owner: string, jwt: string, request: typeof fetch,
+): Promise<Record<string, unknown> | undefined> {
+  for (const row of rows) {
+    let response: Response;
+    try {
+      response = await request(`https://api.github.com/app/installations/${row.installation_id}`, {
+        redirect: "manual",
+        headers: { Authorization: `Bearer ${jwt}`, Accept: "application/vnd.github+json", "User-Agent": "aisystant-knowledge" },
+      });
+    } catch (error) {
+      if (error instanceof ReadFailure && error.status === 404) continue; // the App was uninstalled there
+      throw error;
+    }
+    if (response.status === 404) continue;
+    if (!response.ok) throw readHttpFailure(response, "github_token");
+    const body = await readJson(response, "github_token") as { account?: { id?: number; login?: string } } | null;
+    if (Number(body?.account?.id) === Number(row.github_user_id) && sameLogin(body?.account?.login, owner)) return row;
+  }
+  return undefined;
+}
+
+/**
+ * GitHub answers 422 when the installation does not cover the repository or lacks a requested
+ * permission. `request` may be plain fetch or a wrapper that throws on a non-2xx status.
+ */
+async function requestInstallationToken(issue: () => Promise<Response>): Promise<Response> {
+  const notGranted = () => new ReadFailure("github_repository_not_granted", "github_token", 422);
+  let response: Response;
+  try {
+    response = await issue();
+  } catch (error) {
+    throw error instanceof ReadFailure && error.status === 422 ? notGranted() : error;
+  }
+  if (response.status === 422) throw notGranted();
+  return response;
+}
+
+type GitHubAccessRefusalCode = "github_account_mismatch" | "github_repository_not_granted";
+
+/** The refusals only the person can fix, as an ordinary failed result; any other error is rethrown. */
+export function githubAccessRefusal(error: unknown): { success: false; reason: GitHubAccessRefusalCode; error: string } {
+  if (error instanceof ReadFailure
+    && (error.code === "github_account_mismatch" || error.code === "github_repository_not_granted")) {
+    return { success: false, reason: error.code, error: error.message };
+  }
+  throw error;
 }
 
 export interface GitHubApiDependencies {
@@ -674,8 +734,9 @@ export async function writeToGitHub(
   const getToken = dependencies.getInstallationToken ?? getInstallationToken;
   const githubFetch = dependencies.fetch ?? globalThis.fetch;
   let writeDenied = false;
-  const lease = await repositoryToken(env, ctx, source, "write", () => getToken(env, ctx.userId, repo),
-    () => { writeDenied = true; });
+  const lease = await repositoryToken(env, ctx, source, "write", () => getToken(env, ctx.userId, owner, repo),
+    () => { writeDenied = true; }).catch(githubAccessRefusal);
+  if (lease && "success" in lease) return lease;
   if (!lease) return writeDenied
     ? { success: false, reason: "github_write_denied", error: `GitHub не подтвердил право записи в ${source}. Проверьте права на репозиторий; если чтение работает, переподключать GitHub не нужно.` }
     : { success: false, error: `Нет подтверждённого доступа к ${source}. Переподключите GitHub.` };
@@ -1443,7 +1504,7 @@ export async function createPersonalPost(
     // Existing authentication has no cancellation parameter. Deadline failure stops
     // this allocation; a late auth result cannot start repository reads or writes.
     const token = await withinAllocatorDeadline(
-      (dependencies.getInstallationToken ?? getInstallationToken)(env, ctx.userId, userSource.githubRepo), signal,
+      (dependencies.getInstallationToken ?? getInstallationToken)(env, ctx.userId, userSource.githubOwner, userSource.githubRepo), signal,
     );
     if (!token) return { success: false, reason: "no_installation", error: "No GitHub App installation found for this repository." };
     const git = new AllocatorGitClient(dependencies.fetch ?? globalThis.fetch, userSource.githubOwner, userSource.githubRepo, token, signal, deadline);
@@ -1575,8 +1636,9 @@ export async function deleteFromGitHub(
   const getToken = dependencies.getInstallationToken ?? getInstallationToken;
   const githubFetch = dependencies.fetch ?? globalThis.fetch;
   let writeDenied = false;
-  const lease = await repositoryToken(env, ctx, source, "write", () => getToken(env, ctx.userId, repo),
-    () => { writeDenied = true; });
+  const lease = await repositoryToken(env, ctx, source, "write", () => getToken(env, ctx.userId, owner, repo),
+    () => { writeDenied = true; }).catch(githubAccessRefusal);
+  if (lease && "success" in lease) return lease;
   if (!lease) return writeDenied
     ? { success: false, reason: "github_write_denied", error: `GitHub не подтвердил право записи в ${source}. Проверьте права на репозиторий; если чтение работает, переподключать GitHub не нужно.` }
     : { success: false, error: `Нет подтверждённого доступа к ${source}. Переподключите GitHub.` };
@@ -2137,7 +2199,7 @@ export async function personalGetDocumentLive(
   let document: Awaited<ReturnType<typeof personalGetDocumentLive>> = null;
   try {
     document = await withReadDeadline("github_content", async signal => {
-      const lease = await repositoryToken(env, ctx, source, "read", () => getInstallationToken(env, ctx.userId, repo,
+      const lease = await repositoryToken(env, ctx, source, "read", () => getInstallationToken(env, ctx.userId, owner, repo,
         (input, init) => fetchReadResponse(input, init ?? {}, "github_token", signal)));
       if (!lease) throw new ReadFailure("github_not_connected", "github_token");
       const token = lease.token;
@@ -2214,7 +2276,7 @@ export async function personalListDirectoryLive(
   }
   try {
     return await withReadDeadline("github_content", async signal => {
-      const lease = await repositoryToken(env, ctx, source, "read", () => getInstallationToken(env, ctx.userId, userSource.githubRepo,
+      const lease = await repositoryToken(env, ctx, source, "read", () => getInstallationToken(env, ctx.userId, userSource.githubOwner, userSource.githubRepo,
         (input, init) => fetchReadResponse(input, init ?? {}, "github_token", signal)));
       if (!lease) throw new ReadFailure("github_not_connected", "github_token");
       try {
@@ -2287,7 +2349,7 @@ export async function personalGetDocumentHistory(
   limit: number = 10,
 ): Promise<
   | { success: true; entries: { sha: string; message: string; date: string | null; author: string | null }[] }
-  | { success: false; error: string }
+  | { success: false; error: string; reason?: string }
 > {
   const userSource = ctx.sources.find(s => s.source === source);
   if (!userSource) return { success: false, error: `Unknown source: ${source}` };
@@ -2301,7 +2363,9 @@ export async function personalGetDocumentHistory(
 
   const owner = userSource.githubOwner;
   const repo = userSource.githubRepo;
-  const lease = await repositoryToken(env, ctx, source, "read", () => getInstallationToken(env, ctx.userId, repo));
+  const lease = await repositoryToken(env, ctx, source, "read", () => getInstallationToken(env, ctx.userId, owner, repo))
+    .catch(githubAccessRefusal);
+  if (lease && "success" in lease) return lease;
   if (!lease) return { success: false, error: `Нет подтверждённого доступа к ${source}. Переподключите GitHub.` };
   const token = lease.token;
   try {
@@ -2781,7 +2845,7 @@ async function fetchGitHubRepositoryId(
   const githubFetch = dependencies.fetch ?? globalThis.fetch;
   let token: string | null;
   try {
-    token = await getToken(env, userId, repo);
+    token = await getToken(env, userId, owner, repo);
   } catch (err) {
     console.error(JSON.stringify({ phase: "repository_identity_token_failed", user_id_prefix: userId.slice(0, 8), repo, error: err instanceof Error ? err.message : String(err) }));
     return null;

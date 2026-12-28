@@ -32,7 +32,7 @@ export interface DirectorySnapshot {
   commit: string;
   entries: DirectoryEntry[];
 }
-import { getInstallationToken, type PersonalEnv, type UserContext } from "./personal.js";
+import { getInstallationToken, githubAccessRefusal, type PersonalEnv, type UserContext } from "./personal.js";
 import { repositoryToken } from "./team-github.js";
 
 const GITHUB_TIMEOUT_MS = 15_000;
@@ -162,8 +162,10 @@ export function createNoteFileAccessFactory(
       return null;
     }
     const lease = await repositoryToken(env, ctx, target.source, "write",
-      () => getInstallationToken(env, ctx.userId, userSource.githubRepo));
-    if (!lease) return null;
+      () => getInstallationToken(env, ctx.userId, userSource.githubOwner, userSource.githubRepo))
+      .catch(githubAccessRefusal);
+    // Notes tell "no confirmed access" apart from "unknown"; a refusal is the former.
+    if (!lease || "success" in lease) return null;
 
     const headers = {
       Authorization: `Bearer ${lease.token}`,

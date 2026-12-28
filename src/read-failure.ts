@@ -5,6 +5,8 @@ export type ReadStage = "context" | "database" | "github_token" | "github_conten
 export type ReadFailureCode =
   | "source_context_unavailable"
   | "github_not_connected"
+  | "github_account_mismatch"
+  | "github_repository_not_granted"
   | "dependency_access_denied"
   | "dependency_input_rejected"
   | "dependency_quota_exhausted"
@@ -16,6 +18,8 @@ export type ReadFailureCode =
 const MESSAGES: Record<ReadFailureCode, string> = {
   source_context_unavailable: "Не удалось проверить доступные источники. Это не означает, что файлы отсутствуют. Повтори запрос позже.",
   github_not_connected: "Не удалось получить доступ к GitHub. Проверь подключение репозитория.",
+  github_account_mismatch: "Это хранилище лежит на другом аккаунте GitHub, а подключён не он. Подключи аккаунт-владелец хранилища (github_connect); повтор того же запроса доступа не даст.",
+  github_repository_not_granted: "GitHub не дал приложению IWE доступ к этому хранилищу: оно не отмечено в настройках приложения на GitHub, переименовано или удалено, либо не подтверждены права приложения. Проверь список хранилищ в настройках приложения; повтор того же запроса доступа не даст.",
   dependency_access_denied: "Сервис отклонил доступ. Проверь подключение; повтор того же запроса не восстановит права.",
   dependency_input_rejected: "Внешний сервис смыслового поиска не принял текст этого запроса (проверка содержания). Доступ к источникам в порядке: переформулируй запрос другими словами.",
   dependency_quota_exhausted: "У платформы временно исчерпан лимит сервиса смыслового поиска. Доступ пользователя в порядке; повтори запрос позже.",
@@ -29,11 +33,14 @@ type ReadToolErrorCode = "auth" | "validation" | "upstream";
 
 /**
  * WP-596 Ф4: every ReadFailure is a dependency problem, not a caller mistake — except
- * dependency_access_denied (the caller's own credentials/permissions are the blocker) and
+ * github_account_mismatch and github_repository_not_granted (WP-560: the person has to change the
+ * GitHub connection), dependency_access_denied (the caller's own credentials/permissions are the blocker) and
  * dependency_input_rejected (WP-560 Ф23: the provider refused the query text itself, so the
  * caller fixes it by rewording, not by reconnecting).
  */
 const TOOL_ERROR_CODES: Partial<Record<ReadFailureCode, ReadToolErrorCode>> = {
+  github_account_mismatch: "auth",
+  github_repository_not_granted: "auth",
   dependency_access_denied: "auth",
   dependency_input_rejected: "validation",
 };

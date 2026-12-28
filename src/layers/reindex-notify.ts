@@ -175,6 +175,8 @@ const DEPENDENCY_STAGES: Record<string, string> = {
 
 const DEPENDENCY_CODES: Record<string, string> = {
   dependency_access_denied: "отклонил доступ",
+  github_account_mismatch: "невозможна: хранилище на другом аккаунте GitHub",
+  github_repository_not_granted: "отклонена: у приложения нет доступа к хранилищу или нужных прав",
   dependency_input_rejected: "не принял текст файла",
   dependency_quota_exhausted: "исчерпал лимит трат",
   dependency_rate_limited: "ограничил частоту запросов",

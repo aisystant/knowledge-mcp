@@ -66,6 +66,7 @@ import {
   MISSING_RECHECK_DELAY_MS,
 } from "./reindex.js";
 import { assertIndexablePath, getInstallationToken } from "./personal.js";
+import { ReadFailure } from "../read-failure.js";
 
 beforeEach(() => {
   queryQueue = [];
@@ -692,6 +693,16 @@ describe("reindex enumeration failures", () => {
     expect(result.status).toBe("failed");
     expect(fetchMock).not.toHaveBeenCalled();
     expect(sendBatch).not.toHaveBeenCalled();
+  });
+
+  it("keeps the GitHub access refusal of a full rebuild readable for the operator (WP-560)", async () => {
+    queryQueue.push([], [], [{ id: "job-refused", generation: 3 }], [sourceRow()]);
+    vi.mocked(getInstallationToken).mockRejectedValueOnce(new ReadFailure("github_account_mismatch", "github_token"));
+    const result = await startReindexJob({ ...ENV, REINDEX_QUEUE: { sendBatch: vi.fn() } as unknown as Queue<ReindexBatchMessage> }, USER_ID, "DS-my-strategy");
+    expect(result.status).toBe("failed");
+    expect(result.message).not.toContain("[dependency:");
+    expect(JSON.stringify(latestGuardedFinish("failed"))).toContain("[dependency:github_token:github_account_mismatch]");
+    expect(latestSourceIndexStateUpdate()[2]).toBe("failed");
   });
 
   it("still accepts a successfully enumerated empty repository", async () => {

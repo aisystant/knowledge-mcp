@@ -391,9 +391,9 @@ type ReadLease = NonNullable<Awaited<ReturnType<typeof repositoryToken>>>;
 interface BatchTokens { personal?: ReadLease }
 
 export async function readLease(
-  env: ReindexEnv, ctx: UserContext, source: string, repo: string, request: typeof fetch = fetch,
+  env: ReindexEnv, ctx: UserContext, source: string, owner: string, repo: string, request: typeof fetch = fetch,
 ): Promise<ReadLease | null> {
-  const attempt = () => repositoryToken(env, ctx, source, "read", () => getInstallationToken(env, ctx.userId, repo, request));
+  const attempt = () => repositoryToken(env, ctx, source, "read", () => getInstallationToken(env, ctx.userId, owner, repo, request));
   // Personal sources use the App installation token, which has no per-read broker step to retry.
   if (!teamRepositoryName(source)) return attempt();
   for (const delay of TEAM_TOKEN_RETRY_DELAYS_MS) {
@@ -440,7 +440,7 @@ async function readFromGitHub(
   const personal = !teamRepositoryName(source);
   let lease = personal ? tokens.personal : undefined;
   if (!lease) {
-    const issued = await readLease(env, ctx, source, repo, github.fetch);
+    const issued = await readLease(env, ctx, source, owner, repo, github.fetch);
     if (!issued) {
       const wait = github.waitSeconds();
       return wait !== null ? { rateLimited: wait } : { failure: "github_access_unavailable" };
@@ -877,7 +877,7 @@ async function listMdFilesViaTrees(env: ReindexEnv, ctx: UserContext, source: st
     throw new Error("Cannot enumerate repository: invalid source path prefix");
   }
 
-  const lease = await repositoryToken(env, ctx, source, "read", () => getInstallationToken(env, ctx.userId, userSource.githubRepo));
+  const lease = await repositoryToken(env, ctx, source, "read", () => getInstallationToken(env, ctx.userId, userSource.githubOwner, userSource.githubRepo));
   if (!lease) throw new Error("Cannot enumerate repository: GitHub user access unavailable");
   const token = lease.token;
   try {
@@ -1205,7 +1205,7 @@ export async function startReindexJob(
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : "unknown error";
-    await finishJob(sql, reindexJobsTable, jobId, "failed", { env, errors: [msg] });
+    await finishJob(sql, reindexJobsTable, jobId, "failed", { env, errors: [err instanceof ReadFailure ? tagDependencyFailure(msg, err) : msg] });
     // Fail-closed stays visible as 'failed', never silently 'ready' (WP-560 Ф3).
     await setSourceIndexState(sql, userSourcesTable, reindexJobsTable, userId, source, generation, "failed", jobId);
     return { job_id: jobId, status: "failed", message: `Failed to start reindex: ${msg}`, source };
