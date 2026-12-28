@@ -629,7 +629,7 @@ export function conceptGraphBase(source: string): string | undefined {
 
 // L2 platform sources — always indexed with user_id=NULL, visible to all.
 // Everything else in SOURCE_GITHUB_BASE is L4 (personal) and must have user_sources entry.
-const L2_PLATFORM_SOURCES: ReadonlySet<string> = new Set([
+export const L2_PLATFORM_SOURCES: ReadonlySet<string> = new Set([
   "FPF", "SPF",
   "PACK-digital-platform", "PACK-MIM", "PACK-personal", "PACK-ecosystem", "PACK-rhetoric",
   "docs-courses", "aist-bot-docs", "exocortex-template-docs",
@@ -5336,14 +5336,15 @@ async function listGitHubFiles(source: string, token: string | undefined): Promi
 }
 
 /**
- * Resolve source_type from SOURCE_GITHUB_BASE source name.
+ * Resolve source_type from SOURCE_GITHUB_BASE source name. It must agree with the bulk registry
+ * (scripts/sources-platform.json): a refreshed row with another type leaves filtered searches.
  */
-function resolveSourceType(source: string): "pack" | "guides" | "ds" | "content" {
+export function resolveSourceType(source: string): "pack" | "guides" | "ds" | "content" {
   if (source.startsWith("PACK-")) return "pack";
   if (source.startsWith("DS-")) return "ds";
   if (source === "SPF" || source === "FPF" || source === "ZP") return "pack";
-  if (source.startsWith("docs-") || source.endsWith("-docs")) return "guides";
-  if (source.startsWith("FMT-")) return "ds";
+  if (source === "aist-bot-docs") return "ds";
+  if (source.startsWith("docs-") || source.endsWith("-docs") || source.startsWith("FMT-")) return "guides";
   return "ds";
 }
 
@@ -7124,8 +7125,10 @@ async function syncFullIngestSource(env: Env, source: string): Promise<void> {
 // entry, and the whole source is too broad to add there anyway (ArchGate: reindexing
 // non-skill files on every 15-min tick risks contending with other readers of the
 // same index — narrower than syncFullIngestSource's per-source granularity).
-// Deliberately hand-filters to SKILL.md files before calling reindexFiles(), never
-// passes the full source listing to it.
+// Deliberately hand-filters to the .md files lying directly in a skill folder before
+// calling reindexFiles(), never passes the full source listing to it. SKILL.md alone is
+// not enough: a skill may load its neighbours (practicum-onboarding keeps its checklists
+// in s0.md…s3.md), and refreshing only SKILL.md serves a new skill with old checklists.
 //
 // Two accepted limitations, same trade-off syncFullIngestSource makes above for its
 // own (daily) cadence: (1) a file removed/renamed upstream stays servable via
@@ -7135,7 +7138,7 @@ async function syncFullIngestSource(env: Env, source: string): Promise<void> {
 // re-runs on unchanged content a no-op (no wasted embedding calls).
 const SKILLS_SOURCE = "FMT-exocortex-template";
 const SKILLS_HEARTBEAT_SOURCE_LABEL = "FMT-exocortex-template-skills";
-export const SKILL_FILE_PATTERN = /^\.claude\/skills\/[^/]+\/SKILL\.md$/;
+export const SKILL_FILE_PATTERN = /^\.claude\/skills\/[^/]+\/[^/]+\.md$/;
 
 async function rebuildSkillsIndex(env: Env): Promise<void> {
   const startedAt = Date.now();
