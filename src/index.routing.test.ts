@@ -378,6 +378,7 @@ describe("dual-mode routing: private mode reaches the personal layer, never the 
     expect(privateSearch.description).toContain("32000 UTF-8 response bytes");
     expect(privateSearch.description).not.toMatch(/reranking|Pack entities|parent metadata/);
     expect(privateSearch.inputSchema.properties.source_type?.description).toContain("Ignored in private mode");
+    expect(privateSearch.inputSchema.properties.exclude_sources?.description).toContain("Ignored in private mode");
     expect(privateSearch.inputSchema.properties.limit?.description).toContain("clamped to 1..20");
     expect(privateSearch.inputSchema.properties.limit?.description).toContain("other values use 5");
     expect(privateSearch.inputSchema.properties.limit).toMatchObject({ minimum: 1, maximum: 20 });

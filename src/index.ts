@@ -553,6 +553,16 @@ export function isPlatformAllowedSource(source: string | null | undefined): bool
 const PLATFORM_ALLOWED_SOURCES_PARAM: string[] = [...PLATFORM_ALLOWED_SOURCES];
 
 /**
+ * Reads the optional `exclude_sources` argument of the search tool: names a caller does not want in
+ * the answer. It can only narrow the allow-list, never widen it. A null counts as omitted, as for the
+ * other optional arguments. Returns null when the value is malformed.
+ */
+export function parseExcludedSources(value: unknown): string[] | null {
+  if (value === undefined || value === null) return [];
+  return Array.isArray(value) && value.every((name) => typeof name === "string") ? value : null;
+}
+
+/**
  * Add the license of a platform source to one answer entry (search hit, document,
  * source, pattern section). Entries of other sources are returned unchanged.
  */
@@ -1227,7 +1237,8 @@ async function keywordSearch(
   limit: number = 5,
   userId?: string,
   pool?: Pool,
-  trace?: ReadTrace
+  trace?: ReadTrace,
+  allowedSources: string[] = PLATFORM_ALLOWED_SOURCES_PARAM
 ): Promise<SearchResult[]> {
   const src = source ?? null;
   const stype = sourceType ?? null;
@@ -1271,7 +1282,7 @@ async function keywordSearch(
   // times the limit and the allowed rows are cut back to the limit.
   // Ф8' moves this into the query itself.
   return rows
-    .filter((r) => isPlatformAllowedSource(r.source as string))
+    .filter((r) => allowedSources.includes(r.source as string))
     .slice(0, limit)
     .map((r) => {
       const source = (r.source as string) || "";
@@ -1297,7 +1308,8 @@ async function vectorSearch(
   limit: number = 5,
   userId?: string,
   pool?: Pool,
-  trace?: ReadTrace
+  trace?: ReadTrace,
+  allowedSources: string[] = PLATFORM_ALLOWED_SOURCES_PARAM
 ): Promise<SearchResult[]> {
   const embed = () => getEmbedding(env.OPENROUTER_API_KEY, query);
   const embedding = await (trace ? trace.run("embedding", embed) : embed());
@@ -1327,7 +1339,7 @@ async function vectorSearch(
       AND (${src}::text IS NULL OR source = ${src})
       AND (${stype}::text IS NULL OR source_kind = ${stype})
       AND account_id IS NULL
-      AND source = ANY(${PLATFORM_ALLOWED_SOURCES_PARAM}::text[])
+      AND source = ANY(${allowedSources}::text[])
     ORDER BY embedding <=> ${vec}::vector
     LIMIT ${limit}
   `;
@@ -1541,15 +1553,19 @@ export async function searchDocuments(
   source?: string,
   sourceType?: string,
   limit: number = 5,
-  userId?: string
+  userId?: string,
+  excludedSources: readonly string[] = []
 ): Promise<PlatformSearchResults> {
   const trace = createReadTrace("platform_search");
+  // The vector query filters on this list before its LIMIT; filtered afterwards, excluded sources could take
+  // every candidate and leave an empty answer. The keyword branch still filters afterwards, see keywordSearch.
+  const allowedSources = PLATFORM_ALLOWED_SOURCES_PARAM.filter((name) => !excludedSources.includes(name));
   return trace.run("search", async () => {
     limit = normalizeSearchResultLimit(limit);
     // One pool for this call's whole DB round-trip chain (up to 4 sequential queries below),
     // never reused past it — see rls.ts createRequestPool() for why (issue #231).
     const pool = createRequestPool(activeDsn(env));
-    const keyword = () => trace.run("keyword", () => keywordSearch(env, query, source, sourceType, limit, userId, pool, trace));
+    const keyword = () => trace.run("keyword", () => keywordSearch(env, query, source, sourceType, limit, userId, pool, trace, allowedSources));
     const enrich = (results: SearchResult[]) => trace.run("parent_content", () => enrichWithParentContent(env, results, userId, pool, trace));
     // The semantic step failed. With no keyword hits an empty list would read as "the knowledge base
     // has nothing on this", so the failure is reported; with hits they are marked as incomplete.
@@ -1575,7 +1591,7 @@ export async function searchDocuments(
       const fetchLimit = Math.max(limit, RERANK_CANDIDATES);
       let vectorResults: SearchResult[];
       try {
-        vectorResults = await trace.run("vector", () => vectorSearch(env, query, source, sourceType, fetchLimit, userId, pool, trace));
+        vectorResults = await trace.run("vector", () => vectorSearch(env, query, source, sourceType, fetchLimit, userId, pool, trace, allowedSources));
       } catch (error) {
         if (error instanceof VectorScanTimeoutError) {
           console.warn(JSON.stringify({
@@ -3265,6 +3281,11 @@ export const TOOLS = [
           enum: ["pack", "guides", "ds", "content"],
           description: "Filter by source type: pack (domain knowledge), guides (educational), ds (processes), content (posts/articles)",
         },
+        exclude_sources: {
+          type: "array",
+          items: { type: "string" },
+          description: "Sources never returned, e.g. ['docs-courses']. The semantic search filters them inside its query; the keyword search drops them from its candidates, so it may return fewer results than limit, or none.",
+        },
         limit: { type: "number", minimum: 1, maximum: 20, description: "Maximum number of results (default: 5, max: 20)" },
       },
       required: ["query"],
@@ -3902,13 +3923,14 @@ function privateToolDefinition(tool: (typeof TOOLS)[number]) {
   if (tool.name !== "search") return tool;
   return {
     ...tool,
-    description: "Search personal sources by keyword or semantic similarity (max 20 hits, 32000 UTF-8 response bytes). Content excerpts are marked when shortened; all selected hits are retained or an explicit size error is returned. Use get_document, with cursor:'start' for large documents. source_type is ignored.",
+    description: "Search personal sources by keyword or semantic similarity (max 20 hits, 32000 UTF-8 response bytes). Content excerpts are marked when shortened; all selected hits are retained or an explicit size error is returned. Use get_document, with cursor:'start' for large documents. source_type and exclude_sources are ignored.",
     inputSchema: {
       ...tool.inputSchema,
       properties: {
         ...tool.inputSchema.properties,
         source: { ...tool.inputSchema.properties.source, description: "Filter by a connected personal source" },
         source_type: { ...tool.inputSchema.properties.source_type, description: "Ignored in private mode; use source to select a personal source" },
+        exclude_sources: { ...tool.inputSchema.properties.exclude_sources, description: "Ignored in private mode; use source to select a personal source" },
         limit: { ...tool.inputSchema.properties.limit, description: "Maximum results: finite numbers are truncated and clamped to 1..20; other values use 5 (default)." },
       },
     },
@@ -4792,13 +4814,18 @@ async function handleMcpRequestImpl(request: McpRequest, env: Env, userId: strin
         }
 
         if (toolName === "search") {
+          const excludedSources = parseExcludedSources(args.exclude_sources);
+          if (!excludedSources) {
+            return toolError(id, { error: "invalid_argument", message: "exclude_sources must be an array of source names." }, "validation");
+          }
           const results = await searchDocuments(
             env,
             args.query as string,
             args.source as string | undefined,
             args.source_type as string | undefined,
             (args.limit as number) || 5,
-            userId
+            userId,
+            excludedSources
           );
           const observation = beginObservation(env, observationRuntime, mode);
           const response = buildSearchToolResponse(id, results, SEARCH_TOOL_RESPONSE_BUDGET_BYTES, observation?.id);
