@@ -286,6 +286,7 @@ describe("embeddings outage (WP-568 Ф10, 14.11)", () => {
 
   it.each([
     ["github_account_mismatch", "выдача ключа GitHub невозможна: хранилище на другом аккаунте GitHub"],
+    ["github_organization_repository", "выдача ключа GitHub невозможна: хранилище принадлежит организации, нужен вход человека через GitHub"],
     ["github_repository_not_granted", "выдача ключа GitHub отклонена: у приложения нет доступа к хранилищу или нужных прав"],
   ])("names the GitHub access refusal %s (WP-560)", (code, detail) => {
     const reason = tagDependencyFailure("x", { stage: "github_token", code });

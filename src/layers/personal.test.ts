@@ -40,6 +40,7 @@ vi.mock("@neondatabase/serverless", () => ({
   neon: vi.fn(() => makeMockSql()),
 }));
 
+import { ReadFailure } from "../read-failure.js";
 import {
   detectPersonalQueryType,
   canonicalContentsPath,
@@ -2044,9 +2045,8 @@ describe("getInstallationToken call contract (WP-7 2026-08-31 pagination fix)", 
   it("rejects an organization installation on the legacy token path when team access is enabled", async () => {
     queryQueue.push([{ installation_id: 42, github_user_id: 99, github_username: "MimEcoSys" }]);
     const calls = queuedFetch([responseJson({ account: { id: 99, login: "MimEcoSys", type: "Organization" } })]);
-    const token = await getInstallationToken({ ...ENV_WITH_APP, GITHUB_TEAM_REPOS_ENABLED: "true" },
-      ctx().userId, "MimEcoSys", "editorial-lpf");
-    expect(token).toBeNull();
+    await expect(getInstallationToken({ ...ENV_WITH_APP, GITHUB_TEAM_REPOS_ENABLED: "true" },
+      ctx().userId, "MimEcoSys", "editorial-lpf")).rejects.toMatchObject({ code: "github_organization_repository" });
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toContain("/app/installations/42");
   });
@@ -2197,6 +2197,41 @@ describe("choice of the GitHub installation by repository owner (WP-560)", () =>
     const calls = queuedFetch([notGranted()]);
     expect(await run()).toMatchObject({ success: false, reason: "github_repository_not_granted" });
     expect(calls).toHaveLength(1);
+  });
+
+  const TEAM_ENV = { ...ENV_WITH_APP, GITHUB_TEAM_REPOS_ENABLED: "true" };
+  const ownerAccount = (type: string, id = 420) => responseJson({ account: { id, login: "TserenTserenov", type } });
+
+  it("tells an organization repository apart from a missing connection and says how to open it", async () => {
+    queryQueue.push(TWO_ACCOUNTS);
+    const calls = queuedFetch([ownerAccount("Organization")]);
+    const failure = await personalGetDocumentLive(TEAM_ENV, ctx(), "note.md", SOURCE).catch((error: unknown) => error);
+    expect(failure).toMatchObject({ code: "github_organization_repository", stage: "github_token",
+      message: expect.stringMatching(/организации.*github_connect.*personal_connect_source/) });
+    expect((failure as { toJSON(): unknown }).toJSON()).toMatchObject({ retryable: false, error_code: "auth" });
+    expect(calls.map(call => call.url)).toEqual(["https://api.github.com/app/installations/42"]);
+  });
+
+  it("refuses a write to an organization repository with the same reason and touches no file", async () => {
+    queryQueue.push(TWO_ACCOUNTS);
+    const calls = queuedFetch([ownerAccount("Organization")]);
+    expect(await writeToGitHub(TEAM_ENV, ctx(), SOURCE, "note.md", "text", "msg"))
+      .toMatchObject({ success: false, reason: "github_organization_repository" });
+    expect(calls).toHaveLength(1);
+  });
+
+  it("does not call an account with another id or an unknown type an organization", async () => {
+    queryQueue.push(TWO_ACCOUNTS, TWO_ACCOUNTS);
+    queuedFetch([ownerAccount("Organization", 999), ownerAccount("Bot")]);
+    const token = () => getInstallationToken(TEAM_ENV, ctx().userId, "TserenTserenov", SOURCE);
+    expect(await token()).toBeNull();
+    expect(await token()).toBeNull();
+  });
+
+  it("does not look at the account type while team access is off", async () => {
+    queryQueue.push(TWO_ACCOUNTS);
+    queuedFetch([responseJson({ token: "installation-token" })]);
+    expect(await getInstallationToken(ENV_WITH_APP, ctx().userId, "TserenTserenov", SOURCE)).toBe("installation-token");
   });
 });
 
@@ -2361,6 +2396,19 @@ describe("connectSource", () => {
     const result = await connectSource(ENV, "user-1", "DS-my-strategy");
     expect(result.status).toBe("error");
     expect(result.error).toContain("не входит");
+  });
+
+  it.each([
+    ["github_organization_repository", "принадлежит организации"],
+    ["dependency_unavailable", "идентичность"],
+  ] as const)("refuses to connect on %s, naming the reason only when the person can fix it", async (code, text) => {
+    queryQueue.push([INSTALL_ROW]);
+    const identity = githubIdentity(1);
+    const result = await connectSource(ENV, "user-1", "DS-my-strategy", { ...identity.dependencies,
+      getInstallationToken: vi.fn().mockRejectedValue(new ReadFailure(code, "github_token")) });
+    expect(result).toMatchObject({ status: "error", reindex_triggered: false, error: expect.stringContaining(text) });
+    expect(identity.fetchMock).not.toHaveBeenCalled();
+    expect(sqlTextContaining("INSERT")).toBeUndefined();
   });
 
   // github-integration-service cf8c3cf: rows written before its sql.json() fix store repos

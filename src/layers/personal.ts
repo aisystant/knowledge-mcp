@@ -1,4 +1,4 @@
-import { ReadFailure, createReadTrace, embeddingsTraceHeaders, fetchReadResponse, readEmbeddingsFailure, readHttpFailure, readJson, withReadDeadline, type ReadTrace } from "../read-failure.js";
+import { ReadFailure, createReadTrace, embeddingsTraceHeaders, fetchReadResponse, isGitHubAccessRefusal, readEmbeddingsFailure, readHttpFailure, readJson, withReadDeadline, type GitHubAccessRefusalCode, type ReadTrace } from "../read-failure.js";
 import { assertOpenToPlatform, isClosedToPlatform } from "./platform-closed.js";
 import { normalizeSearchResultLimit } from "../search-limits.js";
 import { activeTeamBinding, discoverTeamBinding, issueTeamToken, repositoryToken, type TeamBinding, teamMarkdownFiles, teamRepositoryName, teamReposEnabled } from "./team-github.js";
@@ -493,11 +493,11 @@ export async function getInstallationToken(
     const body = await readJson(installation, "github_token") as {
       account?: { id?: number; login?: string; type?: string };
     } | null;
-    if (body?.account?.type !== "User"
-      || Number(body.account.id) !== Number(connected.github_user_id)
-      || !sameLogin(body.account.login, owner)) {
-      return null;
-    }
+    const account = body?.account;
+    if (Number(account?.id) !== Number(connected.github_user_id) || !sameLogin(account?.login, owner)) return null;
+    // Organization repositories open only through the person's own GitHub sign-in (team access).
+    if (account?.type === "Organization") throw new ReadFailure("github_organization_repository", "github_token");
+    if (account?.type !== "User") return null;
   }
 
   // Token is narrowed to one repository even when the App was installed for all repos.
@@ -572,12 +572,9 @@ async function requestInstallationToken(issue: () => Promise<Response>): Promise
   return response;
 }
 
-type GitHubAccessRefusalCode = "github_account_mismatch" | "github_repository_not_granted";
-
 /** The refusals only the person can fix, as an ordinary failed result; any other error is rethrown. */
 export function githubAccessRefusal(error: unknown): { success: false; reason: GitHubAccessRefusalCode; error: string } {
-  if (error instanceof ReadFailure
-    && (error.code === "github_account_mismatch" || error.code === "github_repository_not_granted")) {
+  if (error instanceof ReadFailure && isGitHubAccessRefusal(error.code)) {
     return { success: false, reason: error.code, error: error.message };
   }
   throw error;
@@ -2832,7 +2829,7 @@ async function connectTeamSourceWithoutIndex(
  * GitHub's immutable numeric repository id for owner/repo, as a decimal string. Never a JS
  * number on the comparison path: the column is BIGINT and the driver returns it as a string.
  * null = identity could not be verified (no App token, network error, non-2xx, no id) —
- * callers treat that as fail-closed.
+ * callers treat that as fail-closed. A refusal only the person can fix is thrown with its reason.
  */
 async function fetchGitHubRepositoryId(
   env: PersonalEnv,
@@ -2847,6 +2844,7 @@ async function fetchGitHubRepositoryId(
   try {
     token = await getToken(env, userId, owner, repo);
   } catch (err) {
+    if (err instanceof ReadFailure && isGitHubAccessRefusal(err.code)) throw err;
     console.error(JSON.stringify({ phase: "repository_identity_token_failed", user_id_prefix: userId.slice(0, 8), repo, error: err instanceof Error ? err.message : String(err) }));
     return null;
   }
@@ -3050,11 +3048,13 @@ export async function connectSource(
   // documents may keep being served is GitHub's immutable repository id, read through the
   // installation token (WP-560 Ф3 — a source name re-pointed at another repository used to
   // keep serving the previous repository's documents).
-  const repositoryId = await fetchGitHubRepositoryId(env, userId, githubUsername, source, dependencies);
-  if (!repositoryId) {
+  const repositoryId = await fetchGitHubRepositoryId(env, userId, githubUsername, source, dependencies)
+    .catch(githubAccessRefusal);
+  if (typeof repositoryId !== "string") {
     return {
       source, status: "error", scope_provisioning: "skipped", reindex_triggered: false,
-      error: `Не удалось подтвердить идентичность репозитория '${source}' через GitHub App — подключение отклонено.`,
+      error: repositoryId?.error
+        ?? `Не удалось подтвердить идентичность репозитория '${source}' через GitHub App — подключение отклонено.`,
     };
   }
 

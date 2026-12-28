@@ -2,11 +2,18 @@
 import { SAFE_CF_RAY_RE, SAFE_REQUEST_ID_RE, containsSensitiveFragment, safeHeaderValue } from "./provider-ids.js";
 
 export type ReadStage = "context" | "database" | "github_token" | "github_content" | "embeddings" | "reranking";
+/** Refusals of the GitHub connection that only the person can fix (WP-560). */
+const GITHUB_ACCESS_REFUSALS = ["github_account_mismatch", "github_organization_repository", "github_repository_not_granted"] as const;
+export type GitHubAccessRefusalCode = typeof GITHUB_ACCESS_REFUSALS[number];
+
+export function isGitHubAccessRefusal(code: string | undefined): code is GitHubAccessRefusalCode {
+  return (GITHUB_ACCESS_REFUSALS as readonly (string | undefined)[]).includes(code);
+}
+
 export type ReadFailureCode =
   | "source_context_unavailable"
   | "github_not_connected"
-  | "github_account_mismatch"
-  | "github_repository_not_granted"
+  | GitHubAccessRefusalCode
   | "dependency_access_denied"
   | "dependency_input_rejected"
   | "dependency_quota_exhausted"
@@ -19,6 +26,7 @@ const MESSAGES: Record<ReadFailureCode, string> = {
   source_context_unavailable: "Не удалось проверить доступные источники. Это не означает, что файлы отсутствуют. Повтори запрос позже.",
   github_not_connected: "Не удалось получить доступ к GitHub. Проверь подключение репозитория.",
   github_account_mismatch: "Это хранилище лежит на другом аккаунте GitHub, а подключён не он. Подключи аккаунт-владелец хранилища (github_connect); повтор того же запроса доступа не даст.",
+  github_organization_repository: "Это хранилище принадлежит организации на GitHub, личное подключение его не открывает. Войди через GitHub (github_connect) и подключи хранилище как командное, под именем «организация/хранилище» (personal_connect_source), дальше обращайся к нему под этим именем; повтор того же запроса доступа не даст.",
   github_repository_not_granted: "GitHub не дал приложению IWE доступ к этому хранилищу: оно не отмечено в настройках приложения на GitHub, переименовано или удалено, либо не подтверждены права приложения. Проверь список хранилищ в настройках приложения; повтор того же запроса доступа не даст.",
   dependency_access_denied: "Сервис отклонил доступ. Проверь подключение; повтор того же запроса не восстановит права.",
   dependency_input_rejected: "Внешний сервис смыслового поиска не принял текст этого запроса (проверка содержания). Доступ к источникам в порядке: переформулируй запрос другими словами.",
@@ -33,13 +41,14 @@ type ReadToolErrorCode = "auth" | "validation" | "upstream";
 
 /**
  * WP-596 Ф4: every ReadFailure is a dependency problem, not a caller mistake — except
- * github_account_mismatch and github_repository_not_granted (WP-560: the person has to change the
- * GitHub connection), dependency_access_denied (the caller's own credentials/permissions are the blocker) and
+ * the GitHub access refusals (WP-560: the person has to change the GitHub connection),
+ * dependency_access_denied (the caller's own credentials/permissions are the blocker) and
  * dependency_input_rejected (WP-560 Ф23: the provider refused the query text itself, so the
  * caller fixes it by rewording, not by reconnecting).
  */
 const TOOL_ERROR_CODES: Partial<Record<ReadFailureCode, ReadToolErrorCode>> = {
   github_account_mismatch: "auth",
+  github_organization_repository: "auth",
   github_repository_not_granted: "auth",
   dependency_access_denied: "auth",
   dependency_input_rejected: "validation",

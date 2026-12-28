@@ -171,7 +171,7 @@ describe("access refusals when opening a note repository (WP-560)", () => {
   };
   const open = () => createNoteFileAccessFactory({} as PersonalEnv, ctx)({ source: "PD-memory", path: "notes/a.md" });
 
-  it.each(["github_account_mismatch", "github_repository_not_granted"] as const)("reports %s as no confirmed access", async code => {
+  it.each(["github_account_mismatch", "github_organization_repository", "github_repository_not_granted"] as const)("reports %s as no confirmed access", async code => {
     vi.mocked(getInstallationToken).mockRejectedValueOnce(new ReadFailure(code, "github_token"));
     expect(await open()).toBeNull();
   });

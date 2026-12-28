@@ -1,4 +1,4 @@
-import { ReadFailure, withReadDeadline, readJson, createReadTrace, type ReadTrace } from "./read-failure.js";
+import { ReadFailure, isGitHubAccessRefusal, withReadDeadline, readJson, createReadTrace, type ReadTrace } from "./read-failure.js";
 import { ClosedToPlatformError } from "./layers/platform-closed.js";
 import { licenseFieldsOf, licenseFooter, type LicenseFields } from "./source-licenses.js";
 import { SAFE_REQUEST_ID_RE, SAFE_CF_RAY_RE, safeHeaderValue, containsSensitiveFragment } from "./provider-ids.js";
@@ -2015,8 +2015,7 @@ function sectionWindowOrError(id: string | number, content: string, title: strin
  * failure here is a GitHub/DB dependency problem, not a caller mistake. */
 function gitOperationErrorCode(result: { reason?: string; error?: string }): ToolErrorCode {
   if (result.reason === "invalid_expected_sha" || result.reason === "version_mismatch" || result.reason === "closed_to_platform") return "validation";
-  if (result.reason === "github_write_denied" || result.reason === "github_account_mismatch"
-    || result.reason === "github_repository_not_granted") return "auth";
+  if (result.reason === "github_write_denied" || isGitHubAccessRefusal(result.reason)) return "auth";
   const message = result.error ?? "";
   if (message.startsWith("Unknown source:") || message === "Invalid user context: missing userId" || message.startsWith("Repository path must")) return "validation";
   if (message.startsWith("File not found:")) return "not_found";
