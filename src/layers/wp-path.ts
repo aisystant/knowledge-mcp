@@ -6,6 +6,12 @@
  * Both are the same work product.
  */
 
+/** Regular expression source of a folder number: 34 or 034. Longer padding (0034) is written by no tool. */
+const WP_FOLDER_NUMBER = "0(?:0[1-9]|[1-9][0-9])|[1-9][0-9]{0,5}";
+
+/** A work product mailbox path; group 1 is the number as its folder spells it. */
+export const WP_INBOX_PATH = new RegExp(`^inbox/WP-(${WP_FOLDER_NUMBER})/INBOX\\.md$`);
+
 /** Folder names of a work product, the padded one (what the tools create) first. */
 export function wpFolderNames(wp: number): string[] {
   const plain = `WP-${wp}`;

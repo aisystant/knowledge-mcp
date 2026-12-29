@@ -15,11 +15,11 @@
 // Pure functions only — no I/O, no clock, no logging (the text is personal data).
 
 import { DEFAULT_NOTE_TIME_ZONE, noteBlockHash, noteCommitTag, noteUndoCommitTag, type RemoveNoteResult } from "./notes-format.js";
+import { WP_INBOX_PATH, wpFolderNames } from "./wp-path.js";
 import type { NoteEntryFormat, NoteEntryLocation, NoteEntryRemover } from "./notes.js";
 
 export type WpInboxRoute = "window" | "bot" | "voice" | "siri";
 
-const WP_INBOX_PATH = /^inbox\/WP-([1-9][0-9]{0,5})\/INBOX\.md$/;
 const ENTRY_HEADER = /^## И-([0-9]+) · /;
 // The script's status field is the last one; mark rewrites «новое» to «учтено».
 const ENTRY_STATUS = / · (новое|учтено)$/;
@@ -86,11 +86,19 @@ export function nextWpInboxNumber(lines: string[]): number {
   return max + 1;
 }
 
-/** The work product card next to a mailbox: inbox/WP-<N>/WP-<N>.md (wp-inbox.sh add requires it). */
+/** The work product card next to a mailbox, spelled as its folder (wp-inbox.sh add requires it). */
 export function wpCardPath(mailboxPath: string): string {
-  const wpNumber = wpInboxNumber(mailboxPath);
-  if (wpNumber === null) throw new Error("Not a work product inbox path");
-  return `inbox/WP-${wpNumber}/WP-${wpNumber}.md`;
+  const match = WP_INBOX_PATH.exec(mailboxPath);
+  if (!match) throw new Error("Not a work product inbox path");
+  return `inbox/WP-${match[1]}/WP-${match[1]}.md`;
+}
+
+/** The mailbox of the same work product under the other spelling of its number (WP-34 for WP-034), or null. */
+export function otherWpInboxPath(mailboxPath: string): string | null {
+  const match = WP_INBOX_PATH.exec(mailboxPath);
+  if (!match) throw new Error("Not a work product inbox path");
+  const other = wpFolderNames(Number(match[1])).find(name => name !== `WP-${match[1]}`);
+  return other ? `inbox/${other}/INBOX.md` : null;
 }
 
 /** The header a new mailbox starts with: the same text wp-inbox.sh add writes. */

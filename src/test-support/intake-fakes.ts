@@ -118,10 +118,13 @@ export class MemoryRepo {
   commits: string[] = [];
   putModes: Array<"apply" | "unknown_after_apply"> = [];
   puts = 0;
+  /** Paths GitHub does not answer for. */
+  unavailable = new Set<string>();
 
   access(path: string): NoteFileAccess {
     return {
       read: async () => {
+        if (this.unavailable.has(path)) return { state: "unavailable" };
         const content = this.files.get(path);
         return content === undefined ? { state: "missing" } : { state: "exists", content, sha: await blobSha(content) };
       },
