@@ -1,5 +1,5 @@
--- Local PostgreSQL probe on fictional data for migration 036 (WP-589 D18 stage 2).
--- Order: apply 034, insert the fictional note_inbox rows below as the owner, apply 036, run this file.
+-- Local PostgreSQL probe on fictional data for migrations 036 (WP-589 D18 stage 2) and 044.
+-- Order: apply 034, insert the fictional note_inbox rows below as the owner, apply 036 and 044, run this file.
 --   INSERT INTO knowledge.note_inbox (user_id, source, path, enabled) VALUES
 --     ('test-account-a', 'example/strategy', 'inbox/fleeting-notes.md', true),
 --     ('test-account-c', 'example/strategy', './inbox/notes.md', true);  -- not copied: does not fit the rule
@@ -46,6 +46,9 @@ BEGIN
 
   -- Path shapes are enforced by the table too.
   PERFORM set_config('app.user_id', user_a, true);
+  INSERT INTO knowledge.intake_destinations (user_id, kind, source, path, enabled)
+  VALUES (user_a, 'wp_inbox', 'example/strategy', 'inbox/WP-007/INBOX.md', true),
+         (user_a, 'wp_inbox', 'example/strategy', 'inbox/WP-034/INBOX.md', true);
   BEGIN
     INSERT INTO knowledge.intake_destinations (user_id, kind, source, path, enabled)
     VALUES (user_a, 'wp_inbox', 'example/strategy', 'inbox/WP-0589/INBOX.md', true);
@@ -53,7 +56,23 @@ BEGIN
   EXCEPTION WHEN check_violation THEN
     rejected := true;
   END;
-  ASSERT rejected, 'a work product inbox with a leading zero must be refused';
+  ASSERT rejected, 'a work product number padded beyond three digits must be refused';
+  BEGIN
+    INSERT INTO knowledge.intake_destinations (user_id, kind, source, path, enabled)
+    VALUES (user_a, 'wp_inbox', 'example/strategy', 'inbox/WP-000/INBOX.md', true);
+    rejected := false;
+  EXCEPTION WHEN check_violation THEN
+    rejected := true;
+  END;
+  ASSERT rejected, 'a work product number of zeros must be refused';
+  BEGIN
+    INSERT INTO knowledge.intake_destinations (user_id, kind, source, path, enabled)
+    VALUES (user_a, 'wp_inbox', 'example/strategy', 'inbox/WP-01/INBOX.md', true);
+    rejected := false;
+  EXCEPTION WHEN check_violation THEN
+    rejected := true;
+  END;
+  ASSERT rejected, 'a work product number padded to two digits must be refused';
   BEGIN
     INSERT INTO knowledge.intake_destinations (user_id, kind, source, path, enabled)
     VALUES (user_a, 'memory_note', 'example/memory', 'notes/a.md', true);

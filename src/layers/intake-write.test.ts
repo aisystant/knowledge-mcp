@@ -31,6 +31,7 @@ async function owner(token: string): Promise<VerifiedOwner> {
 const DEFAULT_ENTRIES: EnabledDestination[] = [
   { kind: "inbox", source: SOURCE, path: INBOX, enabled: true },
   { kind: "wp_inbox", source: SOURCE, path: WP_INBOX, enabled: true },
+  { kind: "wp_inbox", source: SOURCE, path: "inbox/WP-034/INBOX.md", enabled: true },
   { kind: "memory_note", source: "example/memory", enabled: true },
 ];
 
@@ -386,6 +387,58 @@ describe("storeAdmittedIntake: work product inbox entries in the mailbox format"
     expect(await store(admit("inbox", INBOX))).toMatchObject({ outcome: "done" });
     expect(blocksIn(repo.files.get(INBOX))).toBe(1);
     expect(entriesIn(repo.files.get(INBOX))).toEqual([]);
+  });
+});
+
+describe("storeAdmittedIntake: a zero-padded work product folder", () => {
+  const PADDED_INBOX = "inbox/WP-034/INBOX.md";
+
+  it("creates the mailbox next to the padded card", async () => {
+    const { journal, repo, admit, store } = await setup();
+    journal.enabled.add(key("wp_inbox", SOURCE, PADDED_INBOX));
+    repo.files.set("inbox/WP-034/WP-034.md", "# Card\n");
+    await store(admit("wp_inbox", PADDED_INBOX));
+    expect(await store(admit("wp_inbox", PADDED_INBOX), "op-1", { confirming: true })).toMatchObject({ outcome: "done" });
+    expect(entriesIn(repo.files.get(PADDED_INBOX))).toHaveLength(1);
+  });
+
+  it("creates no mailbox away from the card and names the right one", async () => {
+    const { journal, repo, admit, store } = await setup();
+    journal.enabled.add(key("wp_inbox", SOURCE, PADDED_INBOX));
+    repo.files.set("inbox/WP-34/WP-34.md", "# Card\n");
+    await store(admit("wp_inbox", PADDED_INBOX));
+    expect(await store(admit("wp_inbox", PADDED_INBOX), "op-1", { confirming: true }))
+      .toMatchObject({ success: false, message: expect.stringContaining("inbox/WP-34/INBOX.md") });
+    expect(repo.puts).toBe(0);
+  });
+
+  it("creates no mailbox while the same number has a second, unpadded card", async () => {
+    const { journal, repo, admit, store } = await setup();
+    journal.enabled.add(key("wp_inbox", SOURCE, PADDED_INBOX));
+    repo.files.set("inbox/WP-034/WP-034.md", "# Card\n");
+    repo.files.set("inbox/WP-34/WP-34.md", "# Card\n");
+    await store(admit("wp_inbox", PADDED_INBOX));
+    expect(await store(admit("wp_inbox", PADDED_INBOX), "op-1", { confirming: true }))
+      .toMatchObject({ success: false, message: expect.stringContaining("две карточки") });
+    expect(repo.puts).toBe(0);
+  });
+});
+
+describe("storeAdmittedIntake: the other card of the number cannot be read", () => {
+  it("writes nothing, and the same operation succeeds once GitHub answers", async () => {
+    const { journal, repo, admit, store, advance } = await setup();
+    const mailbox = "inbox/WP-034/INBOX.md";
+    journal.enabled.add(key("wp_inbox", SOURCE, mailbox));
+    repo.files.set("inbox/WP-034/WP-034.md", "# Card\n");
+    repo.unavailable.add("inbox/WP-34/WP-34.md");
+    await store(admit("wp_inbox", mailbox));
+    const waiting = await store(admit("wp_inbox", mailbox), "op-1", { confirming: true });
+    expect(waiting.success).not.toBe(true);
+    expect(waiting.message ?? "").not.toContain("две карточки");
+    expect(repo.puts).toBe(0);
+    repo.unavailable.clear();
+    advance(10 * 60 * 1000);
+    expect(await store(admit("wp_inbox", mailbox), "op-1", { confirming: true })).toMatchObject({ outcome: "done" });
   });
 });
 

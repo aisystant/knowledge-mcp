@@ -217,6 +217,50 @@ describe("handleIntakeToolCall: enable and disable destinations", () => {
     expect(settings.saved).toEqual([]);
   });
 
+  describe("work product folders with and without zero padding", () => {
+    const PADDED = "inbox/WP-034/INBOX.md";
+    const PLAIN = "inbox/WP-34/INBOX.md";
+    const PADDED_CARD = "inbox/WP-034/WP-034.md";
+    const PLAIN_CARD = "inbox/WP-34/WP-34.md";
+
+    it("enables the inbox next to a padded card", async () => {
+      const { tool, repo } = context();
+      repo.files.set(PADDED_CARD, "# Card\n");
+      expect(await handleIntakeToolCall(change("enable", { path: PADDED }), tool)).toMatchObject({ kind: "ok", payload: { outcome: "ok", enabled: true } });
+    });
+
+    it("names the right mailbox when the card is under the other spelling", async () => {
+      const { tool, repo, settings } = context();
+      repo.files.set(PADDED_CARD, "# Card\n");
+      expect(await handleIntakeToolCall(change("enable", { path: PLAIN }), tool)).toMatchObject({ kind: "ok", payload: {
+        success: false, outcome: "wp_card_other_spelling", message: expect.stringContaining(PADDED),
+      } });
+      expect(settings.saved).toEqual([]);
+    });
+
+    it.each([PADDED, PLAIN])("refuses %s while the number has two cards, naming both", async path => {
+      const { tool, repo, settings } = context();
+      repo.files.set(PADDED_CARD, "# Card\n");
+      repo.files.set(PLAIN_CARD, "# Card\n");
+      const refused = await handleIntakeToolCall(change("enable", { path }), tool);
+      expect(refused).toMatchObject({ kind: "ok", payload: { success: false, outcome: "wp_card_duplicate" } });
+      const { message } = (refused as { payload: { message: string } }).payload;
+      expect(message).toContain(PADDED_CARD);
+      expect(message).toContain(PLAIN_CARD);
+      expect(settings.saved).toEqual([]);
+    });
+
+    it("does not enable while the other card cannot be read", async () => {
+      const { tool, repo, settings } = context();
+      repo.files.set(PADDED_CARD, "# Card\n");
+      repo.unavailable.add(PLAIN_CARD);
+      expect(await handleIntakeToolCall(change("enable", { path: PADDED }), tool)).toMatchObject({ kind: "ok", payload: {
+        success: false, outcome: "not_ready", checks: { card_readable: false },
+      } });
+      expect(settings.saved).toEqual([]);
+    });
+  });
+
   it("says, when the inbox is switched off, that saving the quick-notes inbox again switches it back on", async () => {
     const { tool } = context();
     const off = await handleIntakeToolCall(change("disable", { kind: "inbox", path: INBOX }), tool);

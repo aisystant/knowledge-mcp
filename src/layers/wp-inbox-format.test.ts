@@ -26,7 +26,8 @@ function checkText(text: string): { status: number | null; stdout: string; stder
 describe("wp inbox format: pure parts", () => {
   it("reads the work product number only from the mailbox path", () => {
     expect(wpInboxNumber("inbox/WP-589/INBOX.md")).toBe(589);
-    expect(wpInboxNumber("inbox/WP-0/INBOX.md")).toBeNull();
+    expect(wpInboxNumber("inbox/WP-034/INBOX.md")).toBe(34);
+    expect(["0", "000", "01", "0589"].map(number => wpInboxNumber(`inbox/WP-${number}/INBOX.md`))).toEqual([null, null, null, null]);
     expect(wpInboxNumber("inbox/notes.md")).toBeNull();
   });
 

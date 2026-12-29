@@ -357,6 +357,8 @@ describe("reviewIntake", async () => {
     ["memory_note", "MEMORY.md"],
     ["wp_inbox", "inbox/WP-0589/INBOX.md"],
     ["wp_inbox", "inbox/WP-0/INBOX.md"],
+    ["wp_inbox", "inbox/WP-000/INBOX.md"],
+    ["wp_inbox", "inbox/WP-01/INBOX.md"],
     ["wp_inbox", "inbox/WP-589/WP-589.md"],
   ])("refuses %s at %s by path shape", (kind, path) => {
     const source = kind === "memory_note" ? "example/memory" : "example/strategy";

@@ -35,7 +35,7 @@ import {
   type NoteContent, type NoteEntryFormat, type NoteEntryRemover, type NoteFileAccess, type NoteOperationLog, type NoteOperationRow,
   type NoteOutcome, type NoteResult, type NoteSourceLabel, type NoteTargetRef, type NoteWriteSteps,
 } from "./notes.js";
-import { WP_INBOX_REMOVER, wpCardPath, wpInboxFormat } from "./wp-inbox-format.js";
+import { WP_INBOX_REMOVER, otherWpInboxPath, wpCardPath, wpInboxFormat } from "./wp-inbox-format.js";
 import { isVerifiedOwner, spendConsumedIntake, type AdmittedIntake, type DestinationKind, type VerifiedOwner } from "./intake-destinations.js";
 import { INTAKE_SCREEN_RULES_VERSION } from "./intake-screen.js";
 import {
@@ -197,18 +197,38 @@ function destinationOf(row: IntakeOperationRow): IntakeDestinationRef {
   return { kind: row.destinationKind, source: row.target.source, path: row.target.path };
 }
 
-export type WpCardState = "exists" | "missing" | "unavailable";
+export type WpCardState = "exists" | "missing" | "duplicate" | "other_spelling" | "unavailable";
 
 /**
  * Whether the work product card (inbox/WP-<N>/WP-<N>.md) is in the same source as its mailbox:
  * the platform, like wp-inbox.sh add, never starts a mailbox for a work product without a card.
+ * The card may be under the other spelling of the number (WP-34, WP-034): instead of this one
+ * ("other_spelling") or as well ("duplicate": the path does not tell which mailbox is current).
  */
-export async function wpCardState(
-  openFile: (target: NoteTargetRef) => Promise<NoteFileAccess | null>, source: string, mailboxPath: string,
-): Promise<WpCardState> {
+export async function wpCardState(openFile: OpenFile, source: string, mailboxPath: string): Promise<WpCardState> {
+  const own = await fileState(openFile, { source, path: wpCardPath(mailboxPath) });
+  const otherMailbox = otherWpInboxPath(mailboxPath);
+  if (own === "unavailable" || !otherMailbox) return own;
+  const other = await fileState(openFile, { source, path: wpCardPath(otherMailbox) });
+  if (other === "missing") return own;
+  if (other === "unavailable") return "unavailable";
+  return own === "exists" ? "duplicate" : "other_spelling";
+}
+
+/** What to tell the person when the card exists under the other spelling of the number. */
+export function wpCardSpellingMessage(state: "duplicate" | "other_spelling", mailboxPath: string): string {
+  const otherMailbox = otherWpInboxPath(mailboxPath) ?? mailboxPath;
+  return state === "duplicate"
+    ? `у этого РП две карточки: ${wpCardPath(mailboxPath)} и ${wpCardPath(otherMailbox)}. Какая действует, решает человек; лишнюю нужно убрать.`
+    : `карточка этого РП лежит в ${wpCardPath(otherMailbox)}, его ящик — ${otherMailbox}. Включите этот ящик и пишите в него (новой операцией).`;
+}
+
+type OpenFile = (target: NoteTargetRef) => Promise<NoteFileAccess | null>;
+
+async function fileState(openFile: OpenFile, target: NoteTargetRef): Promise<"exists" | "missing" | "unavailable"> {
   let file: NoteFileAccess | null;
   try {
-    file = await openFile({ source, path: wpCardPath(mailboxPath) });
+    file = await openFile(target);
   } catch (err) {
     console.error(JSON.stringify({ event: "intake_card_open_failed", error: err instanceof Error ? err.name : "unknown" }));
     return "unavailable";
@@ -240,7 +260,11 @@ function entryFormat(call: IntakeCall, row: IntakeOperationRow): NoteEntryFormat
       const card = await wpCardState(call.deps.openFile, row.target.source, row.target.path);
       if (card === "exists") return { kind: "ok" };
       if (card === "unavailable") return { kind: "unavailable" };
-      return { kind: "refused", failure: "у РП нет карточки", message: WP_CARD_MISSING_MESSAGE };
+      if (card === "missing") return { kind: "refused", failure: "у РП нет карточки", message: WP_CARD_MISSING_MESSAGE };
+      return {
+        kind: "refused", failure: card === "duplicate" ? "у РП две карточки" : "карточка РП в другой папке",
+        message: `Не записано: ${wpCardSpellingMessage(card, row.target.path)}`,
+      };
     });
   }
   return noteBlockFormat(row.markerId, call.content, row.startedAt, call.timeZone);

@@ -17,7 +17,7 @@ import {
 } from "./layers/intake-destinations.js";
 import type { IntakeFinding } from "./layers/intake-screen.js";
 import {
-  INTAKE_MAX_TEXT_CHARS, isIntakeRoute, isRequestId, readIntakeOperation, storeAdmittedIntake, undoIntake, wpCardState,
+  INTAKE_MAX_TEXT_CHARS, isIntakeRoute, isRequestId, readIntakeOperation, storeAdmittedIntake, undoIntake, wpCardSpellingMessage, wpCardState,
   type IntakeDependencies, type IntakeJournal, type IntakeResult, type IntakeRoute,
 } from "./layers/intake-write.js";
 import { validateOperationId, type NoteFileAccess, type NoteFileRead, type NoteTargetRef } from "./layers/notes.js";
@@ -73,7 +73,7 @@ export const INTAKE_TOOL = {
       operation_id: { type: "string", minLength: 1, maxLength: 128, description: "write/confirm/status/undo/accept/confirm_accept. One id per logical write or acceptance, the same on every retry and on the confirming call." },
       kind: { type: "string", enum: ["inbox", "wp_inbox", "memory_note"], description: "write/confirm/enable/disable. Destination kind." },
       source: { type: "string", description: "write/confirm/enable/disable/review/startup_preview/accept/confirm_accept. Destination source (a connected source)." },
-      path: { type: "string", description: "write/confirm/enable/disable. Destination path: the inbox file, or inbox/WP-<N>/INBOX.md; not used for memory_note." },
+      path: { type: "string", description: "write/confirm/enable/disable. Destination path: the inbox file, or inbox/WP-<N>/INBOX.md with the number as the folder spells it (WP-034 or WP-34); not used for memory_note." },
       note_id: { type: "string", description: "review/accept/confirm_accept. The note's id, mem_<ULID>." },
       expected_version: { type: "string", description: "The file sha of the version shown to the person: required for accept/confirm_accept; for memory_note write/confirm only when editing, omit to create." },
       text: { type: "string", description: `write/confirm. The text as the person said it (up to ${INTAKE_MAX_TEXT_CHARS} characters); the confirming call sends the same text.` },
@@ -481,6 +481,11 @@ async function enableRefusal(entry: EnabledDestination, tool: IntakeToolContext,
   if (entry.kind === "wp_inbox") {
     const card = await wpCardState(tool.openFile, target.source, target.path);
     if (card === "missing") return refusal("wp_card_missing", destination);
+    if (card === "duplicate" || card === "other_spelling") {
+      return { kind: "ok", payload: {
+        success: false, outcome: `wp_card_${card}`, destination, message: `Входящие не включены: ${wpCardSpellingMessage(card, target.path)}`,
+      } };
+    }
     if (card === "unavailable") return refusal("not_ready", destination, { checks: { ...readiness.checks, card_readable: false } });
   }
   return null;
