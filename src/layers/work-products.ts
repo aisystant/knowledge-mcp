@@ -236,11 +236,11 @@ export function normalizeWpNumber(value: unknown): number | null {
   return match ? Number.parseInt(match[1], 10) : null;
 }
 
-/** Accepts "Ф22", "ф22", "22", "Ф3а". */
+/** Accepts "Ф22", "ф22", "22", "Ф3а" and the English "Phase 1", "Phase1". */
 export function normalizePhase(value: unknown): string | null {
   if (typeof value !== "string" && typeof value !== "number") return null;
-  const match = String(value).trim().match(/^(?:Ф|F)?(\d{1,4}[а-яa-z]?)$/iu);
-  return match ? phaseKey(`Ф${match[1]}`) : null;
+  const match = String(value).trim().match(/^(Ф|F|Phase[ -]?)?(\d{1,4}[а-яa-z]?)$/iu);
+  return match ? phaseKey(`${match[1] ?? "Ф"}${match[2]}`) : null;
 }
 
 /** Card locations in a governance repository: folder form first (WP-434), then legacy flat file. */
@@ -265,9 +265,9 @@ interface ParsedCard {
   warnings: string[];
 }
 
-/** Canonical phase id: "Ф3А" and "ф3а" are the same phase as "Ф3а". */
+/** Canonical phase id: "Ф3А" and "ф3а" are the same phase as "Ф3а", "phase 1" is the same as "Phase1". */
 function phaseKey(raw: string): string {
-  return raw.trim().replace(/^[фf]/iu, "Ф").replace(/[A-ZА-ЯЁ]$/u, letter => letter.toLowerCase());
+  return raw.trim().replace(/^phase[ -]?(?=\d)/i, "Phase").replace(/^(?:ф|f(?=\d))/iu, "Ф").replace(/[A-ZА-ЯЁ]$/u, letter => letter.toLowerCase());
 }
 
 const text = (value: unknown): string | null => (value === undefined || value === null || value === "" ? null : String(value));
@@ -353,10 +353,10 @@ function sectionText(card: ParsedCard, index: number): string {
   return card.body.slice(heading.start, next ? next.start : card.body.length).trimEnd();
 }
 
-/** "Ф22", "Ф3а" … at the very start of a heading (after optional bold/marker characters). */
+/** "Ф22", "Ф3а", "Phase1", "Phase 1" … at the very start of a heading (after optional bold/marker characters). */
 function phaseOfHeading(text: string): string | null {
-  const match = text.replace(/^[*_~\s]+/, "").match(/^Ф(\d+[а-яa-z]?)(?![\p{L}\p{N}])/u);
-  return match ? phaseKey(`Ф${match[1]}`) : null;
+  const match = text.replace(/^[*_~\s]+/, "").match(/^(?:Ф|(?:[Pp]hase|PHASE)[ -]?)\d+[а-яa-z]?(?![\p{L}\p{N}])/u);
+  return match ? phaseKey(match[0]) : null;
 }
 
 function isFinished(card: ParsedCard, phase: string): boolean {
@@ -364,13 +364,19 @@ function isFinished(card: ParsedCard, phase: string): boolean {
   return status !== undefined && FINISHED_PHASE_STATUS.test(status.trim());
 }
 
-/** First heading of each phase, in card order (a phase may be mentioned again further down). */
+/**
+ * First heading of each phase, in card order (a phase may be mentioned again further down).
+ * In a card that numbers its phases with "Ф", a "Phase 1" heading is ordinary text, not a phase.
+ */
 function phaseHeadingIndexes(card: ParsedCard): Map<string, number> {
   const first = new Map<string, number>();
   card.headings.forEach((heading, index) => {
     const phase = phaseOfHeading(heading.text);
     if (phase && !first.has(phase)) first.set(phase, index);
   });
+  if ([...card.phaseInfo.keys(), ...first.keys()].some(phase => /^Ф\d/u.test(phase))) {
+    for (const phase of [...first.keys()]) if (!phase.startsWith("Ф")) first.delete(phase);
+  }
   return first;
 }
 
@@ -420,7 +426,7 @@ function openPhaseTexts(card: ParsedCard): { texts: PhaseText[]; openPhases: str
   const texts = [...headingIndexes].flatMap(([phase, index]) => phaseText(card, phase, index) ?? []);
   if (texts.length === 0) {
     // A card without phases (template cards often have none) still has its working notes.
-    const remaining = card.headings.findIndex(heading => /^Осталось(?![\p{L}\p{N}])/u.test(heading.text));
+    const remaining = card.headings.findIndex(heading => /^(?:Осталось(?![\p{L}\p{N}])|(?:[Rr]emaining|REMAINING)(?!\s*[\p{L}\p{N}]))/u.test(heading.text));
     if (remaining !== -1) texts.push({ phase: null, status: null, heading: card.headings[remaining].text, text: sectionText(card, remaining) });
   }
   return { texts, openPhases: [], unknown: true };
@@ -468,7 +474,11 @@ export interface WpCardPhaseText {
 /** Full text of one phase (section or phase-list entry), or null when the card does not have it. */
 export function cardPhase(markdown: string, phase: string): WpCardPhaseText | null {
   const card = parseCard(markdown);
-  const found = phaseText(card, phase, phaseHeadingIndexes(card).get(phase));
+  const headingIndexes = phaseHeadingIndexes(card);
+  // The caller may name the phase in the other language or by number: the card's own id wins.
+  const number = phase.replace(/^(?:Ф|Phase)/, "");
+  phase = [phase, `Ф${number}`, `Phase${number}`].find(id => card.phaseInfo.has(id) || headingIndexes.has(id)) ?? phase;
+  const found = phaseText(card, phase, headingIndexes.get(phase));
   if (!found) return null;
   const envelope = responseBytes({ phase, status: found.status, heading: found.heading, content: "", truncated: true });
   const content = prefixWithinBytes(found.text, RESPONSE_BUDGET_BYTES - envelope);
