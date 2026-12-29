@@ -800,6 +800,47 @@ describe("WP-560 Ф22: wp_list / wp_card read the live governance repository", (
     expect((missing.result as { error_code?: string }).error_code).toBe("not_found");
   });
 
+  it("wp_list reads an English registry and refuses an unknown table instead of answering zero", async () => {
+    live({ "docs/WP-REGISTRY.md": "| # | Priority | Title | Status |\n|---|---|---|---|\n| 34 | P2 | Letter | 🔄 |\n" });
+    expect(parse(await callTool("wp_list", {}, "private")).body).toMatchObject({ total_matching: 1, rows: [{ wp: 34, title: "Letter" }] });
+    live({ "docs/WP-REGISTRY.md": "| No | Work |\n|---|---|\n| 34 | Letter |\n" });
+    const refused = parse(await callTool("wp_list", {}, "private"));
+    expect(refused).toMatchObject({ isError: true, body: { error: "registry_schema_unrecognized", file: "docs/WP-REGISTRY.md" } });
+    expect(refused.body).not.toHaveProperty("total_matching");
+  });
+
+  it("wp_card finds the zero-padded card that create_wp writes", async () => {
+    live({ "inbox/WP-034/WP-034.md": CARD });
+    for (const wp of [34, "WP-034", "РП-34"]) {
+      expect(parse(await callTool("wp_card", { wp }, "private")).body).toMatchObject({ wp: 34, file: "inbox/WP-034/WP-034.md" });
+    }
+  });
+
+  it.each([
+    [["inbox/WP-034/WP-034.md", "inbox/WP-34/WP-34.md"]],
+    [["inbox/WP-034.md", "inbox/WP-34.md"]],
+  ])("wp_card names both cards when one work product has two: %j", async files => {
+    live(Object.fromEntries(files.map(file => [file, CARD])));
+    expect(parse(await callTool("wp_card", { wp: 34 }, "private"))).toMatchObject({
+      isError: true, body: { error: "wp_card_conflict", source: "DS-my-strategy", files },
+    });
+  });
+
+  it("wp_card reads a folder card although an older flat file has the other spelling", async () => {
+    live({ "inbox/WP-034/WP-034.md": CARD, "inbox/WP-34.md": CARD });
+    expect(parse(await callTool("wp_card", { wp: 34 }, "private")).body).toMatchObject({ file: "inbox/WP-034/WP-034.md" });
+  });
+
+  it("wp_card reports an outage when the other spelling of the card cannot be read", async () => {
+    vi.mocked(personalGetDocumentLive).mockImplementation(async (_env, _ctx, filename, source) => {
+      if (filename === "inbox/WP-34/WP-34.md") throw new ReadFailure("dependency_unavailable", "github_content", 503);
+      return filename === "inbox/WP-034/WP-034.md"
+        ? { filename, content: CARD, source: source ?? "", source_type: "ds", github_url: null, sha: "a".repeat(40) } : null;
+    });
+    const response = await callTool("wp_card", { wp: 34 }, "private");
+    expect((response.result as { error_code?: string }).error_code).toBe("upstream");
+  });
+
   it("an outage is reported as an upstream failure, never as a missing file", async () => {
     vi.mocked(personalGetDocumentLive).mockRejectedValue(new ReadFailure("dependency_unavailable", "github_content", 503));
     const response = await callTool("wp_list", {}, "private");

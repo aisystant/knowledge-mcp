@@ -6,12 +6,14 @@
  * returns stale index snapshots of WP cards. These tools read the live file from GitHub and
  * return a compact, parsed view that fits the budget in one call.
  *
- * Format contract: the IWE template governance repository — registry tables with the columns
- * "#", "Название", "Ст" (the same columns create_wp writes), WP cards with a YAML `phases:` map and
- * "### ФN …" phase headings. Parsing is pure (no I/O); the dispatcher resolves the source and reads.
+ * Format contract: the IWE template governance repository — registry tables with a number, a title
+ * and a status column, named as the Russian or the English edition names them (REGISTRY_COLUMNS),
+ * WP cards with a YAML `phases:` map and "### ФN …" phase headings. Parsing is pure (no I/O); the
+ * dispatcher resolves the source and reads.
  */
 import { parseDocument } from "yaml";
 import { PRIVATE_READ_RESPONSE_BUDGET_BYTES } from "../personal-response-bounds.js";
+import { wpFolderNames } from "./wp-path.js";
 
 export const REGISTRY_PATH = "docs/WP-REGISTRY.md";
 
@@ -26,6 +28,8 @@ const STATUS_BY_EMOJI: ReadonlyArray<[string, string]> = [
   ["↗", "merged"],
   ["❌", "cancelled"],
 ];
+
+const KNOWN_STATUSES: ReadonlySet<string> = new Set(STATUS_BY_EMOJI.map(([, status]) => status));
 
 export const ACTIVE_STATUSES: ReadonlySet<string> = new Set(["in_progress", "pending", "blocked"]);
 export const WP_LIST_STATUS_FILTERS = ["active", "all", "in_progress", "pending", "blocked", "testing", "done"] as const;
@@ -92,50 +96,71 @@ export interface RegistryRow {
 
 function statusFromCell(cell: string): string {
   const found = STATUS_BY_EMOJI.find(([emoji]) => cell.includes(emoji));
-  return found ? found[1] : cleanCell(cell).toLowerCase() || "unknown";
+  return found ? found[1] : cleanCell(cell).toLowerCase().replace(/[ -]+/g, "_") || "unknown";
 }
 
 function splitRow(line: string): string[] {
   return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(cell => cell.trim());
 }
 
+/** Accepted names of each registry column, lower case: both template editions and their older headers. */
+const REGISTRY_COLUMNS = {
+  number: ["#"],
+  title: ["название", "name", "title"],
+  status: ["ст", "статус", "st", "status"],
+  priority: ["p", "приоритет", "priority"],
+  progress: ["прогресс", "progress"],
+} as const;
+type RegistryColumn = keyof typeof REGISTRY_COLUMNS;
+
+/** Position of each known column (-1 when absent), or null when this is not a registry table. */
+function registryColumns(header: string[]): Record<RegistryColumn, number> | null {
+  const names = header.map(name => cleanCell(name).toLowerCase());
+  const position = (column: RegistryColumn): number =>
+    names.findIndex(name => (REGISTRY_COLUMNS[column] as readonly string[]).includes(name));
+  const columns = {
+    number: position("number"), title: position("title"), status: position("status"),
+    priority: position("priority"), progress: position("progress"),
+  };
+  return columns.number === -1 || columns.title === -1 || columns.status === -1 ? null : columns;
+}
+
 /**
- * Rows of every registry table whose header has the columns "#", "Название" and "Ст".
- * Other tables (status legend, project summary) are skipped.
+ * Rows of every registry table (number, title and status columns); other tables (status legend,
+ * project summary) are skipped. Null when the file has no registry table at all: the caller must
+ * report that, because an empty list would read as "no work products".
  */
-export function parseRegistry(markdown: string): RegistryRow[] {
+export function parseRegistry(markdown: string): RegistryRow[] | null {
   const lines = markdown.split(/\r?\n/);
   const rows: RegistryRow[] = [];
-  let columns: string[] | null = null;
+  let recognized = false;
+  let columns: Record<RegistryColumn, number> | null = null;
   lines.forEach((line, index) => {
     if (!line.trimStart().startsWith("|")) {
       columns = null;
       return;
     }
     if (/^\s*\|\s*:?-{3,}/.test(line)) {
-      const header = index > 0 ? splitRow(lines[index - 1]) : [];
-      columns = ["#", "Название", "Ст"].every(name => header.includes(name)) ? header : null;
+      columns = index > 0 ? registryColumns(splitRow(lines[index - 1])) : null;
+      recognized ||= columns !== null;
       return;
     }
     if (!columns) return;
-    const header = columns;
+    const positions = columns;
     const cells = splitRow(line);
-    const cell = (name: string): string => {
-      const position = header.indexOf(name);
-      return position === -1 ? "" : cells[position] ?? "";
-    };
-    const wp = Number.parseInt(cleanCell(cell("#")).replace(/^WP-/i, ""), 10);
+    const cell = (column: RegistryColumn): string => cells[positions[column]] ?? "";
+    const wp = Number.parseInt(cleanCell(cell("number")).replace(/^WP-/i, ""), 10);
     if (!Number.isInteger(wp)) return;
-    const progress = cleanCell(cell("Прогресс"));
+    const progress = cleanCell(cell("progress"));
     rows.push({
       wp,
-      status: statusFromCell(cell("Ст")),
-      priority: cleanCell(cell("P")) || null,
-      title: cap(cleanCell(cell("Название")), TITLE_CAP),
+      status: statusFromCell(cell("status")),
+      priority: cleanCell(cell("priority")) || null,
+      title: cap(cleanCell(cell("title")), TITLE_CAP),
       progress: progress && progress !== "—" ? cap(progress, PROGRESS_CAP) : null,
     });
   });
-  return rows;
+  return recognized ? rows : null;
 }
 
 export interface WpListOptions {
@@ -152,6 +177,8 @@ export interface WpListResult {
   /** true when the progress column was dropped so that every matching row fits. */
   progress_omitted: boolean;
   truncated: boolean;
+  /** Rows of the whole registry whose status no filter but "all" can match; present only when there are any. */
+  unrecognized_status_rows?: number;
   rows: RegistryRow[];
 }
 
@@ -181,6 +208,7 @@ export function selectRegistryRows(rows: RegistryRow[], options: WpListOptions =
   const wanted = matching.slice(0, limit);
   const budget = RESPONSE_BUDGET_BYTES - 300;
   let kept = rowsWithinBudget(wanted, budget);
+  const unrecognized = rows.filter(row => !KNOWN_STATUSES.has(row.status)).length;
   let progressOmitted = false;
   if (kept.length < wanted.length) {
     kept = rowsWithinBudget(wanted.map(({ progress: _progress, ...row }) => row), budget);
@@ -193,6 +221,7 @@ export function selectRegistryRows(rows: RegistryRow[], options: WpListOptions =
     returned: kept.length,
     progress_omitted: progressOmitted,
     truncated: kept.length < matching.length,
+    ...(unrecognized > 0 ? { unrecognized_status_rows: unrecognized } : {}),
     rows: kept,
   };
 }
@@ -216,7 +245,8 @@ export function normalizePhase(value: unknown): string | null {
 
 /** Card locations in a governance repository: folder form first (WP-434), then legacy flat file. */
 export function wpCardPaths(wp: number): string[] {
-  return [`inbox/WP-${wp}/WP-${wp}.md`, `inbox/WP-${wp}.md`];
+  const names = wpFolderNames(wp);
+  return [...names.map(name => `inbox/${name}/${name}.md`), ...names.map(name => `inbox/${name}.md`)];
 }
 
 const CARD_FIELDS = ["wp", "title", "status", "priority", "budget", "created", "updated", "last_session", "progress", "next", "state_transition", "hypothesis"] as const;
