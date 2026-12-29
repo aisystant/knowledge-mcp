@@ -442,7 +442,7 @@ async function handleWorkProductRead(
   if (wp === null) return toolError(id, "Error: wp must be a WP number like 560, WP-560 or РП-560", "validation");
   const phase = args.phase === undefined || args.phase === "" ? null : normalizePhase(args.phase);
   if (args.phase !== undefined && args.phase !== "" && phase === null) {
-    return toolError(id, "Error: phase must look like Ф22 or 22", "validation");
+    return toolError(id, "Error: phase must look like Ф22, Phase 1 or 22", "validation");
   }
   const found = await findLiveFile(env, ctx, wpCardPaths(wp), source);
   if (!found || "ambiguous" in found) return unresolved(found, `Карточка РП-${wp}`);
@@ -3731,12 +3731,12 @@ export const PRIVATE_TOOLS = [
   },
   {
     name: "wp_card",
-    description: "«Что с РП-N»: one WP card read live; open phases only. No phase: key fields + overview of every open phase. phase=«Ф22»: that phase in full. Card file inbox/WP-N/WP-N.md (or zero-padded, WP-034) of the governance repository.",
+    description: "«Что с РП-N»: one WP card read live; open phases only. No phase: key fields + overview of every open phase. phase=«Ф22» or «Phase 1»: that phase in full. Card file inbox/WP-N/WP-N.md (or zero-padded, WP-034) of the governance repository.",
     inputSchema: {
       type: "object",
       properties: {
         wp: { type: ["string", "integer"], description: "WP number: 560, «WP-560» or «РП-560»." },
-        phase: { type: "string", description: "Optional phase, e.g. «Ф22»: return that section in full." },
+        phase: { type: "string", description: "Optional phase, e.g. «Ф22» or «Phase 1»: return that section in full." },
         source: { type: "string", description: "Governance repository (source name). Omit to find the connected source that has this card." },
       },
       required: ["wp"],

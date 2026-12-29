@@ -323,10 +323,94 @@ describe("cardPhase", () => {
   });
 });
 
+const ENGLISH_CARD = `---
+wp: 34
+title: "Client onboarding guide"
+status: in_progress
+phases:
+  Phase1: done
+  Phase 2: in_progress
+---
+
+# WP-34
+
+## Implementation Phases
+
+### Phase1 — Collect sources (2h)
+old text
+
+### Phase 2 — Draft (3h)
+- [ ] write
+
+## Remaining
+- [ ] publish
+`;
+
+describe("English cards", () => {
+  it("shows open phases, whether the heading is written Phase2 or Phase 2", () => {
+    const card = summarizeCard(ENGLISH_CARD);
+    expect(card.phases).toEqual({ Phase1: "done", Phase2: "in_progress" });
+    expect(card.open_phases).toEqual(["Phase2"]);
+    expect(card.sections).toEqual([{
+      phase: "Phase2", status: "in_progress", heading: "Phase 2 — Draft (3h)", excerpt: "### Phase 2 — Draft (3h)\n- [ ] write", chars: 36,
+    }]);
+  });
+
+  it("reads phase headings of a card without a phase map", () => {
+    const card = summarizeCard("---\nwp: 34\n---\n### Phases overview\nnot a phase\n### Phase1 — [Phase name] (~?h)\n- [ ] step\n\n## Remaining\n- [ ] x\n");
+    expect(card.phases_unknown).toBe(true);
+    expect(card.sections.map(section => section.phase)).toEqual(["Phase1"]);
+  });
+
+  it("reads a phase list, with and without a heading for the phase", () => {
+    const card = summarizeCard("---\nphases:\n- id: Phase 1\n  status: pending\n  title: Draft\n  note: outline\n- id: Phase 2\n  status: pending\n---\n### PHASE 2 — Send\ntext\n");
+    expect(card.sections.map(section => [section.phase, section.heading])).toEqual([["Phase1", "Phase1 — Draft"], ["Phase2", "PHASE 2 — Send"]]);
+  });
+
+  it("keeps English phases when another key starts with F", () => {
+    const card = "---\nphases:\n  Phase1: done\n  Phase2: in_progress\n  Final: pending\n---\n### Phase 2 — Draft\ntext\n";
+    expect(summarizeCard(card).open_phases).toEqual(["Phase2", "Final"]);
+    expect(cardPhase(card, "Phase2")?.content).toBe("### Phase 2 — Draft\ntext");
+  });
+
+  it("falls back to the Remaining section, not to a heading that only starts with the word", () => {
+    const card = summarizeCard("---\nwp: 34\n---\n## Remaining risks\nnone\n\n## Remaining\n- [ ] x\n");
+    expect(card.sections.map(section => [section.heading, section.excerpt])).toEqual([["Remaining", "## Remaining\n- [ ] x"]]);
+  });
+
+  it.each(["remaining", "REMAINING:"])("reads the notes section written as %s", heading => {
+    expect(summarizeCard(`---\nwp: 34\n---\n## ${heading}\n- [ ] x\n`).sections[0]?.heading).toBe(heading);
+  });
+
+  it("is not taken for a Russian card because of a key without a number", () => {
+    const card = summarizeCard("---\nphases:\n  Phase1: pending\n  Финал: pending\n---\n### phase 1 — Draft\ntext\n");
+    expect(card.sections.map(section => section.phase)).toEqual(["Phase1"]);
+  });
+
+  it("finds a phase by its number, in either language", () => {
+    const wanted = ["Phase 1", "1", "Ф1"].map(value => cardPhase(ENGLISH_CARD, normalizePhase(value)!));
+    expect(wanted.map(phase => [phase?.phase, phase?.status, phase?.content])).toEqual(
+      Array(3).fill(["Phase1", "done", "### Phase1 — Collect sources (2h)\nold text"]));
+    expect(cardPhase(CARD, "Phase2")?.phase).toBe("Ф2");
+    expect(cardPhase(ENGLISH_CARD, "Phase9")).toBeNull();
+  });
+
+  it("does not take a Phase heading for a phase in a card that numbers phases with Ф", () => {
+    const card = summarizeCard("---\nwp: 7\n---\n### Phase 1 of the vendor plan\nother\n### Ф1 — своя фаза\nтекст\n");
+    expect(card.sections.map(section => section.heading)).toEqual(["Ф1 — своя фаза"]);
+    expect(cardPhase("---\nphases:\n  Ф1: done\n---\n### Phase 9 of the vendor plan\nother\n", "Ф9")).toBeNull();
+  });
+});
+
 describe("normalizePhase", () => {
   it("accepts Ф/F prefixes and bare numbers, rejects garbage", () => {
     expect(["Ф22", "ф22", "22", 22, "F22", "Ф3А"].map(normalizePhase)).toEqual(["Ф22", "Ф22", "Ф22", "Ф22", "Ф22", "Ф3а"]);
     expect(["", "Ф", "фаза 2", null].map(normalizePhase)).toEqual([null, null, null, null]);
+  });
+
+  it("accepts the English form", () => {
+    expect(["Phase1", "Phase 1", "phase-1", "PHASE 3A"].map(normalizePhase)).toEqual(["Phase1", "Phase1", "Phase1", "Phase3a"]);
+    expect(["Phase", "Phase one"].map(normalizePhase)).toEqual([null, null]);
   });
 });
 
