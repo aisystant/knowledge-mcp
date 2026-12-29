@@ -24,25 +24,61 @@ const REGISTRY = `# WP-REGISTRY
 | **P1** | Проект | 7 | 5 |
 `;
 
+/** The rows of a registry that must be recognized. */
+function registryRows(markdown: string) {
+  const rows = parseRegistry(markdown);
+  if (!rows) throw new Error("registry not recognized");
+  return rows;
+}
+
 describe("parseRegistry", () => {
   it("reads only tables with the #/Название/Ст header and maps status emoji to words", () => {
-    const rows = parseRegistry(REGISTRY);
+    const rows = registryRows(REGISTRY);
     expect(rows.map(row => [row.wp, row.status])).toEqual([
       [622, "in_progress"], [621, "pending"], [620, "done"], [619, "blocked"], [618, "merged"],
     ]);
   });
 
   it("strips bold/strikethrough markup and treats a dash progress as empty", () => {
-    const [visionary, tools, translator] = parseRegistry(REGISTRY);
+    const [visionary, tools, translator] = registryRows(REGISTRY);
     expect(visionary).toEqual({ wp: 622, status: "in_progress", priority: "P2", title: "Визионер", progress: "Ф1 ✅ · Ф2 в работе" });
     expect(tools.progress).toBeNull();
     expect(translator.title).toBe("Переводчик");
+  });
+
+  it.each([
+    ["Russian template", "| # | P | Название | Ст | Репо | Бюджет | Прогресс |"],
+    ["older Russian", "| # | Приоритет | Название | Статус | Репо | Бюджет | Прогресс |"],
+    ["English create-wp.sh", "| # | P | Title | St | Repo | Budget | Progress |"],
+    ["English build-active-wp.py", "| # | P | Name | Status | Repo | Budget | Progress |"],
+    ["English full names", "| # | Priority | Title | Status | Repositories | Budget | Progress |"],
+  ])("reads the %s header", (_edition, header) => {
+    const table = `${header}\n|---|---|---|---|---|---|---|\n| 34 | P2 | **Letter** | 🔄 | r | 2h | started |\n`;
+    expect(parseRegistry(table)).toEqual([{ wp: 34, status: "in_progress", priority: "P2", title: "Letter", progress: "started" }]);
+  });
+
+  it("finds columns by name when they are reordered and mixed with custom ones", () => {
+    const table = "| Status | Owner | # | Title |\n|---|---|---|---|\n| ✅ | me | WP-034 | Letter |\n";
+    expect(parseRegistry(table)).toEqual([{ wp: 34, status: "done", priority: null, title: "Letter", progress: null }]);
+  });
+
+  it("reads a status written in words and counts the ones it does not know", () => {
+    const rows = registryRows("| # | Title | Status |\n|---|---|---|\n| 1 | A | In progress |\n| 2 | B | on hold |\n| 3 | C | ✅ |\n");
+    expect(rows.map(row => row.status)).toEqual(["in_progress", "on_hold", "done"]);
+    expect(selectRegistryRows(rows)).toMatchObject({ total_matching: 1, unrecognized_status_rows: 1 });
+    expect(selectRegistryRows(rows.filter(row => row.wp !== 2))).not.toHaveProperty("unrecognized_status_rows");
+  });
+
+  it("tells a registry without rows from a file without a registry table", () => {
+    expect(parseRegistry("| # | Title | St |\n|---|---|---|\n| — | — | — |\n")).toEqual([]);
+    expect(parseRegistry("| No | Work | State |\n|---|---|---|\n| 5 | Letter | 🔄 |\n")).toBeNull();
+    expect(parseRegistry("# WP-REGISTRY\n")).toBeNull();
   });
 });
 
 describe("selectRegistryRows", () => {
   it("defaults to active rows (in_progress, pending, blocked) in registry order", () => {
-    const result = selectRegistryRows(parseRegistry(REGISTRY));
+    const result = selectRegistryRows(registryRows(REGISTRY));
     expect(result.rows.map(row => row.wp)).toEqual([622, 621, 619]);
     expect(result).toMatchObject({ status_filter: "active", total_matching: 3, returned: 3, truncated: false, progress_omitted: false });
   });
@@ -57,7 +93,7 @@ describe("selectRegistryRows", () => {
   });
 
   it("filters by priority including multi-project cells, and by an exact status", () => {
-    const rows = parseRegistry(REGISTRY);
+    const rows = registryRows(REGISTRY);
     expect(selectRegistryRows(rows, { priority: "p1" }).rows.map(row => row.wp)).toEqual([621, 619]);
     expect(selectRegistryRows(rows, { status: "done" }).rows.map(row => row.wp)).toEqual([620]);
     expect(selectRegistryRows(rows, { status: "all", limit: 2 }).rows.map(row => row.wp)).toEqual([622, 621]);
@@ -83,7 +119,11 @@ describe("normalizeWpNumber / wpCardPaths", () => {
   });
 
   it("tries the folder card first, then the legacy flat file", () => {
-    expect(wpCardPaths(7)).toEqual(["inbox/WP-7/WP-7.md", "inbox/WP-7.md"]);
+    expect(wpCardPaths(7)).toEqual(["inbox/WP-007/WP-007.md", "inbox/WP-7/WP-7.md", "inbox/WP-007.md", "inbox/WP-7.md"]);
+    expect(wpCardPaths(34)).toEqual(["inbox/WP-034/WP-034.md", "inbox/WP-34/WP-34.md", "inbox/WP-034.md", "inbox/WP-34.md"]);
+    expect([100, 1000].map(wpCardPaths)).toEqual([
+      ["inbox/WP-100/WP-100.md", "inbox/WP-100.md"], ["inbox/WP-1000/WP-1000.md", "inbox/WP-1000.md"],
+    ]);
   });
 });
 

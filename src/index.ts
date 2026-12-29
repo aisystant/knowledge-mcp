@@ -291,6 +291,19 @@ async function findLiveFile(env: Env, ctx: UserContext, paths: string[], source?
 }
 
 /**
+ * Files of the found card's layout (folder or flat) that exist under either spelling of the number:
+ * WP-034 and WP-34 are one work product, and the path does not tell which of two cards is current.
+ * Paths before the found one were already read as missing.
+ */
+async function cardSpellings(env: Env, ctx: UserContext, wp: number, found: LiveFile): Promise<string[]> {
+  const depth = found.path.split("/").length;
+  const paths = wpCardPaths(wp);
+  const others = paths.slice(paths.indexOf(found.path) + 1).filter(path => path.split("/").length === depth);
+  const existing = await Promise.all(others.map(path => personalGetDocumentLive(env, ctx, path, found.source)));
+  return [found.path, ...others.filter((_, index) => existing[index] !== null)];
+}
+
+/**
  * The source whose docs/ holds the WP registry — the same marker select_governance_repository
  * checks. Listing docs/ is cheap; reading the 160 KB registry only to find the repository is not.
  */
@@ -409,7 +422,14 @@ async function handleWorkProductRead(
     }
     const found = await findLiveFile(env, ctx, [REGISTRY_PATH], source);
     if (!found || "ambiguous" in found) return unresolved(found, `Реестр РП (${REGISTRY_PATH})`);
-    const result = selectRegistryRows(parseRegistry(found.content), {
+    const registry = parseRegistry(found.content);
+    if (!registry) {
+      // "validation", here and for wp_card_conflict: the files need a person's edit; a retry or a new sign-in will not help.
+      log("schema_unrecognized");
+      return toolError(id, { error: "registry_schema_unrecognized", message: `Файл ${found.path} есть, но таблица РП в нём не распознана: нужны колонки «#», «Название» (Name, Title) и «Ст» (Статус, St, Status). Это не значит, что РП нет.`, source: found.source, file: found.path,
+        next_action: `personal_get_document(source="${found.source}", filename="${found.path}", include_sha:true)` }, "validation");
+    }
+    const result = selectRegistryRows(registry, {
       status,
       priority: typeof args.priority === "string" ? args.priority : undefined,
       limit: typeof args.limit === "number" ? args.limit : undefined,
@@ -426,6 +446,12 @@ async function handleWorkProductRead(
   }
   const found = await findLiveFile(env, ctx, wpCardPaths(wp), source);
   if (!found || "ambiguous" in found) return unresolved(found, `Карточка РП-${wp}`);
+  const cards = await cardSpellings(env, ctx, wp, found);
+  if (cards.length > 1) {
+    log("card_conflict", { wp });
+    return toolError(id, { error: "wp_card_conflict", message: `У РП-${wp} две карточки: ${cards.join(" и ")}. Какая действует, решает человек; лишнюю нужно убрать.`, source: found.source, files: cards,
+      next_action: cards.map(file => `personal_get_document(source="${found.source}", filename="${file}")`).join("; ") }, "validation");
+  }
   if (phase) {
     const section = cardPhase(found.content, phase);
     if (!section) {
@@ -3691,7 +3717,7 @@ export const PRIVATE_TOOLS = [
     // WP-560 Ф22: the registry is ~160 KB, over the 32 KB response budget, and search serves
     // stale snapshots of it — this reads the live file and returns parsed rows.
     name: "wp_list",
-    description: "«Мои РП»: active work products from the live WP registry (docs/WP-REGISTRY.md), no search needed. Rows {wp, status, priority, title, progress}, newest first; default in_progress+pending+blocked. Then wp_card for one WP.",
+    description: "«Мои РП»: active work products from the live WP registry (docs/WP-REGISTRY.md), no search needed. Rows {wp, status, priority, title, progress}, newest first; default in_progress+pending+blocked. unrecognized_status_rows: rows with another status, shown by status=all. Then wp_card for one WP.",
     inputSchema: {
       type: "object",
       properties: {
@@ -3705,7 +3731,7 @@ export const PRIVATE_TOOLS = [
   },
   {
     name: "wp_card",
-    description: "«Что с РП-N»: one WP card read live; open phases only. No phase: key fields + overview of every open phase. phase=«Ф22»: that phase in full. Card file inbox/WP-N/WP-N.md of the governance repository.",
+    description: "«Что с РП-N»: one WP card read live; open phases only. No phase: key fields + overview of every open phase. phase=«Ф22»: that phase in full. Card file inbox/WP-N/WP-N.md (or zero-padded, WP-034) of the governance repository.",
     inputSchema: {
       type: "object",
       properties: {
