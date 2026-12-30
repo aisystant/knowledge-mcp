@@ -1,0 +1,28 @@
+name: Document formats
+
+# A new column name in the template must reach this copy. The daily run finds a copy that fell
+# behind, without failing pull requests that do not touch the formats.
+on:
+  pull_request:
+    paths:
+      - '**/document-formats*'
+      - src/layers/work-products*
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  same-as-template:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: bash scripts/document-formats.sh check
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - run: npm ci --legacy-peer-deps
+      - run: npm run test -- src/layers/document-formats.test.ts src/layers/work-products.test.ts

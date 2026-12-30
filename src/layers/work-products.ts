@@ -7,12 +7,13 @@
  * return a compact, parsed view that fits the budget in one call.
  *
  * Format contract: the IWE template governance repository — registry tables with a number, a title
- * and a status column, named as the Russian or the English edition names them (REGISTRY_COLUMNS),
+ * and a status column, named as the Russian or the English edition names them (document-formats.json),
  * WP cards with a YAML `phases:` map and "### ФN …" phase headings. Parsing is pure (no I/O); the
  * dispatcher resolves the source and reads.
  */
 import { parseDocument } from "yaml";
 import { PRIVATE_READ_RESPONSE_BUDGET_BYTES } from "../personal-response-bounds.js";
+import { documentFormat } from "./document-formats.js";
 import { wpFolderNames } from "./wp-path.js";
 
 export const REGISTRY_PATH = "docs/WP-REGISTRY.md";
@@ -103,26 +104,13 @@ function splitRow(line: string): string[] {
   return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(cell => cell.trim());
 }
 
-/** Accepted names of each registry column, lower case: both template editions and their older headers. */
-const REGISTRY_COLUMNS = {
-  number: ["#"],
-  title: ["название", "name", "title"],
-  status: ["ст", "статус", "st", "status"],
-  priority: ["p", "приоритет", "priority"],
-  progress: ["прогресс", "progress"],
-} as const;
-type RegistryColumn = keyof typeof REGISTRY_COLUMNS;
+const REGISTRY_REQUIRED = ["number", "title", "status"] as const;
+type RegistryColumn = (typeof REGISTRY_REQUIRED)[number] | "priority" | "progress";
 
-/** Position of each known column (-1 when absent), or null when this is not a registry table. */
-function registryColumns(header: string[]): Record<RegistryColumn, number> | null {
-  const names = header.map(name => cleanCell(name).toLowerCase());
-  const position = (column: RegistryColumn): number =>
-    names.findIndex(name => (REGISTRY_COLUMNS[column] as readonly string[]).includes(name));
-  const columns = {
-    number: position("number"), title: position("title"), status: position("status"),
-    priority: position("priority"), progress: position("progress"),
-  };
-  return columns.number === -1 || columns.title === -1 || columns.status === -1 ? null : columns;
+/** Position of each known column, or null when this is not a registry table. */
+function registryColumns(header: string[]): Map<string, number> | null {
+  const positions = documentFormat("registry").positions(header);
+  return REGISTRY_REQUIRED.every(column => positions.has(column)) ? positions : null;
 }
 
 /**
@@ -134,7 +122,7 @@ export function parseRegistry(markdown: string): RegistryRow[] | null {
   const lines = markdown.split(/\r?\n/);
   const rows: RegistryRow[] = [];
   let recognized = false;
-  let columns: Record<RegistryColumn, number> | null = null;
+  let columns: Map<string, number> | null = null;
   lines.forEach((line, index) => {
     if (!line.trimStart().startsWith("|")) {
       columns = null;
@@ -148,7 +136,7 @@ export function parseRegistry(markdown: string): RegistryRow[] | null {
     if (!columns) return;
     const positions = columns;
     const cells = splitRow(line);
-    const cell = (column: RegistryColumn): string => cells[positions[column]] ?? "";
+    const cell = (column: RegistryColumn): string => cells[positions.get(column) ?? -1] ?? "";
     const wp = Number.parseInt(cleanCell(cell("number")).replace(/^WP-/i, ""), 10);
     if (!Number.isInteger(wp)) return;
     const progress = cleanCell(cell("progress"));
