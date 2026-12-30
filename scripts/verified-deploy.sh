@@ -14,6 +14,7 @@ previous_version_id=""
 deployed_version_id=""
 git_sha=""
 deploy_log=""
+secrets_file=""
 rollback_required="false"
 previous_versions_json=""
 deploy_attempted="false"
@@ -149,6 +150,7 @@ on_exit() {
     rollback_previous_version
   fi
   [ -z "$deploy_log" ] || rm -f "$deploy_log"
+  [ -z "$secrets_file" ] || rm -f "$secrets_file"
   exit "$exit_code"
 }
 
@@ -201,6 +203,13 @@ if [ ! -f "$wrangler_config" ]; then
 fi
 
 deploy_log=$(mktemp "${TMPDIR:-/tmp}/${worker}-deploy.XXXXXX")
+# Secrets are additive: a secret left out here keeps its value on the worker.
+secrets_args=()
+if [ -n "${EMBEDDINGS_RELAY_SECRET:-}" ]; then
+  secrets_file=$(mktemp "${TMPDIR:-/tmp}/${worker}-secrets.XXXXXX.json")
+  jq -n '{EMBEDDINGS_RELAY_SECRET: env.EMBEDDINGS_RELAY_SECRET}' > "$secrets_file"
+  secrets_args=(--secrets-file "$secrets_file")
+fi
 echo "[verified-deploy] deploying $worker (config $wrangler_config) from git $git_sha (previous version $previous_version_id)"
 deploy_succeeded="true"
 deploy_attempted="true"
@@ -208,6 +217,7 @@ if ! NO_COLOR=1 npx wrangler deploy \
   --config "$wrangler_config" \
   --name "$worker" \
   --strict \
+  ${secrets_args[@]+"${secrets_args[@]}"} \
   --tag "$git_sha" \
   --message "git:$git_sha" 2>&1 | tee "$deploy_log"; then
   deploy_succeeded="false"

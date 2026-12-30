@@ -1,3 +1,4 @@
+import { EMBEDDINGS_ENDPOINT, fetchEmbeddings, type EmbeddingsRelayEnv } from "./embeddings-relay.js";
 import { ReadFailure, isGitHubAccessRefusal, withReadDeadline, readJson, createReadTrace, type ReadTrace } from "./read-failure.js";
 import { ClosedToPlatformError } from "./layers/platform-closed.js";
 import { licenseFieldsOf, licenseFooter, type LicenseFields } from "./source-licenses.js";
@@ -133,7 +134,7 @@ import { buildIngressEvent, PARSE_FAILED } from "./ingress-observation.js";
 
 // --- Types ---
 
-export interface Env extends ObservationEnv, VectorScanEnv {
+export interface Env extends ObservationEnv, VectorScanEnv, EmbeddingsRelayEnv {
   /** Cloudflare runtime version id/tag; exposed on /health for deploy provenance checks. */
   CF_VERSION_METADATA?: WorkerVersionMetadata;
   /** Neon `knowledge` БД connection string (knowledge_chunk + concept_graph). Required. */
@@ -682,8 +683,6 @@ export function resolveGithubUrl(source: string, filename: string): string | nul
 
 // --- Helpers ---
 
-const EMBEDDING_ENDPOINT = "https://openrouter.ai/api/v1/embeddings";
-
 // WP-7 F183: from a provider error body only a machine code reaches the log
 // (word chars, dots, hyphens). The free-text message is never logged, even
 // truncated: a provider can fill it with reflected data (cold review, Codex).
@@ -732,11 +731,11 @@ class EmbeddingHttpError extends Error {
   }
 }
 
-async function fetchEmbeddingOnce(apiKey: string, text: string, attempt: number): Promise<number[]> {
+async function fetchEmbeddingOnce(apiKey: string, text: string, attempt: number, relaySecret?: string): Promise<number[]> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), EMBEDDING_TIMEOUT_MS);
   try {
-    const response = await fetch(EMBEDDING_ENDPOINT, {
+    const response = await fetchEmbeddings({
       method: "POST",
       headers: {
         Authorization: `Bearer ${apiKey}`,
@@ -748,7 +747,7 @@ async function fetchEmbeddingOnce(apiKey: string, text: string, attempt: number)
         dimensions: 1024,
       }),
       signal: controller.signal,
-    });
+    }, relaySecret);
 
     if (!response.ok) {
       // Read the body defensively: the log and status/requestId must materialise
@@ -778,7 +777,7 @@ async function fetchEmbeddingOnce(apiKey: string, text: string, attempt: number)
         attempt,
         requestId,
         cfRay,
-        url: EMBEDDING_ENDPOINT,
+        url: EMBEDDINGS_ENDPOINT,
         errorCode,
         errorBodyLength: errText.length,
       }));
@@ -825,12 +824,12 @@ function classifyEmbeddingFailure(error: unknown): EmbeddingFailureReason {
 }
 
 // One retry: OpenRouter embeddings occasionally hangs past EMBEDDING_TIMEOUT_MS (issue #231).
-export async function getEmbedding(apiKey: string, text: string): Promise<number[]> {
+export async function getEmbedding(apiKey: string, text: string, relaySecret?: string): Promise<number[]> {
   try {
-    return await fetchEmbeddingOnce(apiKey, text, 1);
+    return await fetchEmbeddingOnce(apiKey, text, 1, relaySecret);
   } catch {
     try {
-      return await fetchEmbeddingOnce(apiKey, text, 2);
+      return await fetchEmbeddingOnce(apiKey, text, 2, relaySecret);
     } catch (error) {
       const status = error instanceof EmbeddingHttpError ? error.status : null;
       const requestId = error instanceof EmbeddingHttpError ? error.requestId : null;
@@ -1337,7 +1336,7 @@ async function vectorSearch(
   trace?: ReadTrace,
   allowedSources: string[] = PLATFORM_ALLOWED_SOURCES_PARAM
 ): Promise<SearchResult[]> {
-  const embed = () => getEmbedding(env.OPENROUTER_API_KEY, query);
+  const embed = () => getEmbedding(env.OPENROUTER_API_KEY, query, env.EMBEDDINGS_RELAY_SECRET);
   const embedding = await (trace ? trace.run("embedding", embed) : embed());
   const vec = `[${embedding.join(",")}]`;
   const src = source ?? null;
@@ -2295,7 +2294,7 @@ async function analyzeVerbalization(
 
   if (topic) {
     // Embed the topic to find relevant concepts
-    const topicEmbedding = await getEmbedding(env.OPENROUTER_API_KEY, topic);
+    const topicEmbedding = await getEmbedding(env.OPENROUTER_API_KEY, topic, env.EMBEDDINGS_RELAY_SECRET);
     const vecStr = `[${topicEmbedding.join(",")}]`;
     topicConcepts = await sql`
       SELECT id, code, name, definition, level, domain,
