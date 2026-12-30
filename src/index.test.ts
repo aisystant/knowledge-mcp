@@ -1088,12 +1088,10 @@ function makeResult(overrides: Partial<SearchResult> & { id: number; score: numb
   };
 }
 
-function mockFetchResponse(scores: { index: number; relevance_score: number }[]) {
+function mockFetchResponse(scores: Record<string, unknown>) {
   return {
     ok: true,
-    json: async () => ({
-      choices: [{ message: { content: JSON.stringify({ scores }) } }],
-    }),
+    json: async () => ({ choices: [{ message: { content: JSON.stringify({ scores }) } }] }),
   };
 }
 
@@ -1158,10 +1156,10 @@ describe("rerankWithLLM", () => {
       makeResult({ id: 2, score: 0.5 }), // low vector, high LLM
     ];
 
-    globalThis.fetch = vi.fn().mockResolvedValue(mockFetchResponse([
-      { index: 0, relevance_score: 0.2 }, // id=1: 0.9*0.3 + 0.2*0.7 = 0.41
-      { index: 1, relevance_score: 0.95 }, // id=2: 0.5*0.3 + 0.95*0.7 = 0.815
-    ]));
+    globalThis.fetch = vi.fn().mockResolvedValue(mockFetchResponse({
+      0: 0.2, // id=1: 0.9*0.3 + 0.2*0.7 = 0.41
+      1: 0.95, // id=2: 0.5*0.3 + 0.95*0.7 = 0.815
+    }));
 
     const out = await rerankWithLLM("fake-key", "test query", results, 5);
     expect(out[0].id).toBe(2); // LLM preferred doc-2
@@ -1178,11 +1176,11 @@ describe("rerankWithLLM", () => {
       makeResult({ id: 3, score: 0.7 }),
     ];
 
-    globalThis.fetch = vi.fn().mockResolvedValue(mockFetchResponse([
-      { index: 0, relevance_score: 0.9 },
-      { index: 1, relevance_score: 0.8 },
-      { index: 2, relevance_score: 0.7 },
-    ]));
+    globalThis.fetch = vi.fn().mockResolvedValue(mockFetchResponse({
+      0: 0.9,
+      1: 0.8,
+      2: 0.7,
+    }));
 
     const out = await rerankWithLLM("fake-key", "query", results, 2);
     expect(out).toHaveLength(2);
@@ -1214,42 +1212,59 @@ describe("rerankWithLLM", () => {
     expect(out[0].score).toBe(0.8); // unchanged
   });
 
-  it("handles missing LLM scores with default 0.5", async () => {
-    const results = [
-      makeResult({ id: 1, score: 0.9 }),
-      makeResult({ id: 2, score: 0.4 }),
-    ];
+  it("puts candidates the model left out last, in the fallback order", async () => {
+    const [longMap, relevant, semantic] = [
+      makeResult({ id: 1, score: 0.8 }), makeResult({ id: 2, score: 0.4 }), makeResult({ id: 3, score: 0.5 })];
+    globalThis.fetch = vi.fn().mockResolvedValue(mockFetchResponse({ 1: 0.6 }));
 
-    // Only score for index 0, index 1 gets default 0.5
-    globalThis.fetch = vi.fn().mockResolvedValue(mockFetchResponse([
-      { index: 0, relevance_score: 0.3 },
-    ]));
+    const out = await rerankWithLLM("fake-key", "query", [longMap, relevant, semantic], 5,
+      [semantic, relevant, longMap]);
 
-    const out = await rerankWithLLM("fake-key", "query", results, 5);
-    // id=1: 0.9*0.3 + 0.3*0.7 = 0.48
-    // id=2: 0.4*0.3 + 0.5*0.7 = 0.47 (default 0.5)
-    expect(out[0].id).toBe(1);
-    expect(out[1].id).toBe(2);
+    expect(out.map((r) => r.id)).toEqual([2, 3, 1]);
+    expect(out[0].score).toBeCloseTo(0.54, 5); // 0.4*0.3 + 0.6*0.7
+    // 0.5*0.3; the long map would get 0.8*0.3 and overtake it in the gateway, which sorts by score.
+    expect(out[1].score).toBeCloseTo(0.15, 5);
+    expect(out[2].score).toBeCloseTo(0.15, 5);
   });
 
-  it("handles array format response (not wrapped in {scores})", async () => {
-    const results = [
-      makeResult({ id: 1, score: 0.5 }),
-      makeResult({ id: 2, score: 0.5 }),
-    ];
+  it("uses the fallback order when the model finds nothing relevant", async () => {
+    const results = [makeResult({ id: 1, score: 0.8 }), makeResult({ id: 2, score: 0.5 })];
+    globalThis.fetch = vi.fn().mockResolvedValue(mockFetchResponse({}));
+    const out = await rerankWithLLM("fake-key", "query", results, 5, [results[1], results[0]]);
+    expect(out.map((r) => r.id)).toEqual([2, 1]);
+  });
 
-    globalThis.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: async () => ({
-        choices: [{ message: { content: JSON.stringify([
-          { index: 0, relevance_score: 0.3 },
-          { index: 1, relevance_score: 0.9 },
-        ]) } }],
-      }),
-    });
+  it("caps scores in the fallback order so that sorting by score keeps it", async () => {
+    const [longMap, semantic] = [makeResult({ id: 1, score: 0.8 }), makeResult({ id: 2, score: 0.5 })];
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    globalThis.fetch = vi.fn().mockResolvedValue({ ok: false, status: 500 });
+    const out = await rerankWithLLM("fake-key", "query", [longMap, semantic], 5, [semantic, longMap]);
+    expect(out.map((r) => [r.id, r.score])).toEqual([[2, 0.5], [1, 0.5]]);
+  });
 
-    const out = await rerankWithLLM("fake-key", "query", results, 5);
-    expect(out[0].id).toBe(2); // higher LLM score wins
+  it.each([[[0.1, 0.9]], [null], ["0.9"], [{ 0: "0.9" }], [{ 7: 0.9 }]])("falls back when scores are %j, which score no candidate", async (scores) => {
+    const results = [makeResult({ id: 1, score: 0.9 }), makeResult({ id: 2, score: 0.5 })];
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    globalThis.fetch = vi.fn().mockResolvedValue(mockFetchResponse(scores as never));
+    expect(await rerankWithLLM("fake-key", "query", results, 5)).toEqual(results);
+    expect(warn).toHaveBeenCalledWith(JSON.stringify({ event: "rerank_fallback", reason: "invalid_response" }));
+  });
+
+  it("asks the relay when the provider refuses the call", async () => {
+    const results = [makeResult({ id: 1, score: 0.5 }), makeResult({ id: 2, score: 0.5 })];
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({ ok: false, status: 403 })
+      .mockResolvedValueOnce({ ...mockFetchResponse({ 1: 0.9 }), status: 200 });
+    globalThis.fetch = fetchMock;
+
+    const out = await rerankWithLLM("provider-key", "query", results, 1, results, "relay-secret");
+
+    expect(out.map((r) => r.id)).toEqual([2]);
+    const [url, init] = fetchMock.mock.calls[1];
+    expect(url).toBe("https://iwe-llm-proxy-production.up.railway.app/v1/rerank");
+    expect(init.headers).toEqual({ "Content-Type": "application/json", Authorization: "Bearer relay-secret" });
+    expect(JSON.parse(init.body).messages.map((m: { role: string }) => m.role)).toEqual(["system", "user"]);
   });
 
   it("clamps LLM scores to 0-1 range", async () => {
@@ -1258,10 +1273,10 @@ describe("rerankWithLLM", () => {
       makeResult({ id: 2, score: 0.5 }),
     ];
 
-    globalThis.fetch = vi.fn().mockResolvedValue(mockFetchResponse([
-      { index: 0, relevance_score: 1.5 },  // should clamp to 1.0
-      { index: 1, relevance_score: -0.3 }, // should clamp to 0.0
-    ]));
+    globalThis.fetch = vi.fn().mockResolvedValue(mockFetchResponse({
+      0: 1.5,  // should clamp to 1.0
+      1: -0.3, // should clamp to 0.0
+    }));
 
     const out = await rerankWithLLM("fake-key", "query", results, 5);
     // id=1: 0.5*0.3 + 1.0*0.7 = 0.85
@@ -1300,7 +1315,7 @@ describe("platform search stage diagnostics", () => {
     vi.mocked(withUserContext).mockClear();
     globalThis.fetch = vi.fn()
       .mockResolvedValueOnce(mockEmbeddingResponse(Array(1024).fill(0.01)))
-      .mockResolvedValueOnce(mockFetchResponse([{ index: 0, relevance_score: 0.9 }, { index: 1, relevance_score: 0.8 }]));
+      .mockResolvedValueOnce(mockFetchResponse({ 0: 0.9, 1: 0.8 }));
     const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
 
     const result = await searchDocuments(env, query, "private-source", undefined, 2, "synthetic-private-user");
@@ -2239,7 +2254,7 @@ describe("searchDocuments empty-vector keyword fallback", () => {
     });
 
     it("leaves the order of a successful reranking to the scores", async () => {
-      const scores = [0, 1].map((index) => ({ index, relevance_score: 0.5 }));
+      const scores = { 0: 0.5, 1: 0.5 };
       expect(await search([row(1, "best.md", 0.45)], [row(4, "long-map.md", "0.8")], new Response(
         JSON.stringify({ choices: [{ message: { content: JSON.stringify({ scores }) } }] }),
       ))).toEqual(["docs-courses/long-map.md", "docs-courses/best.md"]);
