@@ -2206,6 +2206,49 @@ describe("searchDocuments empty-vector keyword fallback", () => {
     expect(logLine).not.toContain(env.OPENROUTER_API_KEY);
   });
 
+  describe("low-confidence semantic hits merged with keyword hits", () => {
+    const row = (id: number, filename: string, score: number | string, source = "docs-courses") =>
+      ({ id, filename, content: filename, source, source_type: "guides", score });
+    // numeric arrives as a string from the driver, so keyword scores are strings here
+    const search = async (vectorRows: unknown[], keywordRows: unknown[], reranker: unknown) => {
+      globalThis.fetch = vi.fn()
+        .mockResolvedValueOnce(mockEmbeddingResponse([0.1, 0.2, 0.3]))
+        .mockResolvedValue(reranker);
+      const rowBatches = [vectorRows, keywordRows, []];
+      let dbCall = 0;
+      mockWithUserContextImpl = (fn) => fn(makeMockSql(rowBatches[dbCall++] ?? []));
+      vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      return (await searchDocuments(env, "как вести учёт времени")).map((r) => `${r.source}/${r.filename}`);
+    };
+    const refused = { ok: false, status: 403, text: async () => "" };
+
+    it("keeps semantic hits above all-words matches when reranking is refused", async () => {
+      expect(await search(
+        [row(1, "best.md", 0.45), row(2, "both.md", 0.4)],
+        [row(3, "literal.md", "0.90"), row(4, "long-map.md", "0.8"), row(2, "both.md", "0.8")],
+        refused,
+      )).toEqual(["docs-courses/literal.md", "docs-courses/best.md", "docs-courses/both.md", "docs-courses/long-map.md"]);
+    });
+
+    it("does not promote a keyword hit that only shares a filename with a semantic hit", async () => {
+      expect(await search(
+        [row(1, "README.md", 0.45), row(2, "weaker.md", 0.4)],
+        [row(3, "README.md", "0.8", "FPF")],
+        refused,
+      )).toEqual(["docs-courses/README.md", "docs-courses/weaker.md", "FPF/README.md"]);
+    });
+
+    it("leaves the order of a successful reranking to the scores", async () => {
+      const scores = [0, 1].map((index) => ({ index, relevance_score: 0.5 }));
+      expect(await search([row(1, "best.md", 0.45)], [row(4, "long-map.md", "0.8")], new Response(
+        JSON.stringify({ choices: [{ message: { content: JSON.stringify({ scores }) } }] }),
+      ))).toEqual(["docs-courses/long-map.md", "docs-courses/best.md"]);
+      // The model must see the score order, not the fallback order: its input decides ties.
+      const body = JSON.parse(vi.mocked(globalThis.fetch).mock.calls[1][1]!.body as string);
+      expect(body.messages[1].content).toMatch(/\[0\] long-map\.md[\s\S]*\[1\] best\.md/);
+    });
+  });
+
   it("still returns [] when both vector and keyword find nothing, and says so in the log", async () => {
     const fetchMock = vi.fn().mockResolvedValue(mockEmbeddingResponse([0.1, 0.2, 0.3]));
     globalThis.fetch = fetchMock;

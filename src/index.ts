@@ -1424,13 +1424,14 @@ interface RerankScore {
 /**
  * LLM Reranking: sends query + candidate snippets to gpt-4o-mini for relevance scoring.
  * Returns reordered results with hybrid score (vector * 0.3 + llm * 0.7).
- * Fallback: returns original order on any error/timeout.
+ * Fallback: returns fallbackOrder (the original order by default) on any error/timeout.
  */
 export async function rerankWithLLM(
   apiKey: string,
   query: string,
   results: SearchResult[],
-  limit: number
+  limit: number,
+  fallbackOrder: SearchResult[] = results
 ): Promise<SearchResult[]> {
   if (results.length <= 1) return results.slice(0, limit);
 
@@ -1453,7 +1454,7 @@ ${candidates.map((c) => `[${c.index}] ${c.filename}\n${c.snippet}`).join("\n\n")
 
   const fallback = (reason: "timeout" | "request_failed" | "invalid_response"): SearchResult[] => {
     console.warn(JSON.stringify({ event: "rerank_fallback", reason }));
-    return results.slice(0, limit);
+    return fallbackOrder.slice(0, limit);
   };
 
   try {
@@ -1572,6 +1573,22 @@ export async function enrichWithParentContent(env: Env, results: SearchResult[],
   });
 }
 
+/**
+ * Order of a merged list when reranking fails. Keyword and semantic scores are not comparable:
+ * chunks that merely contain all the words get a flat 0.8, longest first, and would bury every
+ * semantic hit. Literal matches go first, then semantic hits, then the other keyword hits.
+ */
+function orderWithoutReranking(vectorResults: SearchResult[], keywordResults: SearchResult[]): SearchResult[] {
+  // numeric arrives as a string from the driver
+  const isLiteral = (hit: SearchResult) => Number(hit.score) > FULL_KEYWORD_MATCH_SCORE;
+  const ordered = new Map<string, SearchResult>();
+  for (const hit of [...keywordResults.filter(isLiteral), ...vectorResults, ...keywordResults]) {
+    const key = `${hit.source}||${hit.filename}`;
+    if (!ordered.has(key)) ordered.set(key, hit);
+  }
+  return [...ordered.values()];
+}
+
 export async function searchDocuments(
   env: Env,
   query: string,
@@ -1599,7 +1616,8 @@ export async function searchDocuments(
       if (results.length === 0) throw failure;
       return Object.assign(await enrich(results), { degradation: failure.code });
     };
-    const rerank = (results: SearchResult[]) => trace.run("rerank", () => rerankWithLLM(env.OPENROUTER_API_KEY, query, results, limit));
+    const rerank = (results: SearchResult[], fallbackOrder?: SearchResult[]) =>
+      trace.run("rerank", () => rerankWithLLM(env.OPENROUTER_API_KEY, query, results, limit, fallbackOrder));
 
     try {
       const queryType = detectQueryType(query);
@@ -1679,7 +1697,7 @@ export async function searchDocuments(
           }
           const merged = [...seen.values()].sort((a, b) => b.score - a.score);
           // Rerank merged results
-          const reranked = await rerank(merged);
+          const reranked = await rerank(merged, orderWithoutReranking(vectorResults, kwFallback));
           return await enrich(reranked);
         }
       }
