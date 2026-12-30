@@ -1,7 +1,7 @@
 /** The reader against the examples shared with the other programs that read these tables. */
 import { describe, expect, it } from "vitest";
 import examples from "../test-support/document-formats-examples.json";
-import { documentFormat, parseFormats, type FormatsDescription } from "./document-formats.js";
+import { FormatError, documentFormat, parseFormats, type FormatsDescription } from "./document-formats.js";
 
 type DocumentName = Parameters<typeof documentFormat>[0];
 
@@ -16,6 +16,6 @@ describe("document formats: shared examples", () => {
   });
 
   it.each(examples.refused)("refused: $name", example => {
-    expect(() => parseFormats(example.formats as FormatsDescription)).toThrow();
+    expect(() => parseFormats(example.formats as FormatsDescription)).toThrow(FormatError);
   });
 });

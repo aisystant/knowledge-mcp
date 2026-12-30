@@ -24,6 +24,9 @@ function cellKey(cell: string): string {
   return cell.replace(/[*_~`]/g, "").replace(/\s+/g, " ").trim().toLowerCase();
 }
 
+/** The description of the formats cannot be used. */
+export class FormatError extends Error {}
+
 /** Names of the columns of one document. */
 export class DocumentFormat {
   private readonly fields = new Map<string, string>();
@@ -33,13 +36,13 @@ export class DocumentFormat {
     for (const [field, names] of Object.entries(columns)) {
       for (const name of names) {
         const key = cellKey(name);
-        if (!key) throw new Error(`empty name of the column ${field}`);
-        if ((this.fields.get(key) ?? field) !== field) throw new Error(`the name "${name}" belongs to two columns`);
+        if (!key) throw new FormatError(`empty name of the column ${field}`);
+        if ((this.fields.get(key) ?? field) !== field) throw new FormatError(`the name "${name}" belongs to two columns`);
         this.fields.set(key, field);
       }
     }
     const unknown = withNote.filter(field => !Object.hasOwn(columns, field));
-    if (unknown.length > 0) throw new Error(`columns_with_note has columns that are not described: ${unknown.join(", ")}`);
+    if (unknown.length > 0) throw new FormatError(`columns_with_note has columns that are not described: ${unknown.join(", ")}`);
     this.noted = [...this.fields].filter(([, field]) => withNote.includes(field)).map(([key]) => key);
   }
 
@@ -65,7 +68,7 @@ export class DocumentFormat {
 
 export function parseFormats(formats: FormatsDescription): Map<string, DocumentFormat> {
   if (formats.format_version !== FORMAT_VERSION) {
-    throw new Error(`format_version ${formats.format_version}, expected ${FORMAT_VERSION}`);
+    throw new FormatError(`format_version ${formats.format_version}, expected ${FORMAT_VERSION}`);
   }
   return new Map(Object.entries(formats.documents).map(([name, document]) => [name, new DocumentFormat(document)]));
 }
