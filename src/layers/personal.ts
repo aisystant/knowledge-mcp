@@ -1,3 +1,4 @@
+import { fetchEmbeddings, type EmbeddingsRelayEnv } from "../embeddings-relay.js";
 import { ReadFailure, createReadTrace, embeddingsTraceHeaders, fetchReadResponse, isGitHubAccessRefusal, readEmbeddingsFailure, readHttpFailure, readJson, withReadDeadline, type GitHubAccessRefusalCode, type ReadTrace } from "../read-failure.js";
 import { assertOpenToPlatform, isClosedToPlatform } from "./platform-closed.js";
 import { normalizeSearchResultLimit } from "../search-limits.js";
@@ -39,7 +40,7 @@ export {
   resolveSourcePath,
 } from "../repository-path.js";
 
-export interface PersonalEnv {
+export interface PersonalEnv extends EmbeddingsRelayEnv {
   // Optional at the Env-interface level (only bound when MCP_MODE=private) — required at
   // call time; personalDb() throws a clear error rather than passing undefined to neon().
   DATABASE_URL?: string;
@@ -1784,7 +1785,7 @@ function personalGithubUrl(ctx: UserContext, source: string, filename: string): 
 }
 
 // Exported for reuse by ./reindex.ts (WP-410 Деплой-2 группа Б) — same embedding call.
-export async function personalGetEmbedding(apiKey: string, text: string, deadlineAt: number = Date.now() + 8_000, traceId?: string): Promise<number[]> {
+export async function personalGetEmbedding(apiKey: string, text: string, deadlineAt: number = Date.now() + 8_000, traceId?: string, relaySecret?: string): Promise<number[]> {
   const embeddingDeadlineAt = Math.min(deadlineAt, Date.now() + 8_000);
   const timeoutMs = remainingSearchBudget(embeddingDeadlineAt, "embeddings");
   return withReadDeadline("embeddings", async signal => {
@@ -1793,11 +1794,11 @@ export async function personalGetEmbedding(apiKey: string, text: string, deadlin
       signal.throwIfAborted();
       let response: Response;
       try {
-        response = await fetch("https://openrouter.ai/api/v1/embeddings", {
+        response = await fetchEmbeddings({
           method: "POST", signal,
           headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json", ...embeddingsTraceHeaders(traceId) },
           body: JSON.stringify({ input: [text], model: EMBEDDING_MODEL, dimensions: 1024 }),
-        });
+        }, relaySecret);
       } catch {
         throw new ReadFailure(signal.aborted ? "dependency_timeout" : "dependency_unavailable", "embeddings");
       }
@@ -1900,7 +1901,7 @@ async function personalVectorSearch(
   deadlineAt: number,
   trace: ReadTrace,
 ): Promise<PersonalSearchResult[]> {
-  const embedding = await trace.run("embedding", () => personalGetEmbedding(env.OPENROUTER_API_KEY ?? "", query, deadlineAt, trace.id));
+  const embedding = await trace.run("embedding", () => personalGetEmbedding(env.OPENROUTER_API_KEY ?? "", query, deadlineAt, trace.id, env.EMBEDDINGS_RELAY_SECRET));
   const vec = `[${embedding.join(",")}]`;
   const sql = personalDb(env);
   const schema = getKnowledgeSchema(env);
@@ -1987,7 +1988,7 @@ export async function personalMemorySearch(
   const deadlineAt = Date.now() + PERSONAL_SEARCH_BUDGET_MS;
   const trace = createReadTrace("memory_search");
   return trace.run("search", async () => {
-    const embedding = await trace.run("embedding", () => personalGetEmbedding(env.OPENROUTER_API_KEY ?? "", query, deadlineAt, trace.id));
+    const embedding = await trace.run("embedding", () => personalGetEmbedding(env.OPENROUTER_API_KEY ?? "", query, deadlineAt, trace.id, env.EMBEDDINGS_RELAY_SECRET));
     const vec = `[${embedding.join(",")}]`;
     const sql = personalDb(env);
     const schema = getKnowledgeSchema(env);
