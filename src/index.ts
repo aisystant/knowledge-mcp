@@ -1,4 +1,4 @@
-import { EMBEDDINGS_ENDPOINT, fetchEmbeddings, type EmbeddingsRelayEnv } from "./embeddings-relay.js";
+import { EMBEDDINGS_ENDPOINT, fetchEmbeddings, fetchReranking, type EmbeddingsRelayEnv } from "./embeddings-relay.js";
 import { ReadFailure, isGitHubAccessRefusal, withReadDeadline, readJson, createReadTrace, type ReadTrace } from "./read-failure.js";
 import { ClosedToPlatformError } from "./layers/platform-closed.js";
 import { licenseFieldsOf, licenseFooter, type LicenseFields } from "./source-licenses.js";
@@ -1416,14 +1416,20 @@ async function vectorSearch(
 
 // --- LLM Reranking ---
 
-interface RerankScore {
-  index: number;
-  relevance_score: number;
+/** The gateway sorts by score again, so a score above the previous one would undo the order chosen here. */
+function withDescendingScores(ordered: SearchResult[]): SearchResult[] {
+  let ceiling = Infinity;
+  return ordered.map((r) => {
+    ceiling = Math.min(ceiling, r.score);
+    return r.score > ceiling ? { ...r, score: ceiling } : r;
+  });
 }
 
 /**
  * LLM Reranking: sends query + candidate snippets to gpt-4o-mini for relevance scoring.
- * Returns reordered results with hybrid score (vector * 0.3 + llm * 0.7).
+ * Returns reordered results with hybrid score (vector * 0.3 + llm * 0.7). The model names only
+ * relevant candidates: scoring all 20 took 3-7 s against the 5 s deadline, this takes 1-3 s.
+ * Candidates it left out follow in fallbackOrder.
  * Fallback: returns fallbackOrder (the original order by default) on any error/timeout.
  */
 export async function rerankWithLLM(
@@ -1431,7 +1437,8 @@ export async function rerankWithLLM(
   query: string,
   results: SearchResult[],
   limit: number,
-  fallbackOrder: SearchResult[] = results
+  fallbackOrder: SearchResult[] = results,
+  relaySecret?: string
 ): Promise<SearchResult[]> {
   if (results.length <= 1) return results.slice(0, limit);
 
@@ -1444,8 +1451,8 @@ export async function rerankWithLLM(
 
   const systemPrompt = `You are a relevance judge. Given a query and candidate documents, score each document's relevance to the query on a scale of 0.0 to 1.0.
 
-Respond with a JSON object: {"scores": [{"index": 0, "relevance_score": 0.85}, ...]}
-Include ALL candidates. Score based on how well the document answers the query.`;
+Respond with a JSON object that maps candidate numbers to scores: {"scores": {"3": 0.85, "7": 0.4}}
+Leave out every candidate that scores below 0.3. Score based on how well the document answers the query.`;
 
   const userPrompt = `Query: ${query}
 
@@ -1454,12 +1461,12 @@ ${candidates.map((c) => `[${c.index}] ${c.filename}\n${c.snippet}`).join("\n\n")
 
   const fallback = (reason: "timeout" | "request_failed" | "invalid_response"): SearchResult[] => {
     console.warn(JSON.stringify({ event: "rerank_fallback", reason }));
-    return fallbackOrder.slice(0, limit);
+    return withDescendingScores(fallbackOrder.slice(0, limit));
   };
 
   try {
     return await withReadDeadline("reranking", async signal => {
-      const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+      const response = await fetchReranking({
         method: "POST",
         headers: {
           Authorization: `Bearer ${apiKey}`,
@@ -1475,7 +1482,7 @@ ${candidates.map((c) => `[${c.index}] ${c.filename}\n${c.snippet}`).join("\n\n")
           response_format: { type: "json_object" },
         }),
         signal,
-      });
+      }, relaySecret);
 
       if (!response.ok) {
         // Fallback: return original order
@@ -1489,33 +1496,25 @@ ${candidates.map((c) => `[${c.index}] ${c.filename}\n${c.snippet}`).join("\n\n")
       const content = data.choices[0]?.message?.content;
       if (!content) return fallback("invalid_response");
 
-      // Parse LLM scores — handle both array and {scores: [...]} formats
-      const parsed = JSON.parse(content);
-      const scores: RerankScore[] = Array.isArray(parsed)
-        ? parsed
-        : Array.isArray(parsed.scores)
-          ? parsed.scores
-          : [];
+      const scores: unknown = JSON.parse(content)?.scores;
+      if (typeof scores !== "object" || scores === null || Array.isArray(scores)) return fallback("invalid_response");
 
-      if (scores.length === 0) return fallback("invalid_response");
-
-      // Build score map
-      const llmScoreMap = new Map<number, number>();
-      for (const s of scores) {
-        if (typeof s.index === "number" && typeof s.relevance_score === "number") {
-          llmScoreMap.set(s.index, Math.max(0, Math.min(1, s.relevance_score)));
-        }
-      }
-
-      // Compute hybrid score and reorder
-      const reranked = results.map((r, i) => {
-        const llmScore = llmScoreMap.get(i) ?? 0.5; // default 0.5 if missing
-        const hybridScore = r.score * RERANK_VECTOR_WEIGHT + llmScore * RERANK_LLM_WEIGHT;
-        return { ...r, score: hybridScore };
+      const key = (r: SearchResult) => `${r.source}||${r.filename}`;
+      const hybrid = (r: SearchResult, llmScore: number): SearchResult =>
+        ({ ...r, score: r.score * RERANK_VECTOR_WEIGHT + llmScore * RERANK_LLM_WEIGHT });
+      const named = new Set<string>();
+      const relevant: SearchResult[] = [];
+      results.forEach((r, i) => {
+        const llmScore = (scores as Record<string, unknown>)[i];
+        if (typeof llmScore !== "number") return;
+        named.add(key(r));
+        relevant.push(hybrid(r, Math.max(0, Math.min(1, llmScore))));
       });
-
-      reranked.sort((a, b) => b.score - a.score);
-      return reranked.slice(0, limit);
+      // An empty map means "nothing relevant"; a map without one usable score is a broken answer.
+      if (relevant.length === 0 && Object.keys(scores).length > 0) return fallback("invalid_response");
+      relevant.sort((a, b) => b.score - a.score);
+      const rest = fallbackOrder.filter((r) => !named.has(key(r))).map((r) => hybrid(r, 0));
+      return withDescendingScores([...relevant, ...rest].slice(0, limit));
     }, RERANK_TIMEOUT_MS);
   } catch (error) {
     const reason = error instanceof ReadFailure && error.code === "dependency_timeout" ? "timeout"
@@ -1617,7 +1616,7 @@ export async function searchDocuments(
       return Object.assign(await enrich(results), { degradation: failure.code });
     };
     const rerank = (results: SearchResult[], fallbackOrder?: SearchResult[]) =>
-      trace.run("rerank", () => rerankWithLLM(env.OPENROUTER_API_KEY, query, results, limit, fallbackOrder));
+      trace.run("rerank", () => rerankWithLLM(env.OPENROUTER_API_KEY, query, results, limit, fallbackOrder, env.EMBEDDINGS_RELAY_SECRET));
 
     try {
       const queryType = detectQueryType(query);
