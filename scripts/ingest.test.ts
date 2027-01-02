@@ -420,6 +420,15 @@ describe("scripts/sources.json — server-owned sources (WP-596 Ф14)", () => {
   });
 });
 
+// Guide pages are renamed often. Without the switch the old rows stay in the index, and search
+// answers with links that return 404 (2027-01-02: 2328 of 4574 indexed guide files were gone).
+describe("source configs - the guides drop renamed pages (WP-560)", () => {
+  it.each(["sources.json", "sources-platform.json"])("%s", (file) => {
+    const configs = JSON.parse(readFileSync(join(__dirname, file), "utf-8")) as SourceConfig[];
+    expect(configs.find((c) => c.source === "docs-courses")?.prune_missing).toBe(true);
+  });
+});
+
 describe("ingestSource — prune_missing (WP-596 Ф10 п.5)", () => {
   let dir: string;
 

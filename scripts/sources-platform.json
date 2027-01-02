@@ -123,6 +123,7 @@
       "public/",
       ".git/"
     ],
+    "prune_missing": true,
     "source_class": "methodology",
     "source_owner": "platform"
   },
