@@ -3214,6 +3214,18 @@ describe("read failures remain distinguishable from missing documents", () => {
       .rejects.toMatchObject({ stage: "github_token", status: 403 });
   });
 
+  // The shared ivfflat index loses most of a large account's rows; "+ 0" keeps the planner off it.
+  it.each([
+    ["personal_search", () => personalSearchDocuments(ENV, ctx(), "finding my notes", undefined, 5)],
+    ["memory_search", () => personalMemorySearch(ENV, ctx(), "finding my notes", undefined, 5)],
+  ] as const)("%s orders by the exact distance, not by the shared vector index", async (_name, search) => {
+    queuedFetch([responseJson({ data: [{ embedding: Array(1024).fill(0.1) }] })]);
+    queryQueue.push([]);
+    await search();
+    const [template] = sqlCalls[0] as [TemplateStringsArray];
+    expect(template.join("?")).toContain("ORDER BY (embedding <=> ?::vector) + 0");
+  });
+
   it("falls back to scoped keyword search when embeddings refuse access, and marks degradation", async () => {
     queuedFetch([responseJson({ error: "private upstream body" }, 403)]);
     queryQueue.push([{ filename: "notes/idea.md", content: "keyword result", source: "DS-my-strategy", source_type: "ds", score: 0.8 }]);
@@ -3348,6 +3360,29 @@ describe("private search shares one overall deadline", () => {
     await vi.advanceTimersByTimeAsync(5_001);
     expect(await outcome).toMatchObject({ error: { code: "dependency_timeout", stage: "database" } });
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("answers by keywords when the vector query outlives its twelve seconds, and marks degradation", async () => {
+    vi.useFakeTimers();
+    queuedFetch([embeddingResponse()]);
+    queryQueue.push(new Promise(() => {}), [hit]);
+    const outcome = capture(personalSearchDocuments(ENV, ctx(), "finding my notes", undefined));
+    await vi.advanceTimersByTimeAsync(11_999);
+    expect(sqlCalls).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    const { value } = await outcome;
+    expect(value?.map(result => result.filename)).toEqual([hit.filename]);
+    expect(value).toHaveProperty("degradation.error", "dependency_timeout");
+    expect(value).toHaveProperty("degradation.stage", "database");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("reports a failed vector query instead of hiding it behind the keyword search", async () => {
+    queuedFetch([embeddingResponse()]);
+    queryQueue.push(new Error("synthetic database failure"), [hit]);
+    const outcome = await capture(personalSearchDocuments(ENV, ctx(), "finding my notes", undefined));
+    expect(outcome).toMatchObject({ error: { code: "dependency_unavailable", stage: "database" } });
+    expect(sqlCalls).toHaveLength(1);
   });
 
   it("bounds a stalled embedding plus stalled keyword database by twenty seconds total", async () => {
