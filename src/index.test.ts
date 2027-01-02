@@ -27,6 +27,29 @@ function makeMockSql(rows: unknown[]): (s: TemplateStringsArray, ...v: unknown[]
   return sql;
 }
 
+type SearchStep = "vector" | "keyword" | "parent";
+type SearchStepAnswer = unknown[] | ((attempt: number) => unknown[]);
+
+/** Answers each step of the platform search by its query, not by call order: the steps run side by side. */
+function answerSearchSteps(answers: Partial<Record<SearchStep, SearchStepAnswer>>) {
+  const values: Record<SearchStep, unknown[][]> = { vector: [], keyword: [], parent: [] };
+  const sql = async (strings: TemplateStringsArray, ...params: unknown[]) => {
+    const text = strings.join("?");
+    const step: SearchStep | undefined = text.includes("embedding <=>") ? "vector"
+      : text.includes("AS candidates") ? "keyword"
+      : text.includes("parent_chunk_id") ? "parent"
+      : undefined;
+    if (!step) return [];
+    const attempt = values[step].push(params);
+    const answer = answers[step] ?? [];
+    return typeof answer === "function" ? answer(attempt) : answer;
+  };
+  mockWithUserContextImpl = (fn) => fn(Object.assign(sql, { unsafe: (value: string) => value }) as never);
+  return values;
+}
+
+const statementTimeout = () => Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
+
 vi.mock("./rls.js", () => ({
   createRequestPool: vi.fn(() => ({ end: mockPoolEnd })),
   withUserContext: vi.fn(async (_dsn: string, _userId: string | null | undefined, fn: (sql: unknown) => Promise<unknown>) => {
@@ -1310,8 +1333,7 @@ describe("platform search stage diagnostics", () => {
   it.each(["keyword", "vector"])("traces the %s path and forwards one trace to database calls without logging input", async path => {
     const query = path === "keyword" ? "DP.PRIVATE.123" : "synthetic private natural language query";
     const rows = [makeResult({ id: 1, score: 0.9, content: "synthetic-private-document", filename: "private-path.md", source: "FPF" }), makeResult({ id: 2, score: 0.8, source: "FPF" })];
-    let call = 0;
-    mockWithUserContextImpl = fn => fn(makeMockSql(call++ === 0 ? rows : []));
+    answerSearchSteps(path === "keyword" ? { keyword: rows } : { vector: rows });
     vi.mocked(withUserContext).mockClear();
     globalThis.fetch = vi.fn()
       .mockResolvedValueOnce(mockEmbeddingResponse(Array(1024).fill(0.01)))
@@ -1325,16 +1347,16 @@ describe("platform search stage diagnostics", () => {
     const starts = records.filter(entry => entry.phase === "start").map(entry => entry.stage);
     expect(starts).toEqual(path === "keyword"
       ? ["search", "keyword", "parent_content", "pool_close"]
-      : ["search", "vector", "embedding", "rerank", "parent_content", "pool_close"]);
+      : ["search", "keyword", "vector", "embedding", "rerank", "parent_content", "pool_close"]);
     for (const stage of starts) {
       expect(records).toContainEqual(expect.objectContaining({ stage, phase: "end", outcome: "success", elapsed_ms: expect.any(Number) }));
     }
     expect(new Set(records.map(entry => entry.trace_id)).size).toBe(1);
     expect(records.every(entry => entry.operation === "platform_search")).toBe(true);
     const calls = vi.mocked(withUserContext).mock.calls;
-    expect(calls).toHaveLength(2);
+    expect(calls).toHaveLength(path === "keyword" ? 2 : 3);
     expect(calls[0][4]).toEqual(expect.objectContaining({ run: expect.any(Function) }));
-    expect(calls[1][4]).toBe(calls[0][4]);
+    for (const call of calls) expect(call[4]).toBe(calls[0][4]);
     if (path === "keyword") expect(fetch).not.toHaveBeenCalled();
     else expect(fetch).toHaveBeenCalledTimes(2);
     const logged = JSON.stringify(info.mock.calls);
@@ -1848,9 +1870,7 @@ describe("searchDocuments embedding resilience", () => {
       source_type: "spec",
       score: 0.88,
     };
-    const rowBatches = [[vectorRow], []];
-    let dbCall = 0;
-    mockWithUserContextImpl = (fn) => fn(makeMockSql(rowBatches[dbCall++] ?? []));
+    answerSearchSteps({ vector: [vectorRow] });
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
 
     const results = await searchDocuments(
@@ -1898,7 +1918,7 @@ describe("searchDocuments embedding resilience", () => {
 
     const vectorCall = statements.findIndex((s) => s.includes("embedding <=>"));
     expect(vectorCall).toBeGreaterThan(0);
-    expect(statements.slice(0, vectorCall).map((s) => s.match(/set_config\('([^']+)'/)?.[1])).toEqual([
+    expect([...statements[vectorCall - 1].matchAll(/set_config\('([^']+)'/g)].map((match) => match[1])).toEqual([
       "hnsw.iterative_scan",
       "statement_timeout",
     ]);
@@ -1951,12 +1971,10 @@ describe("searchDocuments embedding resilience", () => {
     const fetchMock = vi.fn().mockResolvedValue(mockEmbeddingResponse([0.1, 0.2, 0.3]));
     globalThis.fetch = fetchMock;
     const row = { id: 41, filename: "warm.md", content: "Found on the second scan.", source: "FPF", source_type: "pack", score: 0.9 };
-    let dbCall = 0;
-    mockWithUserContextImpl = async (fn) => {
-      dbCall += 1;
-      if (dbCall === 1) throw Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
-      return fn(makeMockSql(dbCall === 2 ? [row] : []));
-    };
+    answerSearchSteps({ vector: (attempt) => {
+      if (attempt === 1) throw statementTimeout();
+      return [row];
+    } });
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
 
     const results = await searchDocuments(
@@ -1983,7 +2001,7 @@ describe("searchDocuments embedding resilience", () => {
     mockWithUserContextImpl = (fn) => {
       const sql = async (strings: TemplateStringsArray, ...values: unknown[]) => {
         const text = strings.join("?");
-        if (text.includes("set_config('statement_timeout'")) limits.push(values[0]);
+        if (text.includes("set_config('statement_timeout'")) limits.push(values.at(-1));
         if (text.includes("embedding <=>") && limits.length === 1) {
           throw Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
         }
@@ -2009,11 +2027,9 @@ describe("searchDocuments embedding resilience", () => {
 
   it("does not repeat the scan after an error that is not a timeout", async () => {
     globalThis.fetch = vi.fn().mockResolvedValue(mockEmbeddingResponse([0.1, 0.2, 0.3]));
-    let dbCall = 0;
-    mockWithUserContextImpl = async () => {
-      dbCall += 1;
+    const queries = answerSearchSteps({ vector: () => {
       throw Object.assign(new Error("permission denied"), { code: "42501" });
-    };
+    } });
 
     await expect(
       searchDocuments(
@@ -2026,7 +2042,7 @@ describe("searchDocuments embedding resilience", () => {
         "what is a system role"
       )
     ).rejects.toMatchObject({ code: "42501" });
-    expect(dbCall).toBe(1);
+    expect(queries.vector).toHaveLength(1);
   });
 
   it("degrades to keyword search when the iterative scan exceeds its time budget", async () => {
@@ -2039,12 +2055,7 @@ describe("searchDocuments embedding resilience", () => {
       source_type: "course",
       score: 0.7,
     };
-    let dbCall = 0;
-    mockWithUserContextImpl = async (fn) => {
-      dbCall += 1;
-      if (dbCall <= 2) throw Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
-      return fn(makeMockSql(dbCall === 3 ? [keywordRow] : []));
-    };
+    const queries = answerSearchSteps({ vector: () => { throw statementTimeout(); }, keyword: [keywordRow] });
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
 
     const results = await searchDocuments(
@@ -2059,6 +2070,7 @@ describe("searchDocuments embedding resilience", () => {
 
     expect(results.degradation).toBe("dependency_timeout");
     expect(results.map((r) => r.filename)).toEqual(["keyword-result.md"]);
+    expect(queries.vector).toHaveLength(2);
     expect(JSON.parse(warnSpy.mock.calls[1][0] as string)).toEqual({
       event: "knowledge_search_vector_scan_timeout",
       mode: "relaxed_order",
@@ -2076,12 +2088,7 @@ describe("searchDocuments embedding resilience", () => {
     globalThis.fetch = vi.fn().mockResolvedValue(
       embeddingWorks ? mockEmbeddingResponse([0.1, 0.2, 0.3]) : { ok: false, status: 503, text: async () => "unavailable" }
     );
-    let dbCall = 0;
-    mockWithUserContextImpl = async (fn) => {
-      dbCall += 1;
-      if (embeddingWorks && dbCall <= 2) throw Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
-      return fn(makeMockSql([]));
-    };
+    answerSearchSteps({ vector: () => { throw statementTimeout(); } });
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
 
     const response = await handleMcpRequest(
@@ -2193,17 +2200,14 @@ describe("searchDocuments empty-vector keyword fallback", () => {
       source_type: "course",
       score: 0.9,
     };
-    // DB call order: vectorSearch (empty) → keywordSearch (hit) → enrichWithParentContent.
-    const rowBatches = [[], [keywordRow], []];
-    let dbCall = 0;
-    mockWithUserContextImpl = (fn) => fn(makeMockSql(rowBatches[dbCall++] ?? []));
+    const queries = answerSearchSteps({ keyword: [keywordRow] });
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
 
     const results = await searchDocuments(env, query, "docs-courses", undefined, 5);
 
     // Embedding fetched once; a single candidate never reaches the LLM reranker.
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(dbCall).toBe(3);
+    expect([queries.vector.length, queries.keyword.length, queries.parent.length]).toEqual([1, 1, 1]);
     expect(results).toHaveLength(1);
     expect(results[0]).toMatchObject({ filename: "mim-master-role.md", source: "docs-courses", score: 0.9 });
     expect(mockPoolEnd).toHaveBeenCalledTimes(1);
@@ -2229,9 +2233,7 @@ describe("searchDocuments empty-vector keyword fallback", () => {
       globalThis.fetch = vi.fn()
         .mockResolvedValueOnce(mockEmbeddingResponse([0.1, 0.2, 0.3]))
         .mockResolvedValue(reranker);
-      const rowBatches = [vectorRows, keywordRows, []];
-      let dbCall = 0;
-      mockWithUserContextImpl = (fn) => fn(makeMockSql(rowBatches[dbCall++] ?? []));
+      answerSearchSteps({ vector: vectorRows, keyword: keywordRows });
       vi.spyOn(console, "warn").mockImplementation(() => undefined);
       return (await searchDocuments(env, "как вести учёт времени")).map((r) => `${r.source}/${r.filename}`);
     };
@@ -2291,10 +2293,7 @@ describe("searchDocuments empty-vector keyword fallback", () => {
       { id: 2, filename: "open-doc.md", content: "открытый текст", source: "docs-courses", source_type: "course", score: 0.9 },
       { id: 3, filename: "notes.md", content: "черновик", source: "DS-Knowledge-Index-Tseren", source_type: "content", score: 0.85 },
     ];
-    // DB call order: vectorSearch (empty) → keywordSearch (both rows) → enrichWithParentContent.
-    const rowBatches = [[], keywordRows, []];
-    let dbCall = 0;
-    mockWithUserContextImpl = (fn) => fn(makeMockSql(rowBatches[dbCall++] ?? []));
+    answerSearchSteps({ keyword: keywordRows });
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
 
     const results = await searchDocuments(env, "мим мастер роль");
@@ -2313,44 +2312,73 @@ describe("searchDocuments empty-vector keyword fallback", () => {
         { id: 1, filename: "course.md", content: "курс", source: "docs-courses", source_type: "guides", score: 0.95 },
         { id: 2, filename: "pack.md", content: "a pack text", source: "PACK-personal", source_type: "pack", score: 0.9 },
       ];
-      // DB call order: vectorSearch (empty) → keywordSearch (both rows) → enrichWithParentContent.
-      const rowBatches: unknown[][] = [[], keywordRows, []];
-      const values: unknown[][] = [];
-      const sql = (_text: TemplateStringsArray, ...params: unknown[]) => {
-        values.push(params);
-        return Promise.resolve(rowBatches[values.length - 1] ?? []);
-      };
-      sql.unsafe = (value: string) => value;
-      mockWithUserContextImpl = (fn) => fn(sql as never);
+      const queries = answerSearchSteps({ keyword: keywordRows });
       const response = await handleMcpRequest(
         { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "search", arguments: { query: "что такое роль", ...args } } } as never,
         { KNOWLEDGE_DATABASE_URL: "fake", HEALTH_DATABASE_URL: "fake", OPENROUTER_API_KEY: "fake" } as Env,
       ) as { result: { isError?: boolean; content: { text: string }[] } };
-      return { values, result: response.result, text: response.result.content[0].text };
+      return { queries, result: response.result, text: response.result.content[0].text };
     };
 
     it("narrows the vector query itself and the keyword fallback", async () => {
-      const { values, text } = await callSearch({ exclude_sources: ["docs-courses", "PACK-digital-platform"] });
+      const { queries, text } = await callSearch({ exclude_sources: ["docs-courses", "PACK-digital-platform"] });
 
       const allowed = PLATFORM_ALLOWED_SOURCES.filter((name) => name !== "docs-courses" && name !== "PACK-digital-platform");
-      expect(values[0]).toContainEqual(allowed);
+      expect(queries.vector[0]).toContainEqual(allowed);
       expect(text).toContain("pack.md");
       expect(text).not.toContain("course.md");
     });
 
     it.each([{}, { exclude_sources: null }, { exclude_sources: [] }, { exclude_sources: ["no-such-source"] }])("keeps every allowed source with %j", async (args) => {
-      const { values, text } = await callSearch(args);
+      const { queries, text } = await callSearch(args);
 
-      expect(values[0]).toContainEqual([...PLATFORM_ALLOWED_SOURCES]);
+      expect(queries.vector[0]).toContainEqual([...PLATFORM_ALLOWED_SOURCES]);
       expect(text).toContain("course.md");
     });
 
     it.each(["docs-courses", [1], [null]])("refuses a malformed list %j before any search", async (exclude_sources) => {
-      const { values, result, text } = await callSearch({ exclude_sources });
+      const { queries, result, text } = await callSearch({ exclude_sources });
 
       expect(result.isError).toBe(true);
       expect(JSON.parse(text).error).toBe("invalid_argument");
-      expect(values).toEqual([]);
+      expect(queries).toEqual({ vector: [], keyword: [], parent: [] });
+    });
+  });
+
+  describe("keyword search beside the semantic step", () => {
+    const hit = (filename: string, score: number) =>
+      ({ id: 1, filename, content: filename, source: "docs-courses", source_type: "guides", score });
+
+    it("starts before the embedding arrives and runs once", async () => {
+      let giveEmbedding!: (response: unknown) => void;
+      globalThis.fetch = vi.fn().mockReturnValueOnce(new Promise((resolve) => { giveEmbedding = resolve; }));
+      const queries = answerSearchSteps({ keyword: [hit("words.md", 0.9)] });
+      vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+      const pending = searchDocuments(env, "как вести учёт времени");
+      await vi.waitFor(() => expect(queries.keyword).toHaveLength(1));
+      expect(queries.vector).toHaveLength(0);
+      giveEmbedding(mockEmbeddingResponse([0.1, 0.2, 0.3]));
+
+      expect((await pending).map((r) => r.filename)).toEqual(["words.md"]);
+      expect(queries.keyword).toHaveLength(1);
+    });
+
+    const keywordFailure = () => { throw new Error("keyword search failed"); };
+
+    it("its failure does not spoil a confident semantic answer", async () => {
+      globalThis.fetch = vi.fn().mockResolvedValue(mockEmbeddingResponse([0.1, 0.2, 0.3]));
+      answerSearchSteps({ vector: [hit("meaning.md", 0.9)], keyword: keywordFailure });
+
+      expect((await searchDocuments(env, "как вести учёт времени")).map((r) => r.filename)).toEqual(["meaning.md"]);
+    });
+
+    it("its failure is reported when its hits are needed", async () => {
+      globalThis.fetch = vi.fn().mockResolvedValue(mockEmbeddingResponse([0.1, 0.2, 0.3]));
+      answerSearchSteps({ vector: [hit("meaning.md", 0.4)], keyword: keywordFailure });
+
+      await expect(searchDocuments(env, "как вести учёт времени")).rejects.toThrow("keyword search failed");
+      expect(mockPoolEnd).toHaveBeenCalledTimes(1);
     });
   });
 

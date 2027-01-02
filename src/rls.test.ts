@@ -71,6 +71,16 @@ describe("withUserContext — SET LOCAL", () => {
     expect(setLocalCall![1]).toEqual([USER_A]);
   });
 
+  it("sets every account name in one statement, before the caller's query", async () => {
+    await withUserContext(DB_URL, USER_A, (sql) => sql`SELECT 1`);
+
+    const calls = mockQuery.mock.calls.map(([q]) => q as string);
+    expect([...calls[1].matchAll(/set_config\('([^']+)', \$1, true\)/g)].map((match) => match[1])).toEqual([
+      "app.account_id", "app.current_account_id", "app.user_id", "app.current_user_id", "app.current_user_identity",
+    ]);
+    expect(calls[2]).toBe("SELECT 1");
+  });
+
   it("НЕ вызывает SET LOCAL для null userId", async () => {
     await withUserContext(DB_URL, null, async () => []);
 
@@ -197,7 +207,7 @@ describe("withUserContext — safe phase diagnostics", () => {
     await expect(pending).resolves.toEqual([{ value: "private-result-sentinel" }]);
     expect(JSON.stringify(events())).not.toContain("private-result-sentinel");
     expect(mockQuery.mock.calls.filter(([query]) => String(query).includes("set_config")).map(([, args]) => args)).toEqual([
-      [USER_A], [USER_A], [USER_A], [USER_A], [USER_A],
+      [USER_A],
     ]);
     expect(events().filter((event) => event.phase === "start").map((event) => event.stage)).toEqual([
       "db_connect", "db_begin", "db_context", "db_query", "db_commit",

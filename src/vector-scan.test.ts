@@ -103,17 +103,17 @@ describe("applyVectorScanSettings", () => {
   it("sets mode, scan cap and timeout, in that order, as transaction-local settings", async () => {
     const { sql, calls } = recordingSql();
     await applyVectorScanSettings(sql, { mode: "relaxed_order", maxScanTuples: 5000, statementTimeoutMs: 2500 });
-    expect(calls.map((c) => c.values)).toEqual([["relaxed_order"], ["5000"], ["2500"]]);
-    expect(calls[0].text).toContain("'hnsw.iterative_scan'");
-    expect(calls[1].text).toContain("'hnsw.max_scan_tuples'");
-    expect(calls[2].text).toContain("'statement_timeout'");
-    for (const call of calls) expect(call.text).toContain(", true)");
+    expect(calls.map((c) => c.values)).toEqual([["relaxed_order", "5000", "2500"]]);
+    expect(calls[0].text.match(/'[a-z_.]+'/g)).toEqual(["'hnsw.iterative_scan'", "'hnsw.max_scan_tuples'", "'statement_timeout'"]);
+    expect(calls[0].text.match(/, true\)/g)).toHaveLength(3);
   });
 
   it("leaves the pgvector scan cap alone when none is configured", async () => {
     const { sql, calls } = recordingSql();
     await applyVectorScanSettings(sql, { mode: "strict_order", statementTimeoutMs: 3000 });
-    expect(calls.map((c) => c.values)).toEqual([["strict_order"], ["3000"]]);
+    expect(calls.map((c) => c.values)).toEqual([["strict_order", "3000"]]);
+    expect(calls[0].text.match(/'[a-z_.]+'/g)).toEqual(["'hnsw.iterative_scan'", "'statement_timeout'"]);
+    expect(calls[0].text.match(/, true\)/g)).toHaveLength(2);
     expect(calls.some((c) => c.text.includes("hnsw.max_scan_tuples"))).toBe(false);
   });
 });

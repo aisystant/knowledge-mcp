@@ -79,11 +79,15 @@ export function resolveVectorScanConfig(env: VectorScanEnv): VectorScanConfig {
  */
 export async function applyVectorScanSettings(sql: TaggedSql, config: VectorScanConfig): Promise<void> {
   if (config.mode === "off") return;
-  await sql`SELECT set_config('hnsw.iterative_scan', ${config.mode}, true)`;
-  if (config.maxScanTuples !== undefined) {
-    await sql`SELECT set_config('hnsw.max_scan_tuples', ${String(config.maxScanTuples)}, true)`;
+  // One statement: each extra one costs a round trip to the database.
+  if (config.maxScanTuples === undefined) {
+    await sql`SELECT set_config('hnsw.iterative_scan', ${config.mode}, true),
+                     set_config('statement_timeout', ${String(config.statementTimeoutMs)}, true)`;
+    return;
   }
-  await sql`SELECT set_config('statement_timeout', ${String(config.statementTimeoutMs)}, true)`;
+  await sql`SELECT set_config('hnsw.iterative_scan', ${config.mode}, true),
+                   set_config('hnsw.max_scan_tuples', ${String(config.maxScanTuples)}, true),
+                   set_config('statement_timeout', ${String(config.statementTimeoutMs)}, true)`;
 }
 
 /** Settings of the scan repeated after a timeout: never shorter than the first one. */

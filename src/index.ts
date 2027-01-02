@@ -1603,10 +1603,11 @@ export async function searchDocuments(
   const allowedSources = PLATFORM_ALLOWED_SOURCES_PARAM.filter((name) => !excludedSources.includes(name));
   return trace.run("search", async () => {
     limit = normalizeSearchResultLimit(limit);
-    // One pool for this call's whole DB round-trip chain (up to 4 sequential queries below),
+    // One pool for this call's whole DB round-trip chain (up to 4 queries below, the keyword and the semantic one side by side),
     // never reused past it — see rls.ts createRequestPool() for why (issue #231).
     const pool = createRequestPool(activeDsn(env));
-    const keyword = () => trace.run("keyword", () => keywordSearch(env, query, source, sourceType, limit, userId, pool, trace, allowedSources));
+    let keywordRun: Promise<SearchResult[]> | undefined;
+    const keyword = () => keywordRun ??= trace.run("keyword", () => keywordSearch(env, query, source, sourceType, limit, userId, pool, trace, allowedSources));
     const enrich = (results: SearchResult[]) => trace.run("parent_content", () => enrichWithParentContent(env, results, userId, pool, trace));
     // The semantic step failed. With no keyword hits an empty list would read as "the knowledge base
     // has nothing on this", so the failure is reported; with hits they are marked as incomplete.
@@ -1627,6 +1628,12 @@ export async function searchDocuments(
         // numeric arrives as a string from the driver
         if (kwResults.some((hit) => Number(hit.score) >= FULL_KEYWORD_MATCH_SCORE)) return await enrich(kwResults);
         // Fallback to vector if keyword found no full match
+      } else {
+        // Semantic scores of ordinary phrases are mostly below the confidence threshold, so the keyword
+        // hits are needed almost always: get them while the semantic step runs. A failure matters
+        // only where the hits are used, and is thrown there. Closing the pool waits for this query,
+        // so a confident semantic answer is never faster than it.
+        keyword().catch(() => undefined);
       }
 
       // Vector path: fetch extra candidates for LLM reranking
