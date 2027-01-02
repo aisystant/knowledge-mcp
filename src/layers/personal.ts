@@ -1723,6 +1723,9 @@ const OPENAI_MAX_ATTEMPTS = 4;
 const OPENAI_BASE_DELAY_MS = 500;
 const OPENAI_MAX_DELAY_MS = 10_000;
 const PERSONAL_SEARCH_BUDGET_MS = 20_000;
+// A large account read from storage for the first time can take longer than the whole budget. The cap
+// leaves several seconds for the keyword search unless the steps before the vector query were slow.
+const PERSONAL_VECTOR_QUERY_MS = 12_000;
 
 function remainingSearchBudget(deadlineAt: number, stage: "database" | "embeddings"): number {
   const remaining = deadlineAt - Date.now();
@@ -1892,6 +1895,11 @@ async function personalKeywordSearch(
   }));
 }
 
+// Personal vector queries order by `(embedding <=> q) + 0`, which keeps the planner off the shared
+// ivfflat index: it visits 1 of 100 lists over everybody's rows and applies user_id afterwards.
+// For a person with about 10 000 rows it found 1 of the 10 nearest in 21 s; the exact order over
+// the person's own rows took 2.5 s (2027-01-02). The cost grows with the account: 9 s for 49 000
+// rows and up to 34 s for 172 000 rows when they are not cached, about 2 s when they are.
 async function personalVectorSearch(
   env: PersonalEnv,
   ctx: UserContext,
@@ -1916,9 +1924,9 @@ async function personalVectorSearch(
     WHERE user_id = ${ctx.userId}
       AND source = ANY(${sourceNames})
       AND (${src}::text IS NULL OR source = ${src})
-    ORDER BY embedding <=> ${vec}::vector
+    ORDER BY (embedding <=> ${vec}::vector) + 0
     LIMIT ${limit}
-  `, remainingSearchBudget(deadlineAt, "database")));
+  `, Math.min(remainingSearchBudget(deadlineAt, "database"), PERSONAL_VECTOR_QUERY_MS)));
 
   return rows.map((r) => ({
     filename: r.filename as string,
@@ -1954,7 +1962,9 @@ export async function personalSearchDocuments(
     try {
       vectorResults = await trace.run("vector", () => personalVectorSearch(env, ctx, query, source, limit, deadlineAt, trace));
     } catch (error) {
-      if (!(error instanceof ReadFailure) || error.stage !== "embeddings") throw error;
+      const canFallBack = error instanceof ReadFailure
+        && (error.stage === "embeddings" || (error.stage === "database" && error.code === "dependency_timeout"));
+      if (!canFallBack) throw error;
       console.warn(JSON.stringify({ event: "personal_search_keyword_fallback", trace_id: trace.id, ...error.toJSON() }));
       const fallback = await keyword();
       return Object.assign(await currentIndexedResults(env, ctx, fallback), { degradation: error.toJSON() });
@@ -2003,7 +2013,7 @@ export async function personalMemorySearch(
       WHERE user_id = ${ctx.userId}
         AND source = ANY(${sourceNames})
         AND (${cutoff}::timestamptz IS NULL OR updated_at >= ${cutoff}::timestamptz)
-      ORDER BY embedding <=> ${vec}::vector
+      ORDER BY (embedding <=> ${vec}::vector) + 0
       LIMIT ${limit * 3}
     `, remainingSearchBudget(deadlineAt, "database")));
 
