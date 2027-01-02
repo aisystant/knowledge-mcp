@@ -112,11 +112,9 @@ export async function withUserContext<T>(
     if (userId) {
       // set_config с is_local=true — эквивалент SET LOCAL, но принимает параметр
       // SET LOCAL не поддерживает $1 параметры в протоколе PostgreSQL
-      await run("db_context", async () => {
-        for (const gucName of RLS_ACCOUNT_CONTEXT_GUCS) {
-          await client.query(`SELECT set_config('${gucName}', $1, true)`, [userId]);
-        }
-      });
+      // One statement for all names: each extra statement costs a round trip to the database.
+      const settings = RLS_ACCOUNT_CONTEXT_GUCS.map((gucName) => `set_config('${gucName}', $1, true)`).join(", ");
+      await run("db_context", () => client.query(`SELECT ${settings}`, [userId]));
     }
 
     // Обёртка для совместимости с кодом использующим тегированный шаблон.
